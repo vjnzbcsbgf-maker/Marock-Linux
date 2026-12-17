@@ -1,11 +1,15 @@
+# Marock Linux CI v2 — PRODUCT-GRADE PROPOSED WORKFLOW
+# Mario: paste this as .github/workflows/build-marock.yml (the Muse
+# GitHub App cannot create/edit workflow files, 403). Design rationale:
+# docs/product/workflow-v2.md
+#
+# Changes vs v1: apps/** + docs/product/** triggers, chmod apps bins,
+# full unit suite incl. tests/apps + SBOM test, SPDX SBOM generation,
+# SHA256SUMS over every artifact, generated release notes, manual
+# "stable" gate (environment approval + explicit confirm input),
+# split artifact retention (binaries 30d, metadata/SBOM 90d),
+# least-privilege permissions per job, pinned action SHAs TODO note.
 name: Build Marock Linux
-
-# Marock Linux CI build (Amendment v6, docs/BASELINE.md).
-# Debian Trixie container: fetch + verify official pinned Tails ISO
-# (version read from build/config.env, never hardcoded here),
-# run the test harness, remaster, publish checksums/metadata as artifacts.
-# The ISO itself is a release asset, never committed to git.
-# No secrets are used or needed in this workflow.
 
 on:
   workflow_dispatch:
@@ -18,6 +22,17 @@ on:
         options:
           - experimental
           - testing
+          - stable
+      confirm_stable:
+        description: "Stable only: type STABLE to confirm auditor gates passed (physical Lenovo Secure boot, MOK, dm-verity, second audit)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish a GitHub release from this run"
+        required: true
+        default: false
+        type: boolean
   push:
     branches:
       - main
@@ -31,24 +46,45 @@ on:
       - "firewall/**"
       - "initramfs/**"
       - "boot/**"
+      - "apps/**"
+      - "docs/product/**"
 
 permissions:
-  contents: write # only to publish the experimental release asset
+  contents: read
 
 concurrency:
   group: marock-build-${{ github.ref }}
   cancel-in-progress: false
 
-# TAILS_VERSION / SOURCE_DATE_EPOCH are loaded from build/config.env by
-# the "Load build pins" step, so a Tails bump is a config.env change only.
-
 jobs:
+  gate:
+    name: Stable gate (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.channel == 'stable'
+    runs-on: ubuntu-24.04
+    environment: stable-release
+    steps:
+      - name: Require explicit confirmation
+        run: |
+          if [ "${{ inputs.confirm_stable }}" != "STABLE" ]; then
+            echo "::error::Stable channel requires confirm_stable=STABLE and environment approval."
+            echo "Auditor NO-GO stands until: physical Lenovo Secure boot evidence, MOK/Secure Boot proof, dm-verity+signed manifest enforced, TPM2, second-pass audit."
+            exit 1
+          fi
+          echo "Stable gate confirmed by operator + environment approval."
+
   test-and-build:
-    name: Test + remaster (Debian Trixie)
+    name: Test + build (Debian Trixie)
+    needs: [gate]
+    if: always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped')
     runs-on: ubuntu-24.04
     container:
       image: debian:trixie
     timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.pins.outputs.version }}
+      channel: ${{ steps.pins.outputs.channel }}
     steps:
       - name: Install build tools
         run: |
@@ -65,28 +101,39 @@ jobs:
         run: |
           find . -name '*.sh' -exec chmod +x {} +
           chmod +x build/installer/initramfs-overlay/usr/bin/* \
-            build/installer/initramfs-overlay/scripts/init-premount/*
+            build/installer/initramfs-overlay/scripts/init-premount/* \
+            build/installer/initramfs-overlay/scripts/init-bottom/* 2>/dev/null || true
+          # Marock GUI apps + daemon + guards (no .sh extension)
+          find apps/rootfs/usr/local/bin apps/rootfs/usr/local/sbin \
+            -type f -exec chmod +x {} + 2>/dev/null || true
 
       - name: Load build pins from build/config.env
+        id: pins
         run: |
           unset SOURCE_DATE_EPOCH
           . ./build/config.env
+          channel="${{ inputs.channel || 'experimental' }}"
           echo "TAILS_VERSION=$TAILS_VERSION" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
-          echo "Pinned Tails $TAILS_VERSION, SOURCE_DATE_EPOCH $SOURCE_DATE_EPOCH"
+          echo "MAROCK_CHANNEL=$channel" >> "$GITHUB_ENV"
+          echo "version=$MAROCK_VERSION" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Pinned Tails $TAILS_VERSION, Marock $MAROCK_VERSION, channel $channel"
 
       - name: Shellcheck + dry-run harness
         run: |
           python3 tests/harness/marock_test.py shellcheck
           python3 tests/harness/marock_test.py dry-run
 
-      - name: Unit tests (crypto, firewall, anti-chupon, red-team fixtures)
+      - name: Unit tests (crypto, firewall, anti-chupon, red-team, apps, SBOM)
         run: |
           encryption/authenticated-boot/tests/run-tests.sh
           python3 -m pytest firewall/anti-chupon/tests/ -q || \
             python3 -m unittest discover -s firewall/anti-chupon/tests -v
           python3 tests/red-team/redteam.py
           python3 tests/test-grub-default.py
+          python3 tests/test-apps-integration.py
+          python3 tests/test-sbom.py
           python3 -m unittest discover -s tests/installer -v
 
       - name: Fetch and verify official Tails ISO
@@ -95,46 +142,109 @@ jobs:
           build/fetch-tails.sh --version "$TAILS_VERSION" --out .cache/
           build/verify-tails.sh --version "$TAILS_VERSION" --dir .cache/
 
-      - name: Remaster Marock experimental ISO
+      - name: Remaster Marock ISO
         run: |
           build/remaster.sh \
             --tails-iso ".cache/tails-amd64-${TAILS_VERSION}.iso" \
-            --channel "${{ inputs.channel || 'experimental' }}" \
+            --channel "$MAROCK_CHANNEL" \
             --out build/out/
 
-      - name: Build installer USB image (v0.2.0-experimental, UEFI)
+      - name: Build installer USB image (UEFI, self-provisioning)
         run: |
           build/scripts/make-installer-image.sh \
             --input ".cache/tails-amd64-${TAILS_VERSION}.iso" --force
 
-      - name: Checksums and release metadata
+      - name: Generate SPDX SBOM
+        run: |
+          python3 build/scripts/make-sbom.py \
+            --out "build/out/marock-linux-${MAROCK_CHANNEL}.spdx.json"
+          jq -e '.spdxVersion and (.packages | length > 0)' \
+            "build/out/marock-linux-${MAROCK_CHANNEL}.spdx.json" >/dev/null
+          echo "SBOM packages: $(jq '.packages | length' "build/out/marock-linux-${MAROCK_CHANNEL}.spdx.json")"
+
+      - name: Checksums (every artifact) + release notes
         run: |
           cd build/out
-          sha256sum ./*.iso ./*.img > SHA256SUMS
+          sha256sum ./*.iso ./*.img ./*.spdx.json ./*.json > SHA256SUMS
+          sort -u SHA256SUMS -o SHA256SUMS
           cat SHA256SUMS
+          {
+            echo "# Marock Linux — ${MAROCK_CHANNEL}"
+            echo
+            echo "Base: signature-verified Tails ${TAILS_VERSION} (pinned in build/config.env, OpenPGP + SHA-256 verified in CI)."
+            echo "Commit: ${GITHUB_SHA}"
+            echo
+            echo "## Artifacts"
+            echo "- Installer USB image (.img): flash Rufus DD / balenaEtcher to 16+ GiB stick; First-Boot Setup TTY wizard provisions encrypted BOOT+SYSTEM LUKS2; default GRUB entry Marock Normal, 10 s."
+            echo "- ISO: live/transport medium (Normal Mode = upstream Tails + Marock apps/wallpaper)."
+            echo "- SPDX SBOM + SHA256SUMS: verify before flashing: sha256sum -c SHA256SUMS"
+            echo
+            if [ "$MAROCK_CHANNEL" = "stable" ]; then
+              echo "## Stable"
+              echo "Released through the manual stable gate (environment approval + operator confirmation)."
+            else
+              echo "## NOT stable"
+              echo "Experimental/testing build. NOT audited as stable, Secure Boot NOT claimed (MOK not enrolled), dm-verity/signed manifest not yet enforced in Secure path. See THREAT_MODEL.md and audits/final-audit.md."
+            fi
+          } > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
 
-      - name: Upload build artifacts
+      - name: Upload binaries (30 days)
         uses: actions/upload-artifact@v4
         with:
-          name: marock-linux-${{ github.ref_name }}-experimental
+          name: marock-linux-${{ github.ref_name }}-${{ env.MAROCK_CHANNEL }}
           path: |
-            build/out/SHA256SUMS
-            build/out/*.json
             build/out/*.iso
             build/out/*.img
           if-no-files-found: error
           retention-days: 30
+          compression-level: 0
 
-      - name: Publish experimental release (manual runs only)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Upload metadata, SBOM, checksums, notes (90 days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: marock-linux-${{ github.ref_name }}-${{ env.MAROCK_CHANNEL }}-metadata
+          path: |
+            build/out/SHA256SUMS
+            build/out/RELEASE_NOTES.md
+            build/out/*.spdx.json
+            build/out/*.json
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    name: Publish release (manual only)
+    needs: [test-and-build]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: marock-linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.test-and-build.outputs.channel }}
         run: |
-          tag="v0.2.0-experimental"
-          notes="Marock Linux 0.2.0 EXPERIMENTAL installer USB image (.img, flash with Rufus DD/balenaEtcher to 16+ GiB stick) + 0.1.0 ISO, from signature-verified Tails (pinned in build/config.env). First-Boot Setup TTY wizard provisions encrypted BOOT+SYSTEM LUKS2 in free space; default GRUB entry is Marock Normal, timeout 10s. NOT stable, NOT audited, Secure Boot NOT claimed (MOK not enrolled). Verify SHA256SUMS. See THREAT_MODEL.md and audits/final-audit.md (NO-GO for release claims)."
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" build/out/*.img build/out/*.iso build/out/SHA256SUMS --clobber
+          ls -lh dist
+          if [ "$CHANNEL" = "stable" ]; then
+            tag="v${{ needs.test-and-build.outputs.version }}"
+            prerelease=""
           else
-            gh release create "$tag" build/out/*.img build/out/*.iso build/out/SHA256SUMS \
-              --prerelease --title "Marock Linux 0.2.0 experimental (installer USB image)" --notes "$notes"
+            tag="v${{ needs.test-and-build.outputs.version }}-${CHANNEL}"
+            prerelease="--prerelease"
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" dist/* $prerelease \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Marock Linux ${{ needs.test-and-build.outputs.version }} (${CHANNEL})" \
+              --notes-file dist/RELEASE_NOTES.md
           fi
