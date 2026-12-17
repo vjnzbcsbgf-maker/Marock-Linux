@@ -166,16 +166,22 @@ check() { # name condition-result(0/1)
     fi
 }
 contains() { grep -q -- "$2" "$1"; }
+check_rc() { # name expected-rc actual-rc
+    if [[ $3 -eq $2 ]]; then check "$1" 0; else check "$1" 1; fi
+}
 not_contains() { ! grep -q -- "$2" "$1"; }
 
 # 1 happy path, pinned UUID, call order cryptsetup < openssl < verity < overlay
 d=$(make_fixture happy); rc=$(run_case "$d")
-[[ $rc -eq 0 ]]; check "happy path exits 0" $?
+check_rc "happy path exits 0" 0 "$rc"
 order=$(grep -nE 'cryptsetup open|openssl|veritysetup open|mount -t overlay' "$d/mock.log" |
     cut -d: -f1 | tr '\n' ' ')
 sorted=$(printf '%s' "$order" | tr ' ' '\n' | sort -n | tr '\n' ' ')
-[[ $order == "$sorted" && $(printf '%s' "$order" | wc -w) -eq 4 ]]
-check "happy path order unlock->verify->verity->overlay" $?
+if [[ $order == "$sorted" && $(printf '%s' "$order" | wc -w) -eq 4 ]]; then
+    check "happy path order unlock->verify->verity->overlay" 0
+else
+    check "happy path order unlock->verify->verity->overlay" 1
+fi
 contains "$d/state/state" 'mode=secure'; check "state file written" $?
 contains "$d/mock.log" 'veritysetup open --hash=sha256 --panic-on-corruption'
 check "verity panic-on-corruption default" $?
@@ -183,13 +189,13 @@ not_contains "$d/mock.log" 'passphrase'; check "no passphrase in any command" $?
 
 # 2 bad signature: fail 6, no verity, cleanup closes LUKS
 d=$(make_fixture badsig); printf 'BAD' >"$d/system/manifest.sig"; rc=$(run_case "$d")
-[[ $rc -eq 6 ]]; check "bad signature exits 6" $?
+check_rc "bad signature exits 6" 6 "$rc"
 not_contains "$d/mock.log" 'veritysetup open'; check "bad signature: verity never opened" $?
 contains "$d/mock.log" 'cryptsetup close marock-system'; check "bad signature: LUKS closed in cleanup" $?
 
 # 3 wrong passphrase (cryptsetup open fails): fail 4, nothing mounted
 d=$(make_fixture badpass); rc=$(MOCK_CRYPT_FAIL=1 run_case "$d")
-[[ $rc -eq 4 ]]; check "unlock failure exits 4" $?
+check_rc "unlock failure exits 4" 4 "$rc"
 not_contains "$d/mock.log" '^mount'; check "unlock failure: nothing mounted" $?
 
 # 4 ambiguous LUKS devices, nothing pinned: fail 3
@@ -197,14 +203,14 @@ d=$(make_fixture ambiguous)
 printf 'DISCOVERY_TIMEOUT=0\n' >"$d/initramfs.conf"
 printf '/dev/sda2\n/dev/sdb2\n' >"$d/blkid.out"
 rc=$(MOCK_BLKID_OUT="$(cat "$d/blkid.out")" run_case "$d")
-[[ $rc -eq 3 ]]; check "ambiguous LUKS exits 3" $?
+check_rc "ambiguous LUKS exits 3" 3 "$rc"
 not_contains "$d/mock.log" 'cryptsetup open'; check "ambiguous: no unlock attempted" $?
 
 # 5 secret on cmdline: fail 2 before any unlock
 d=$(make_fixture secret)
 printf 'boot=marock marock.secure=1 marock.passphrase=hunter2\n' >"$d/cmdline"
 rc=$(run_case "$d")
-[[ $rc -eq 2 ]]; check "cmdline secret exits 2" $?
+check_rc "cmdline secret exits 2" 2 "$rc"
 not_contains "$d/mock.log" 'cryptsetup'; check "cmdline secret: cryptsetup never run" $?
 not_contains "$d/out.log" 'hunter2'; check "cmdline secret never logged" $?
 
@@ -212,24 +218,24 @@ not_contains "$d/out.log" 'hunter2'; check "cmdline secret never logged" $?
 d=$(make_fixture break)
 printf 'break=premount boot=marock marock.secure=1\n' >"$d/cmdline"
 rc=$(run_case "$d")
-[[ $rc -eq 2 ]]; check "break= rejected regardless of order" $?
+check_rc "break= rejected regardless of order" 2 "$rc"
 
 # 7 manifest path traversal (validly signed in mock): fail 6
 d=$(make_fixture traversal)
 sed -i 's|SQUASHFS_PATH=.*|SQUASHFS_PATH=../evil|' "$d/system/manifest"
 rc=$(run_case "$d")
-[[ $rc -eq 6 ]]; check "manifest path traversal exits 6" $?
+check_rc "manifest path traversal exits 6" 6 "$rc"
 
 # 8 cmdline UUID != pinned UUID: fail 3, no unlock of foreign header
 d=$(make_fixture uuidmismatch)
 printf 'boot=marock marock.secure=1 marock.uuid=%s\n' "$OTHER_UUID" >"$d/cmdline"
 rc=$(run_case "$d")
-[[ $rc -eq 3 ]]; check "uuid mismatch exits 3" $?
+check_rc "uuid mismatch exits 3" 3 "$rc"
 not_contains "$d/mock.log" 'cryptsetup open'; check "uuid mismatch: no unlock" $?
 
 # 9 verity open failure: fail 7, loops detached, LUKS closed
 d=$(make_fixture verityfail); rc=$(MOCK_VERITY_FAIL=1 run_case "$d")
-[[ $rc -eq 7 ]]; check "verity failure exits 7" $?
+check_rc "verity failure exits 7" 7 "$rc"
 contains "$d/mock.log" 'losetup -d /dev/loop1'; check "verity failure: loop detached" $?
 contains "$d/mock.log" 'cryptsetup close marock-system'; check "verity failure: LUKS closed" $?
 not_contains "$d/mock.log" 'mount -t overlay'; check "verity failure: overlay never mounted" $?
@@ -242,11 +248,11 @@ if command -v openssl >/dev/null; then
     openssl pkeyutl -sign -inkey "$d/priv.pem" -rawin \
         -in "$d/system/manifest" -out "$d/system/manifest.sig"
     rc=$(MAROCK_CMD_OPENSSL_OVERRIDE=openssl run_case "$d")
-    [[ $rc -eq 0 ]]; check "real Ed25519 manifest verifies" $?
+    check_rc "real Ed25519 manifest verifies" 0 "$rc"
     sed -i 's/RELEASE=.*/RELEASE=9.9.9-evil/' "$d/system/manifest"
     : >"$d/mock.log"
     rc=$(MAROCK_CMD_OPENSSL_OVERRIDE=openssl run_case "$d")
-    [[ $rc -eq 6 ]]; check "tampered manifest rejected by real openssl" $?
+    check_rc "tampered manifest rejected by real openssl" 6 "$rc"
 else
     echo "SKIP: openssl not available"
 fi

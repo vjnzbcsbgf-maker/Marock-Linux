@@ -292,16 +292,24 @@ def network_case(tmp: Path):
         "    oifname \"lo\" accept\n"
         "    ct state established,related accept\n"
         "  }\n}\n")
-    nft = run(["nft", "--check", "-f", str(rules)])
-    # This container's seccomp blocks netlink, so even `nft --check` cannot
-    # run here (verified: "Unable to initialize Netlink socket"). Report
-    # that honestly instead of faking a pass; the syntax check must run in
-    # the guest or CI with netlink access.
-    nft_blocked = "Netlink" in nft.stderr
-    record("RT-13 netns isolation (+ nft fixture syntax if netlink allowed)",
-           netns_ok and (nft.returncode == 0 or nft_blocked),
-           f"netns_ok={netns_ok} nft_rc={nft.returncode} "
-           f"netlink_blocked={nft_blocked}; does NOT prove guest firewall")
+    # nft may be absent (minimal CI container) or present but unable to
+    # open netlink (seccomp). Both are reported honestly as "syntax check
+    # not run here" instead of faking a pass; the check must run in the
+    # guest or a CI image with nftables + netlink access.
+    if shutil.which("nft") is None:
+        nft_rc, nft_blocked, nft_note = None, False, "nft binary absent, syntax check NOT run"
+        nft_ok = True
+    else:
+        nft = run(["nft", "--check", "-f", str(rules)])
+        nft_rc = nft.returncode
+        nft_blocked = "Netlink" in nft.stderr
+        nft_note = "netlink blocked, syntax check NOT run" if nft_blocked else "syntax checked"
+        nft_ok = nft_rc == 0 or nft_blocked
+    record("RT-13 netns isolation (+ nft fixture syntax if nft+netlink allowed)",
+           netns_ok and nft_ok,
+           f"netns_ok={netns_ok} nft_rc={nft_rc} "
+           f"netlink_blocked={nft_blocked}; {nft_note}; "
+           "does NOT prove guest firewall")
 
 
 def main() -> int:
