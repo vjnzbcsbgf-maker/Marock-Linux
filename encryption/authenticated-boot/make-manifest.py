@@ -33,7 +33,7 @@ def main() -> int:
     p.add_argument("--marock-version", required=True, help="e.g. 0.1.0")
     p.add_argument("--security-version", required=True, type=int,
                    help="monotonic anti-rollback counter, only ever increases")
-    p.add_argument("--tails-base", default="7.19")
+    p.add_argument("--tails-base", default="7.19.1")
     p.add_argument("--kernel-version", required=True)
     p.add_argument("--verity-root-hash", required=True,
                    help="dm-verity root hash, 64 lowercase hex chars (SHA-256)")

@@ -4,7 +4,7 @@
 # contract those mechanisms must satisfy.
 layers:
   - name: "base-system"
-    content: "upstream Tails 7.19 squashfs + Marock files from this repo"
+    content: "upstream Tails 7.19.1 squashfs + Marock files from this repo"
     mount: "read-only"
     integrity: "Secure Mode: dm-verity root hash checked against signed manifest before mount; Normal Mode: upstream behavior"
     writes: "never; any base change means a new signed image"
@@ -27,7 +27,7 @@ identity:
       ID: "marock"
       ID_LIKE: "debian"
       VERSION_ID: "0.1-experimental"   # bump per release; never claim stable early
-      PRETTY_NAME: "Marock Linux 0.1 (experimental, based on Tails 7.19)"
+      PRETTY_NAME: "Marock Linux 0.1 (experimental, based on Tails 7.19.1)"
     rationale: >-
       Honest identification for support and bug reports: Marock is not stock
       Tails and must not file/accept reports as if it were. Contains no
@@ -50,7 +50,7 @@ mount_hardening:
     note: "suid binaries inside the verified base keep upstream semantics; do not blanket-nosuid the rootfs"
 
 apt:
-  sources: "pinned to the Debian snapshot used to build Tails 7.19; snapshot timestamp recorded in release manifest"
+  sources: "pinned to the Debian snapshot used to build Tails 7.19.1; snapshot timestamp recorded in release manifest"
   third_party_repositories: "forbidden"
   automatic_upgrades: "disabled; updates = rebase onto newer verified Tails release"
   runtime_apt_in_secure_mode: "disabled (immutable verified rootfs)"

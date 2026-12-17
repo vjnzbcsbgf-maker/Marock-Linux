@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # CI contract wrapper (.github/workflows/build-marock.yml):
-#   build/fetch-tails.sh --version 7.19 --out .cache/
+#   build/fetch-tails.sh --version "$TAILS_VERSION" --out .cache/
 # Downloads the official Tails ISO into --out and verifies SHA-256
 # against the official IDF + pins and the OpenPGP signature.
 # Implementation: build/scripts/fetch-verify.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=config.env
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/config.env"
 VERSION="" OUT="" EXTRA=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -20,7 +23,7 @@ done
 # Bare --dry-run (CI harness) uses defaults; real runs require the flags.
 for a in "${EXTRA[@]}"; do
     if [ "${a}" = "--dry-run" ]; then
-        VERSION="${VERSION:-7.19}"; OUT="${OUT:-.cache/}"
+        VERSION="${VERSION:-$TAILS_VERSION}"; OUT="${OUT:-.cache/}"
     fi
 done
 [ -n "${VERSION}" ] || { echo "ERROR: --version is required" >&2; exit 1; }
@@ -28,9 +31,6 @@ done
 
 # Version must match the pin in build/config.env; bumping Tails is a
 # deliberate pin change, never a silent CI parameter change.
-# shellcheck source=config.env
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/config.env"
 [ "${VERSION}" = "${TAILS_VERSION}" ] || {
     echo "ERROR: --version ${VERSION} != pinned TAILS_VERSION ${TAILS_VERSION} (build/config.env)" >&2
     exit 1

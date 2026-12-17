@@ -27,8 +27,8 @@ def main() -> int:
     for field in ("condition:", "justification:", "source:", "verify:"):
         if text.count(field) < len(adds):
             errors.append(f"each addition needs {field} ({len(adds)} adds)")
-    if 'version: "7.19"' not in text:
-        errors.append("base must pin Tails 7.19 (baseline)")
+    if 'version: "7.19.1"' not in text:
+        errors.append("base must pin Tails 7.19.1 (baseline)")
     fs = (HERE / "filesystem.yaml").read_text(encoding="utf-8")
     for needle in ("read-only", "tmpfs", "LUKS2", "machine_id"):
         if needle not in fs:
@@ -37,7 +37,7 @@ def main() -> int:
         print("FAIL: " + "; ".join(errors))
         return 1
     print(f"OK: {len(adds)} conditional additions {adds}, 0 removals, "
-          "0 version changes, base Tails 7.19")
+          "0 version changes, base Tails 7.19.1")
     return 0
 
 

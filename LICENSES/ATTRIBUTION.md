@@ -4,7 +4,7 @@ Marock Linux is an independent derivative work. It is not Tails, is not
 affiliated with or endorsed by the Tails project, The Tor Project, Inc.,
 or Debian.
 
-- Based on **Tails 7.19** (https://tails.net), Copyright (C) Tails
+- Based on **Tails 7.19.1** (https://tails.net), Copyright (C) Tails
   developers, GPL-3.0-or-later. Source:
   https://gitlab.tails.net/tails/tails.git (exact tag/commit pinned in
   each release manifest).

@@ -23,7 +23,7 @@ usage() {
 Usage: make-installer-image.sh [--dry-run] [--force] [--input ISO]
                                [--output IMG] [--version VER]
 
-  --input ISO    verified Tails ISO (default: .cache/tails-amd64-7.19.iso)
+  --input ISO    verified Tails ISO (default: .cache/<pinned Tails ISO>)
   --output IMG   default: build/out/marock-linux-<ver>-installer-amd64.img
   --version VER  default: 0.2.0-experimental
 EOF
@@ -101,7 +101,7 @@ mkdir -p "${STAGING}/overlay/usr/sbin" "${STAGING}/overlay/usr/lib/x86_64-linux-
 CRYPTSETUP_BIN="$(command -v cryptsetup || true)"
 [ -n "${CRYPTSETUP_BIN}" ] || die "cryptsetup not found on build host (apt install cryptsetup-bin)"
 cp "${CRYPTSETUP_BIN}" "${STAGING}/overlay/usr/sbin/cryptsetup"
-# Bundle ONLY libs missing from Tails 7.19 initrd (libcryptsetup,
+# Bundle ONLY libs missing from the Tails initrd (libcryptsetup,
 # libargon2, libjson-c). Full ldd closure overwrites initrd Debian libc
 # with build-host libc and panics init (GLIBC_PRIVATE, QEMU-verified).
 for libname in libcryptsetup.so.12 libargon2.so.1 libjson-c.so.5; do

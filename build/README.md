@@ -8,7 +8,7 @@ documented for such a host and is not simulated here.
 ## Quick start
 
 ```sh
-make -C build fetch      # download + verify Tails 7.19 ISO -> .cache/
+make -C build fetch      # download + verify Tails 7.19.1 ISO -> .cache/
 make -C build remaster   # build Marock prototype ISO -> build/out/
 make -C build repro      # build twice, require bit-identical output
 make -C build inspect    # boot info + injected /marock tree
@@ -50,7 +50,7 @@ be used for release artifacts.
 
 ## Reproducibility
 
-- `SOURCE_DATE_EPOCH` pinned in `config.env` (Tails 7.19 release date,
+- `SOURCE_DATE_EPOCH` pinned in `config.env` (Tails 7.19.1 release date,
   overridable; value used is recorded in `/marock/manifest.json`).
 - Staging file modes/timestamps normalized; injected-file timestamps and
   volume modification date set from the epoch; manifest JSON sorted keys;
@@ -81,9 +81,9 @@ be used for release artifacts.
 secrets) calls exactly:
 
 ```sh
-build/fetch-tails.sh  --version 7.19 --out .cache/
-build/verify-tails.sh --version 7.19 --dir .cache/
-build/remaster.sh --tails-iso .cache/tails-amd64-7.19.iso \
+build/fetch-tails.sh  --version 7.19.1 --out .cache/
+build/verify-tails.sh --version 7.19.1 --dir .cache/
+build/remaster.sh --tails-iso .cache/tails-amd64-7.19.1.iso \
                   --channel experimental --out build/out/
 ```
 

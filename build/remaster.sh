@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # CI contract wrapper (.github/workflows/build-marock.yml):
-#   build/remaster.sh --tails-iso .cache/tails-amd64-7.19.iso \
+#   build/remaster.sh --tails-iso .cache/$TAILS_ISO_FILENAME \
 #                     --channel experimental --out build/out/
 # Produces <out>/marock-linux-<version>-<channel>-amd64.iso (+ .sha256
 # + .build.json). Implementation: build/scripts/remaster.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=config.env
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/config.env"
 TAILS_ISO="" CHANNEL="experimental" OUT="" EXTRA=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -20,7 +23,7 @@ while [ "$#" -gt 0 ]; do
 done
 for a in "${EXTRA[@]}"; do
     if [ "${a}" = "--dry-run" ]; then
-        TAILS_ISO="${TAILS_ISO:-.cache/tails-amd64-7.19.iso}"
+        TAILS_ISO="${TAILS_ISO:-.cache/$TAILS_ISO_FILENAME}"
         OUT="${OUT:-build/out/}"
     fi
 done
@@ -31,9 +34,6 @@ case "${CHANNEL}" in
     *) echo "ERROR: --channel must be experimental or testing" >&2; exit 1 ;;
 esac
 
-# shellcheck source=config.env
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/config.env"
 case " ${EXTRA[*]} " in *" --dry-run "*) ;; *) mkdir -p "${OUT}" ;; esac
 OUT_ABS="$(cd -- "${OUT}" 2>/dev/null && pwd || printf '%s' "${OUT}")"
 MAROCK_CHANNEL="${CHANNEL}" exec "${SCRIPT_DIR}/scripts/remaster.sh" \

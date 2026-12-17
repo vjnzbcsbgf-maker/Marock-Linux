@@ -3,7 +3,7 @@
 **Privacy is architecture. Security is verification.**
 
 Marock Linux is an independent, extreme-privacy live operating system derived
-from **Tails 7.19** (stable, 2026-12-08), for x86_64/UEFI — target hardware:
+from **Tails 7.19.1** (stable, 2026-12-17), for x86_64/UEFI — target hardware:
 Lenovo IdeaPad L340-15API (Ryzen 7 3700U, Radeon Vega 10) and compatible PCs.
 
 > **Status: 0.2.0 experimental installer image** (0.1.0 ISO also built).
@@ -71,7 +71,7 @@ Lenovo IdeaPad L340-15API (Ryzen 7 3700U, Radeon Vega 10) and compatible PCs.
 ## Build
 
 GitHub Actions (`.github/workflows/build-marock.yml`) builds in a Debian
-Trixie container: test harness, fetch + verify official Tails 7.19 ISO
+Trixie container: test harness, fetch + verify official Tails 7.19.1 ISO
 (SHA-256 + OpenPGP), deterministic remaster, checksums/metadata artifacts.
 Locally: `make -C build` — see `build/README.md`. The ISO is a release asset,
 never committed to git.
@@ -94,7 +94,7 @@ Tor Project. "Tails" is a trademark of The Tor Project, Inc.
 ## En español
 
 Marock Linux es un sistema operativo live de privacidad extrema derivado de
-**Tails 7.19**, para x86_64/UEFI, pensado para la Lenovo IdeaPad L340-15API.
+**Tails 7.19.1**, para x86_64/UEFI, pensado para la Lenovo IdeaPad L340-15API.
 
 **Estado: prototipo experimental 0.1.0, no listo para producción.**
 

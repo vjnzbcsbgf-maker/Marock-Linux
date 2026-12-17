@@ -1,9 +1,9 @@
-# Marock Linux package delta over Tails 7.19 (baseline 2026-12-16).
+# Marock Linux package delta over Tails 7.19.1 (baseline 2026-12-16).
 # Rule: default is "keep upstream". Every entry needs justification,
 # a source pin and a verification step. Validated by check_delta.py.
 base:
   distribution: "Tails"
-  version: "7.19"
+  version: "7.19.1"
   released: "2026-12-08"
   # Fill from the signature-verified official ISO at build time (Agent 04/29).
   # Never invent this value; an empty pin must fail the release checklist.
@@ -20,7 +20,7 @@ add:
       08/11) and cryptsetup (LUKS2 system/persistence partitions, Agent 10).
       Expected already present because Tails Persistent Storage uses LUKS;
       add nothing if dpkg-query on the extracted upstream image finds it.
-    source: "same Debian snapshot as Tails 7.19 build; record .deb sha256"
+    source: "same Debian snapshot as Tails 7.19.1 build; record .deb sha256"
     verify: "dpkg-query -W -f='${Package} ${Version} ${Architecture}\\n' cryptsetup-bin"
   - package: "nftables"
     condition: "only-if-absent-from-upstream-squashfs"
@@ -28,7 +28,7 @@ add:
       Anti-Chupon accounting and default-deny additions (Agents 16/18) are
       nftables rules layered over, never replacing, Tails Tor enforcement.
       If upstream already provides nft or iptables-nft, add nothing.
-    source: "same Debian snapshot as Tails 7.19 build; record .deb sha256"
+    source: "same Debian snapshot as Tails 7.19.1 build; record .deb sha256"
     verify: "dpkg-query -W -f='${Package} ${Version} ${Architecture}\\n' nftables"
 
 remove: []

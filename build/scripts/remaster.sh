@@ -36,7 +36,7 @@ usage() {
 Usage: remaster.sh [--dry-run] [--force] [--input ISO] [--output ISO]
                    [--append-initramfs-overlay] [--allow-unverified-input]
 
-  --input ISO                  upstream ISO (default: .cache/tails-amd64-7.19.iso)
+  --input ISO                  upstream ISO (default: .cache/<pinned Tails ISO>)
   --output ISO                 output (default: build/out/marock-linux-<ver>-amd64.iso)
   --force                      overwrite an existing output
   --append-initramfs-overlay   EXPERIMENTAL: append a deterministic cpio.gz

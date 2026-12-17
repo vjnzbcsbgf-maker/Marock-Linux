@@ -1,6 +1,9 @@
 # Marock Linux 0.2.0 experimental — hoja de prueba (Lenovo)
 
 Imagen: `marock-linux-0.2.0-experimental-installer-amd64.img`
+Base: Tails 7.19.1 (2026-12-17, kernel 6.12.122), verificada por SHA-256 +
+OpenPGP. SHA-256 local de la .img: `6df3797a15d53816008252739d2fd9f691dfaa995265764420bbbe1b2a53ca41`
+(el de GitHub Actions debe coincidir si la build es reproducible entre hosts).
 Experimental, no auditada. Secure Boot **no** se afirma todavía (falta
 enrolar la llave MOK de Marock).
 

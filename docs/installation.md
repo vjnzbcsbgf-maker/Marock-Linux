@@ -1,6 +1,6 @@
 # Marock Linux — Installation
 
-> **Status: experimental.** Marock Linux is derived from Tails 7.19
+> **Status: experimental.** Marock Linux is derived from Tails 7.19.1
 > (released 2026-12-08). The prototype image is a remaster of the official,
 > signature-verified Tails ISO. Remastering breaks the upstream Secure Boot
 > signatures: Secure Boot only works again after you enroll the Marock MOK
