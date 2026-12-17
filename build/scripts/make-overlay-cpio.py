@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Build a deterministic gzip'd newc cpio archive from a directory tree.
 
-Used only by remaster.sh --append-initramfs-overlay: the Linux kernel
-accepts concatenated initramfs archives, so appending this archive to the
-upstream initrd places the Marock hook payload at /marock/... in the early
-boot environment without unpacking/repacking the upstream initrd.
+Used by remaster.sh: the Linux kernel accepts concatenated initramfs
+archives, so appending this archive to the upstream initrd places the
+Marock overlay (scripts/init-bottom/0060-marock-apps + /marock-rootfs
+apps tree + /marock payload) in the early boot environment without
+unpacking/repacking the upstream initrd. The init-bottom hook copies
+/marock-rootfs into the live rootfs at boot (Normal and Secure modes).
 
 Determinism: entries sorted by path, uid/gid 0, mtime = SOURCE_DATE_EPOCH,
-gzip header mtime fixed, no filename in gzip header.
-
-Honesty note: presence in the initramfs is not execution. Wiring a hook into
-live-boot's script sequence is Agent 07 / source-path work; this payload is
-inert until then and is labeled experimental wherever it is offered.
+gzip header mtime fixed, no filename in gzip header. File/dir modes are
+preserved from the staging tree; symlinks (e.g. systemd *.wants
+enablement links) are stored as symlinks, never followed.
 """
 
 import argparse
 import gzip
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -38,7 +39,8 @@ def main() -> int:
     ap.add_argument("src_dir", type=Path, help="tree to archive (paths kept relative)")
     ap.add_argument("output", type=Path, help="output .cpio.gz")
     ap.add_argument("--prefix", default="marock",
-                    help="path prefix inside the archive (default: marock)")
+                    help="path prefix inside the archive (default: marock; "
+                         "empty string archives at the initrd root)")
     ap.add_argument("--epoch", type=int,
                     default=int(os.environ.get("SOURCE_DATE_EPOCH", "0")))
     args = ap.parse_args()
@@ -46,25 +48,37 @@ def main() -> int:
     if not args.src_dir.is_dir():
         sys.exit(f"error: {args.src_dir} is not a directory")
 
-    paths = sorted(p for p in args.src_dir.rglob("*"))
+    prefix = args.prefix.strip("/")
+
+    def arcname(p: Path) -> str:
+        rel = p.relative_to(args.src_dir).as_posix()
+        return f"{prefix}/{rel}" if prefix else rel
+
+    paths = sorted(args.src_dir.rglob("*"),
+                   key=lambda p: p.relative_to(args.src_dir).as_posix())
     archive = b""
     ino = 1
     # Prefix directory entries first so extraction order is well-defined.
-    dirs = [args.prefix] + [
-        f"{args.prefix}/{p.relative_to(args.src_dir).as_posix()}"
-        for p in paths if p.is_dir()
-    ]
-    for d in sorted(set(dirs)):
-        archive += newc_entry(d, 0o040755, b"", args.epoch, ino)
-        ino += 1
+    if prefix:
+        parts = prefix.split("/")
+        for i in range(1, len(parts) + 1):
+            archive += newc_entry("/".join(parts[:i]), 0o040755, b"",
+                                  args.epoch, ino)
+            ino += 1
     for p in paths:
-        if p.is_dir():
-            continue
-        if p.is_symlink() or not p.is_file():
-            sys.exit(f"error: refusing non-regular file in overlay: {p}")
-        mode = 0o100755 if os.access(p, os.X_OK) else 0o100644
-        name = f"{args.prefix}/{p.relative_to(args.src_dir).as_posix()}"
-        archive += newc_entry(name, mode, p.read_bytes(), args.epoch, ino)
+        st = p.lstat()
+        mode = stat.S_IMODE(st.st_mode)
+        if p.is_symlink():
+            archive += newc_entry(arcname(p), 0o120000 | mode,
+                                  os.readlink(p).encode(), args.epoch, ino)
+        elif p.is_dir():
+            archive += newc_entry(arcname(p), 0o040000 | mode, b"",
+                                  args.epoch, ino)
+        elif p.is_file():
+            archive += newc_entry(arcname(p), 0o100000 | mode,
+                                  p.read_bytes(), args.epoch, ino)
+        else:
+            sys.exit(f"error: refusing special file in overlay: {p}")
         ino += 1
     archive += newc_entry("TRAILER!!!", 0, b"", args.epoch, ino)
     archive += b"\0" * (-len(archive) % 512)

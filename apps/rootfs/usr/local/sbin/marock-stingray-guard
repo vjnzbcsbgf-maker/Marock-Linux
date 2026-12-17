@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Marock Anti-Stingray guard: rogue-network monitor loop.
+
+Every 30 s runs stingray.guard_check(): evil-twin / BSSID-pin /
+gateway-MAC / rogue-DHCP / LAN-DNS heuristics. On high or critical
+findings it writes /run/marock/alerts.json, logs to the journal,
+notifies the amnesia desktop session when reachable, and — only if
+autodisconnect is enabled in /etc/marock/stingray.conf (default ON,
+documented in the GUI) — disconnects Wi-Fi when we are joined to a
+suspect AP (connected evil twin, gateway spoof, rogue DHCP).
+
+Fail-soft: no nmcli / no Wi-Fi / any exception just logs and keeps
+looping; the guard must never take the network down by crashing.
+Honest scope: this cannot detect a cellular IMSI catcher (no SDR /
+modem radio on this laptop); it kills the WWAN surface and defends
+the Wi-Fi side. See stingray.py docstring.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib/marock")
+try:
+    import stingray
+except Exception as exc:  # pragma: no cover - boot environment
+    print("marock-stingray-guard: stingray module unavailable: %s" % exc,
+          file=sys.stderr)
+    sys.exit(0)
+
+INTERVAL = 30
+DISCONNECT_TYPES = ("connected_evil_twin", "gateway_mac_changed",
+                    "rogue_dhcp", "security_changed")
+
+
+def log(msg):
+    print("marock-stingray-guard: %s" % msg, flush=True)
+
+
+def notify(title, body):
+    """Best-effort desktop notification to the amnesia session."""
+    bus = "/run/user/1000/bus"
+    if not os.path.exists(bus):
+        return
+    try:
+        subprocess.run(
+            ["runuser", "-u", "amnesia", "--", "env",
+             "DBUS_SESSION_BUS_ADDRESS=unix:path=%s" % bus,
+             "notify-send", "-u", "critical", title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def write_alerts(findings):
+    try:
+        os.makedirs(os.path.dirname(stingray.ALERTS_PATH), exist_ok=True)
+        tmp = stingray.ALERTS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"at": int(time.time()), "findings": findings},
+                      fh, ensure_ascii=False)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, stingray.ALERTS_PATH)
+    except OSError as exc:
+        log("no se pudo escribir alerts.json: %s" % exc)
+
+
+def one_cycle():
+    conf = stingray.guard_config()
+    if not conf.get("enabled", True):
+        return
+    result = stingray.guard_check()
+    serious = [f for f in result["findings"]
+               if f["severity"] in ("high", "critical")]
+    if not serious:
+        return
+    write_alerts(serious)
+    for f in serious:
+        log("[%s] %s: %s" % (f["severity"], f["type"], f["detail_es"]))
+    worst = serious[0]
+    notify("Marock Anti-Stingray: red sospechosa",
+           worst["detail_es"])
+    suspect_joined = [f for f in serious
+                      if f["type"] in DISCONNECT_TYPES]
+    if suspect_joined and conf.get("autodisconnect", True):
+        res = stingray.disconnect_wifi(
+            device=result["connection"].get("device"))
+        log("auto-desconexión Wi-Fi: %s" % res)
+        notify("Marock Anti-Stingray: Wi-Fi desconectado",
+               "Te uniste a un AP sospechoso (%s). Revisa la app "
+               "Marock Anti-Stingray antes de reconectar."
+               % suspect_joined[0]["type"])
+
+
+def main():
+    log("iniciando monitor anti redes falsas (cada %ds)" % INTERVAL)
+    while True:
+        try:
+            one_cycle()
+        except Exception as exc:  # fail-soft, never crash-loop the net
+            log("error en ciclo de guardia: %s" % exc)
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

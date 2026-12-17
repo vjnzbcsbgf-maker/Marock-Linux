@@ -1,0 +1,57 @@
+#!/bin/sh
+# Marock Tor rotation tick: send SIGNAL NEWNYM via the control port.
+# Interval lives in /etc/marock/tor-rotation.conf (ROTATION_MINUTES,
+# 0 = disabled, the default). The timer fires every minute; this script
+# only acts when the configured interval has elapsed since the last tick
+# stamp, so changing the interval needs no timer edit.
+# Honest note: NEWNYM builds fresh circuits but never changes the entry
+# guard, and rotating too often can harm anonymity. Default is OFF.
+set -eu
+
+CONF=/etc/marock/tor-rotation.conf
+STAMP=/run/marock/tor-rotate.stamp
+COOKIE=/run/tor/control.authcookie
+[ -f "$COOKIE" ] || COOKIE=/var/lib/tor/control_auth_cookie
+
+minutes=0
+if [ -f "$CONF" ]; then
+    minutes=$(sed -n 's/^ROTATION_MINUTES=\([0-9][0-9]*\)$/\1/p' "$CONF" | head -1)
+    [ -n "$minutes" ] || minutes=0
+fi
+[ "$minutes" -gt 0 ] 2>/dev/null || exit 0
+
+now=$(date +%s)
+if [ -f "$STAMP" ]; then
+    last=$(cat "$STAMP" 2>/dev/null || echo 0)
+    case "$last" in *[!0-9]*|'') last=0 ;; esac
+    elapsed=$(( (now - last) / 60 ))
+    [ "$elapsed" -ge "$minutes" ] || exit 0
+fi
+
+mkdir -p /run/marock
+printf '%s\n' "$now" > "$STAMP"
+
+# Talk to the control port with python3 stdlib (no nc/socat dependency).
+COOKIE="$COOKIE" python3 - <<'PYEOF'
+import os, socket, sys
+cookie_path = os.environ["COOKIE"]
+try:
+    with open(cookie_path, "rb") as fh:
+        cookie = fh.read().hex().upper()
+except OSError:
+    cookie = ""
+try:
+    sock = socket.create_connection(("127.0.0.1", 9051), timeout=10)
+    auth = ("AUTHENTICATE " + cookie).strip()
+    sock.sendall((auth + "\r\nSIGNAL NEWNYM\r\nQUIT\r\n").encode())
+    reply = sock.recv(4096).decode("utf-8", "replace")
+    sock.close()
+except OSError as exc:
+    print(f"marock-tor-rotate: control port unreachable: {exc}",
+          file=sys.stderr)
+    sys.exit(1)
+if "250 OK" not in reply:
+    print(f"marock-tor-rotate: unexpected reply: {reply!r}",
+          file=sys.stderr)
+    sys.exit(1)
+PYEOF

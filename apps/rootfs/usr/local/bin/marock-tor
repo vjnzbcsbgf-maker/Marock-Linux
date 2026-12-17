@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""Marock Tor — Mapa de Relays y utilidades Tor (GUI Gtk3, español).
+
+Globo 3D (proyección ortográfica con cairo) con los relays reales del
+consenso de Tor, circuitos actuales, rotación de circuitos configurable
+y utilidades Tor. Todos los datos vienen del daemon marock-agentd
+(acciones tor_*) por /run/marock/agent.sock; si el daemon o Tor no
+responden se muestra el error, NUNCA relays inventados.
+
+Advertencias de anonimato (también visibles en la UI):
+  * Fijar países de entrada/salida reduce tu conjunto de anonimato y
+    puede identificarte. Lo automático de Tor es lo seguro.
+  * Fijar UN relay concreto (manual) es lo MÁS identificable; el relay
+    aleatorio forzado tampoco es como Tor elige. Ambos son opt-in y
+    "Volver a automático" restaura el default seguro en un clic.
+  * "Nueva identidad" (NEWNYM) no cambia tu guard de entrada.
+  * Rotar circuitos muy seguido puede dañar el anonimato.
+  * La "ubicación Tor" en vivo es el país del relay de salida según
+    geoip (aproximado), no tu ubicación real.
+  * Bridges ocultan a tu ISP que usas Tor, sin garantía absoluta;
+    VPN-sobre-Tor no se ofrece (suele dañar el anonimato).
+"""
+import argparse
+import hashlib
+import json
+import math
+import socket
+import time
+import sys
+
+SOCKET_PATH = "/run/marock/agent.sock"
+
+WARNING_PIN_RELAY = (
+    "⚠⚠ Fijar UN relay concreto es la opción MÁS identificable de "
+    "todas: casi nadie más usa exactamente ese relay como "
+    "entrada/salida, y un observador puede señalarte por eso. La "
+    "selección automática de Tor es lo seguro. ¿Continuar de todos "
+    "modos?")
+WARNING_RANDOM = (
+    "⚠ Forzar un relay aleatorio no es como Tor elige relays "
+    "(pondera por ancho de banda y fija guards por meses); hacerlo "
+    "reduce tu anonimato frente al default automático. ¿Continuar?")
+WARNING_PIN = (
+    "⚠ Fijar países de entrada/salida REDUCE tu conjunto de anonimato: "
+    "pocos usuarios comparten tus preferencias exactas de nodos y eso "
+    "puede identificarte. La selección automática de Tor es lo seguro. "
+    "¿Continuar de todos modos?")
+
+
+class AgentError(Exception):
+    pass
+
+
+def agent_call(action, params=None, timeout=30):
+    req = json.dumps({"action": action, "params": params or {}}) + "\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(SOCKET_PATH)
+            sock.sendall(req.encode("utf-8"))
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = sock.recv(262144)
+                if not chunk:
+                    break
+                buf += chunk
+    except (OSError, socket.timeout) as exc:
+        raise AgentError(
+            "No se pudo contactar al agente de Marock (%s): %s. "
+            "¿Está corriendo marock-agentd?" % (SOCKET_PATH, exc))
+    try:
+        resp = json.loads(buf.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise AgentError("Respuesta inválida del agente: %s" % exc)
+    if not resp.get("ok"):
+        raise AgentError(resp.get("error") or "Error desconocido del agente")
+    return resp.get("data") or {}
+
+
+def jitter(fingerprint):
+    """Deterministic ±4° offset from fingerprint hash (map spread)."""
+    digest = hashlib.sha256((fingerprint or "").encode()).digest()
+    return ((digest[0] / 255.0 - 0.5) * 8.0,
+            (digest[1] / 255.0 - 0.5) * 8.0)
+
+
+def project(lat, lon, lat0, lon0):
+    """Orthographic projection. Returns (x, y, visible) in unit circle."""
+    lat_r, lon_r = math.radians(lat), math.radians(lon - lon0)
+    lat0_r = math.radians(lat0)
+    cos_c = (math.sin(lat0_r) * math.sin(lat_r)
+             + math.cos(lat0_r) * math.cos(lat_r) * math.cos(lon_r))
+    x = math.cos(lat_r) * math.sin(lon_r)
+    y = (math.cos(lat0_r) * math.sin(lat_r)
+         - math.sin(lat0_r) * math.cos(lat_r) * math.cos(lon_r))
+    return x, y, cos_c > 0
+
+
+def slerp_points(lat1, lon1, lat2, lon2, steps=40):
+    """Great-circle interpolation between two lat/lon points."""
+    def vec(lat, lon):
+        la, lo = math.radians(lat), math.radians(lon)
+        return (math.cos(la) * math.cos(lo), math.cos(la) * math.sin(lo),
+                math.sin(la))
+    a, b = vec(lat1, lon1), vec(lat2, lon2)
+    dot = max(-1.0, min(1.0, sum(x * y for x, y in zip(a, b))))
+    angle = math.acos(dot)
+    if angle < 1e-6:
+        return [(lat1, lon1), (lat2, lon2)]
+    points = []
+    for i in range(steps + 1):
+        t = i / steps
+        wa = math.sin((1 - t) * angle) / math.sin(angle)
+        wb = math.sin(t * angle) / math.sin(angle)
+        x, y, z = (wa * a[k] + wb * b[k] for k in range(3))
+        points.append((math.degrees(math.asin(max(-1, min(1, z)))),
+                       math.degrees(math.atan2(y, x))))
+    return points
+
+
+def run_gui():
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, Gdk, GLib
+    except Exception as exc:
+        sys.stderr.write(
+            "Marock Tor necesita Gtk 3 (python3-gi), no disponible: %s\n"
+            % exc)
+        return 2
+
+    css = b"""
+    window { background-color: #000000; }
+    label, button, entry, combobox, checkbutton, spinbutton { color: #ffffff; }
+    button { background-color: #1a1a1a; border: 1px solid #444444;
+             border-radius: 6px; padding: 6px 14px; }
+    button:hover { background-color: #2a2a2a; }
+    entry, spinbutton { background-color: #111111; border: 1px solid #444444; }
+    .title { font-size: 24px; font-weight: bold; }
+    .subtitle { color: #aaaaaa; }
+    .warn { color: #ffaa33; }
+    .danger { color: #ff5555; font-weight: bold; }
+    .ok { color: #55ff88; }
+    notebook tab { background-color: #111111; color: #ffffff; padding: 8px; }
+    treeview { background-color: #0a0a0a; color: #ffffff; }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    class App(Gtk.Window):
+        def __init__(self):
+            super().__init__(title="Marock Tor — Mapa de Relays")
+            self.set_default_size(1040, 780)
+            self.relays = []
+            self.circuits = []
+            self.status_data = {}
+            self.lat0, self.lon0 = 20.0, -30.0
+            self.auto_rotate = True
+            self.drag_last = None
+            self.exit_country = None
+            self.location_log = []
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self.add(root)
+            header = Gtk.Box(spacing=10)
+            title = Gtk.Label(label="🧅 Marock Tor — Mapa de Relays")
+            title.get_style_context().add_class("title")
+            header.pack_start(title, False, False, 8)
+            self.status_label = Gtk.Label(label="Cargando…")
+            self.status_label.get_style_context().add_class("subtitle")
+            header.pack_start(self.status_label, False, False, 8)
+            refresh = Gtk.Button(label="↻ Actualizar")
+            refresh.connect("clicked", lambda *_: self.refresh())
+            header.pack_end(refresh, False, False, 8)
+            root.pack_start(header, False, False, 4)
+            self.location_label = Gtk.Label(
+                label="📍 Ubicación Tor (salida): cargando…")
+            self.location_label.get_style_context().add_class("title")
+            self.location_label.set_xalign(0)
+            root.pack_start(self.location_label, False, False, 2)
+            self.location_log_label = Gtk.Label(label="")
+            self.location_log_label.get_style_context().add_class(
+                "subtitle")
+            self.location_log_label.set_xalign(0)
+            self.location_log_label.set_line_wrap(True)
+            root.pack_start(self.location_log_label, False, False, 2)
+
+            self.globe = Gtk.DrawingArea()
+            self.globe.set_size_request(640, 420)
+            self.globe.add_events(Gdk.EventMask.BUTTON_PRESS_MASK
+                                  | Gdk.EventMask.BUTTON_RELEASE_MASK
+                                  | Gdk.EventMask.POINTER_MOTION_MASK)
+            self.globe.connect("draw", self.on_draw)
+            self.globe.connect("button-press-event", self.on_press)
+            self.globe.connect("button-release-event", self.on_release)
+            self.globe.connect("motion-notify-event", self.on_motion)
+            root.pack_start(self.globe, True, True, 0)
+
+            legend = Gtk.Box(spacing=14)
+            for text, color in (("● Guard", "#55ff88"),
+                                ("● Salida (Exit)", "#ffaa33"),
+                                ("● Guard+Salida", "#ff5555"),
+                                ("● Intermedio", "#66aaff"),
+                                ("— Circuito actual", "#ffffff")):
+                lab = Gtk.Label(label=text)
+                lab.override_color(Gtk.StateFlags.NORMAL,
+                                   Gdk.RGBA(*self._rgb(color)))
+                legend.pack_start(lab, False, False, 4)
+            self.rotate_check = Gtk.CheckButton(label="Rotación automática")
+            self.rotate_check.set_active(True)
+            self.rotate_check.connect(
+                "toggled",
+                lambda w: setattr(self, "auto_rotate", w.get_active()))
+            legend.pack_end(self.rotate_check, False, False, 8)
+            root.pack_start(legend, False, False, 2)
+
+            notebook = Gtk.Notebook()
+            notebook.append_page(self.page_relays(), Gtk.Label(label="Relays"))
+            notebook.append_page(self.page_rotation(),
+                                 Gtk.Label(label="Rotación"))
+            notebook.append_page(self.page_utils(),
+                                 Gtk.Label(label="Utilidades"))
+            root.pack_start(notebook, False, False, 4)
+
+            warn = Gtk.Label(label="⚠ Fijar países o un relay concreto "
+                                   "reduce tu anonimato (un relay es lo "
+                                   "más identificable). Lo automático "
+                                   "de Tor es lo seguro; esta app no "
+                                   "fija nada por defecto.")
+            warn.get_style_context().add_class("warn")
+            warn.set_line_wrap(True)
+            root.pack_start(warn, False, False, 4)
+
+            GLib.timeout_add(60, self.tick)
+            GLib.timeout_add(5000, self.poll_location)
+            self.refresh()
+            self.poll_location()
+
+        @staticmethod
+        def _rgb(hexcolor):
+            h = hexcolor.lstrip("#")
+            return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)) \
+                + (1.0,)
+
+        # ---------------------------------------------------------- data
+        def refresh(self):
+            try:
+                self.status_data = agent_call("tor_status")
+                data = agent_call("tor_relays", {"limit": 600})
+                self.relays = data.get("relays", [])
+                circ = agent_call("tor_circuits")
+                self.circuits = circ.get("circuits", [])
+                s = self.status_data
+                self.status_label.set_text(
+                    "Tor %s · bootstrap %s%% · %d circuitos · %d relays "
+                    "en consenso" % (
+                        s.get("version", "?"),
+                        s.get("bootstrap_percent", "?"),
+                        s.get("built_circuits", 0),
+                        data.get("total", 0)))
+                self.fill_relay_table(self.relays[:120])
+            except AgentError as exc:
+                self.status_label.set_text("⚠ " + str(exc))
+                self.relays, self.circuits = [], []
+            self.globe.queue_draw()
+
+        def poll_location(self):
+            """Live exit-location view: poll every 5 s, log changes."""
+            try:
+                loc = agent_call("tor_location")
+                circ = agent_call("tor_circuits")
+                self.circuits = circ.get("circuits", [])
+            except AgentError as exc:
+                self.location_label.set_text(
+                    "📍 Ubicación Tor: sin datos (%s)" % exc)
+                return True
+            exit_relay = loc.get("exit") or {}
+            country = loc.get("exit_country") or "??"
+            self.location_label.set_text(
+                "📍 Ubicación Tor (salida): %s · %s · guard %s "
+                "(aproximado, geoip)" % (
+                    country, exit_relay.get("name") or "?",
+                    loc.get("guard_country") or "??"))
+            if country != "??" and country != self.exit_country:
+                if self.exit_country is not None:
+                    stamp = time.strftime("%H:%M:%S")
+                    self.location_log.append(
+                        "%s salida %s → %s" % (
+                            stamp, self.exit_country, country))
+                    self.location_log = self.location_log[-5:]
+                    self.location_log_label.set_text(
+                        "Cambios de ubicación: "
+                        + " · ".join(self.location_log))
+                self.exit_country = country
+                self.globe.queue_draw()
+            return True
+
+        # --------------------------------------------------------- globe
+        def tick(self):
+            if self.auto_rotate and self.drag_last is None:
+                self.lon0 = (self.lon0 + 0.35) % 360.0
+                self.globe.queue_draw()
+            return True
+
+        def on_press(self, _w, event):
+            self.drag_last = (event.x, event.y)
+
+        def on_release(self, _w, _event):
+            self.drag_last = None
+
+        def on_motion(self, _w, event):
+            if self.drag_last is None:
+                return
+            dx = event.x - self.drag_last[0]
+            dy = event.y - self.drag_last[1]
+            self.drag_last = (event.x, event.y)
+            self.lon0 = (self.lon0 - dx * 0.4) % 360.0
+            self.lat0 = max(-80.0, min(80.0, self.lat0 + dy * 0.3))
+            self.globe.queue_draw()
+
+        def on_draw(self, widget, cr):
+            alloc = widget.get_allocation()
+            cx, cy = alloc.width / 2.0, alloc.height / 2.0
+            radius = min(cx, cy) - 12
+            cr.set_source_rgb(0, 0, 0)
+            cr.paint()
+            # Ocean disc + rim
+            cr.arc(cx, cy, radius, 0, 2 * math.pi)
+            cr.set_source_rgb(0.02, 0.05, 0.10)
+            cr.fill_preserve()
+            cr.set_source_rgb(0.25, 0.45, 0.70)
+            cr.set_line_width(1.5)
+            cr.stroke()
+            # Graticule
+            cr.set_source_rgba(0.3, 0.5, 0.8, 0.35)
+            cr.set_line_width(0.6)
+            for lat in range(-60, 61, 30):
+                self._draw_path(cr, cx, cy, radius,
+                                [(lat, lon) for lon in range(-180, 181, 4)])
+            for lon in range(-180, 180, 30):
+                self._draw_path(cr, cx, cy, radius,
+                                [(lat, lon) for lat in range(-88, 89, 4)])
+            # Highlight current exit country (live location)
+            for relay in self.relays:
+                if (self.exit_country
+                        and relay.get("country") == self.exit_country
+                        and relay.get("lat") is not None):
+                    x, y, visible = project(relay["lat"], relay["lon"],
+                                            self.lat0, self.lon0)
+                    if visible:
+                        cr.set_source_rgba(1, 0.2, 0.2, 0.9)
+                        cr.set_line_width(2.0)
+                        cr.arc(cx + x * radius, cy - y * radius, 16,
+                               0, 2 * math.pi)
+                        cr.stroke()
+                    break
+            # Relay dots
+            for relay in self.relays:
+                if relay.get("lat") is None:
+                    continue
+                dlat, dlon = jitter(relay.get("fingerprint"))
+                x, y, visible = project(relay["lat"] + dlat,
+                                        relay["lon"] + dlon,
+                                        self.lat0, self.lon0)
+                if not visible:
+                    continue
+                flags = relay.get("flags", [])
+                if "Guard" in flags and "Exit" in flags:
+                    color = (1.0, 0.33, 0.33)
+                elif "Guard" in flags:
+                    color = (0.33, 1.0, 0.53)
+                elif "Exit" in flags:
+                    color = (1.0, 0.67, 0.2)
+                else:
+                    color = (0.4, 0.67, 1.0)
+                cr.set_source_rgba(*color, 0.85)
+                cr.arc(cx + x * radius, cy - y * radius, 2.2,
+                       0, 2 * math.pi)
+                cr.fill()
+            # Current circuit arcs
+            cr.set_source_rgba(1, 1, 1, 0.9)
+            cr.set_line_width(1.6)
+            for circuit in self.circuits:
+                if circuit.get("status") != "BUILT":
+                    continue
+                hops = [h for h in circuit.get("path", [])
+                        if h.get("lat") is not None]
+                for first, second in zip(hops, hops[1:]):
+                    self._draw_path(
+                        cr, cx, cy, radius,
+                        slerp_points(first["lat"], first["lon"],
+                                     second["lat"], second["lon"]))
+                for hop in hops:
+                    x, y, visible = project(hop["lat"], hop["lon"],
+                                            self.lat0, self.lon0)
+                    if visible:
+                        cr.arc(cx + x * radius, cy - y * radius, 4,
+                               0, 2 * math.pi)
+                        cr.stroke()
+            if not self.relays:
+                cr.set_source_rgb(1, 0.67, 0.2)
+                cr.set_font_size(15)
+                cr.move_to(cx - 190, cy)
+                cr.show_text("Sin datos de relays (¿Tor arrancando?)")
+
+        def _draw_path(self, cr, cx, cy, radius, points):
+            pen_down = False
+            for lat, lon in points:
+                x, y, visible = project(lat, lon, self.lat0, self.lon0)
+                if not visible:
+                    pen_down = False
+                    continue
+                px, py = cx + x * radius, cy - y * radius
+                if pen_down:
+                    cr.line_to(px, py)
+                else:
+                    cr.move_to(px, py)
+                    pen_down = True
+            cr.stroke()
+
+        # --------------------------------------------------------- pages
+        def page_relays(self):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            controls = Gtk.Box(spacing=8)
+            controls.pack_start(Gtk.Label(label="País (ISO, ej. DE):"),
+                                False, False, 4)
+            self.country_entry = Gtk.Entry()
+            self.country_entry.set_max_length(2)
+            self.country_entry.set_width_chars(5)
+            controls.pack_start(self.country_entry, False, False, 0)
+            search = Gtk.Button(label="Buscar relays")
+            search.connect("clicked", self.on_search_country)
+            controls.pack_start(search, False, False, 0)
+            for label, action in (
+                    ("Fijar salida en este país", "tor_set_exit_country"),
+                    ("Fijar entrada en este país", "tor_set_entry_country"),
+                    ("Excluir este país", "tor_exclude_country")):
+                btn = Gtk.Button(label=label)
+                btn.connect("clicked", self.on_pin_country, action)
+                controls.pack_start(btn, False, False, 0)
+            box.pack_start(controls, False, False, 4)
+
+            self.store = Gtk.ListStore(str, str, str, str, str, str)
+            view = Gtk.TreeView(model=self.store)
+            self.relay_view = view
+            for i, title in enumerate(
+                    ("Relay", "País", "Ancho de banda", "Flags",
+                     "Fingerprint")):
+                view.append_column(Gtk.TreeViewColumn(
+                    title, Gtk.CellRendererText(), text=i))
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_size_request(-1, 150)
+            scroll.add(view)
+            box.pack_start(scroll, True, True, 0)
+            pick = Gtk.Box(spacing=8)
+            for label, action in (
+                    ("Usar relay seleccionado como salida",
+                     "tor_set_exit_relay"),
+                    ("Usar relay seleccionado como entrada",
+                     "tor_set_entry_relay")):
+                btn = Gtk.Button(label=label)
+                btn.connect("clicked", self.on_pin_relay, action)
+                pick.pack_start(btn, False, False, 0)
+            box.pack_start(pick, False, False, 4)
+            random_row = Gtk.Box(spacing=8)
+            random_row.pack_start(Gtk.Label(label="🎲 Relay aleatorio:"),
+                                  False, False, 4)
+            for label, role in (("Salida", "exit"), ("Entrada", "entry"),
+                                ("Ambos", "both")):
+                btn = Gtk.Button(label=label)
+                btn.connect("clicked", self.on_random_relay, role)
+                random_row.pack_start(btn, False, False, 0)
+            auto_btn = Gtk.Button(label="↩ Volver a automático (seguro)")
+            auto_btn.connect("clicked", lambda *_: self.call_and_report(
+                "tor_clear_node_prefs"))
+            random_row.pack_end(auto_btn, False, False, 0)
+            box.pack_start(random_row, False, False, 4)
+            return box
+
+        def fill_relay_table(self, relays):
+            self.store.clear()
+            for relay in relays:
+                self.store.append([
+                    relay.get("name") or "?",
+                    relay.get("country") or "??",
+                    "%d KB/s" % (relay.get("bandwidth", 0)),
+                    " ".join(relay.get("flags", [])),
+                    (relay.get("fingerprint") or "")[:16] + "…",
+                    relay.get("fingerprint") or "",
+                ])
+
+        def on_search_country(self, _btn):
+            cc = self.country_entry.get_text().strip().upper() or None
+            try:
+                data = agent_call("tor_relays",
+                                  {"limit": 600, "country": cc})
+                self.relays = data.get("relays", [])
+                self.fill_relay_table(self.relays[:200])
+                self.status_label.set_text(
+                    "%d relays%s" % (len(self.relays),
+                                     (" en " + cc) if cc else ""))
+            except AgentError as exc:
+                self.show_error(str(exc))
+            self.globe.queue_draw()
+
+        def on_pin_country(self, _btn, action):
+            cc = self.country_entry.get_text().strip().upper()
+            if len(cc) != 2:
+                self.show_error("Escribe un código de país ISO de 2 letras.")
+                return
+            if not self.confirm(WARNING_PIN):
+                return
+            self.call_and_report(action, {"country": cc})
+
+        def on_pin_relay(self, _btn, action):
+            selection = self.relay_view.get_selection()
+            _model, tree_iter = selection.get_selected()
+            if tree_iter is None:
+                self.show_error("Selecciona primero un relay de la tabla.")
+                return
+            fingerprint = self.store.get_value(tree_iter, 5)
+            name = self.store.get_value(tree_iter, 0)
+            if not fingerprint:
+                self.show_error("Ese relay no tiene fingerprint válido.")
+                return
+            if not self.confirm(
+                    WARNING_PIN_RELAY + "\n\nRelay: %s\n%s"
+                    % (name, fingerprint)):
+                return
+            self.call_and_report(action, {"fingerprint": fingerprint})
+
+        def on_random_relay(self, _btn, role):
+            if not self.confirm(WARNING_RANDOM):
+                return
+            try:
+                data = agent_call("tor_random_relay", {"role": role})
+            except AgentError as exc:
+                self.show_error(str(exc))
+                return
+            chosen = data.get("chosen") or {}
+            parts = ["%s: %s (%s)" % (r, (v or {}).get("name") or "?",
+                                      (v or {}).get("country") or "??")
+                     for r, v in chosen.items()]
+            self.status_label.set_text(
+                "🎲 Relay aleatorio → " + ", ".join(parts))
+            self.refresh()
+            self.poll_location()
+
+        def page_rotation(self):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            row = Gtk.Box(spacing=8)
+            row.pack_start(Gtk.Label(
+                label="Cambiar circuitos cada (minutos, 0 = desactivado):"),
+                False, False, 4)
+            self.rotation_spin = Gtk.SpinButton.new_with_range(0, 1440, 5)
+            self.rotation_spin.set_value(
+                self.status_data.get("rotation_minutes", 0))
+            row.pack_start(self.rotation_spin, False, False, 0)
+            apply_btn = Gtk.Button(label="Aplicar rotación")
+            apply_btn.connect("clicked", self.on_apply_rotation)
+            row.pack_start(apply_btn, False, False, 0)
+            newnym = Gtk.Button(label="🧅 Nueva identidad ahora")
+            newnym.connect("clicked", lambda *_: self.call_and_report(
+                "tor_new_identity"))
+            row.pack_start(newnym, False, False, 0)
+            box.pack_start(row, False, False, 4)
+            note = Gtk.Label(label=(
+                "Rotar muy seguido (menos de ~10 min) puede DAÑAR tu "
+                "anonimato: más salidas distintas, más patrones "
+                "enlazables. \"Nueva identidad\" no cambia tu guard de "
+                "entrada; Tor rota guards cada meses a propósito. "
+                "Lo automático es lo seguro."))
+            note.set_line_wrap(True)
+            note.get_style_context().add_class("warn")
+            box.pack_start(note, False, False, 4)
+            return box
+
+        def on_apply_rotation(self, _btn):
+            minutes = int(self.rotation_spin.get_value())
+            if 0 < minutes < 10 and not self.confirm(
+                    "⚠ Rotar cada %d min es muy frecuente y puede dañar "
+                    "tu anonimato. ¿Continuar?" % minutes):
+                return
+            self.call_and_report("tor_set_rotation",
+                                 {"minutes": minutes})
+
+        def page_utils(self):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            row = Gtk.Box(spacing=8)
+            for label, action in (
+                    ("Reiniciar Tor", "tor_restart"),
+                    ("Limpiar preferencias de nodos",
+                     "tor_clear_node_prefs"),
+                    ("Ver circuitos", None),
+                    ("Copiar fingerprint guard/salida", "copy")):
+                btn = Gtk.Button(label=label)
+                if action is None:
+                    btn.connect("clicked", self.on_show_circuits)
+                elif action == "copy":
+                    btn.connect("clicked", self.on_copy_fingerprints)
+                else:
+                    btn.connect("clicked",
+                                lambda _b, a=action:
+                                self.call_and_report(a))
+                row.pack_start(btn, False, False, 0)
+            box.pack_start(row, False, False, 4)
+            self.utils_label = Gtk.Label(label=(
+                "Comprueba que navegas por Tor en "
+                "check.torproject.org (ábrelo en Tor Browser). "
+                "El firewall y Anti-Chupón de Marock vigilan que solo "
+                "Tor salga a la red; míralos en Marock Control Center."))
+            self.utils_label.set_line_wrap(True)
+            box.pack_start(self.utils_label, False, False, 4)
+            isp_title = Gtk.Label(label="🛡 Protección ante ISP")
+            isp_title.get_style_context().add_class("title")
+            isp_title.set_xalign(0)
+            box.pack_start(isp_title, False, False, 4)
+            self.isp_label = Gtk.Label(label="Cargando estado ISP…")
+            self.isp_label.set_line_wrap(True)
+            self.isp_label.set_xalign(0)
+            box.pack_start(self.isp_label, False, False, 4)
+            bridge_row = Gtk.Box(spacing=8)
+            bridge_row.pack_start(Gtk.Label(label="Bridges:"),
+                                  False, False, 4)
+            self.bridge_combo = Gtk.ComboBoxText()
+            for mode, text in (("off", "Sin bridges"),
+                               ("obfs4", "obfs4"),
+                               ("snowflake", "Snowflake"),
+                               ("meek", "meek")):
+                self.bridge_combo.append(mode, text)
+            self.bridge_combo.set_active_id("off")
+            bridge_row.pack_start(self.bridge_combo, False, False, 0)
+            apply_bridge = Gtk.Button(label="Aplicar bridges")
+            apply_bridge.connect("clicked", self.on_apply_bridges)
+            bridge_row.pack_start(apply_bridge, False, False, 0)
+            box.pack_start(bridge_row, False, False, 4)
+            self.refresh_isp()
+            return box
+
+        def refresh_isp(self):
+            try:
+                isp = agent_call("tor_isp_status")
+                st = agent_call("status")
+            except AgentError as exc:
+                self.isp_label.set_text("⚠ " + str(exc))
+                return
+            firewall = st.get("firewall_mode") or "?"
+            leaks = ("firewall modo %s (solo Tor sale; DNS solo vía "
+                     "Tor; IPv6/LAN denegados en secure/lockdown)"
+                     % firewall)
+            if isp.get("bridges_in_use"):
+                state = ("bridges ACTIVOS (%s): tu ISP ve tráfico "
+                         "disfrazado, no Tor evidente"
+                         % (", ".join(isp.get("transports") or [])
+                            or "transporte desconocido"))
+            else:
+                state = ("sin bridges: tu ISP VE que usas Tor "
+                         "(no qué haces dentro)")
+            configured = isp.get("configured_bridge_modes") or []
+            self.isp_label.set_text(
+                "%s. Bridges configurados en torrc: %s. "
+                "Protección anti-fugas: %s. Sin garantía absoluta; "
+                "VPN-sobre-Tor no se ofrece (daña el anonimato). "
+                "Si un modo no está configurado, actívalo en la "
+                "pantalla de bienvenida (Welcome Screen)." % (
+                    state, ", ".join(configured) or "ninguno", leaks))
+
+        def on_apply_bridges(self, _btn):
+            mode = self.bridge_combo.get_active_id() or "off"
+            self.call_and_report("tor_set_bridges", {"mode": mode})
+            self.refresh_isp()
+
+        def on_show_circuits(self, _btn):
+            try:
+                data = agent_call("tor_circuits")
+                self.circuits = data.get("circuits", [])
+            except AgentError as exc:
+                self.show_error(str(exc))
+                return
+            lines = []
+            for circuit in self.circuits:
+                path = " → ".join(
+                    "%s (%s)" % (h.get("name") or "?",
+                                 h.get("country") or "??")
+                    for h in circuit.get("path", []))
+                lines.append("#%s %s %s" % (circuit.get("id"),
+                                            circuit.get("status"), path))
+            self.utils_label.set_text(
+                "\n".join(lines) or "Sin circuitos todavía.")
+            self.globe.queue_draw()
+
+        def on_copy_fingerprints(self, _btn):
+            fps = []
+            for circuit in self.circuits:
+                if circuit.get("status") == "BUILT" and circuit.get("path"):
+                    fps.append("guard=" + circuit["path"][0]["fingerprint"])
+                    fps.append("exit=" + circuit["path"][-1]["fingerprint"])
+                    break
+            if not fps:
+                self.show_error("No hay circuito construido todavía.")
+                return
+            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            clipboard.set_text(" ".join(fps), -1)
+            self.status_label.set_text("Fingerprints copiados.")
+
+        # -------------------------------------------------------- helpers
+        def call_and_report(self, action, params=None):
+            try:
+                data = agent_call(action, params)
+                note = data.get("warning") or data.get("note") or "OK"
+                self.status_label.set_text("✓ " + str(note))
+                self.refresh()
+            except AgentError as exc:
+                self.show_error(str(exc))
+
+        def confirm(self, text):
+            dialog = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.YES_NO, text=text)
+            response = dialog.run()
+            dialog.destroy()
+            return response == Gtk.ResponseType.YES
+
+        def show_error(self, text):
+            dialog = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.OK, text=text)
+            dialog.run()
+            dialog.destroy()
+
+    app = App()
+    app.connect("destroy", Gtk.main_quit)
+    app.show_all()
+    Gtk.main()
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="marock-tor",
+        description="Marock Tor — mapa 3D de relays, rotación de "
+                    "circuitos y utilidades Tor (vía marock-agentd).")
+    parser.parse_args(argv)
+    return run_gui()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

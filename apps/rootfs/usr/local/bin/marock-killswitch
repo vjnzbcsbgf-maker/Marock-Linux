@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Marock Killswitch — corte de red opcional si Tor cae (GUI Gtk3).
+
+OPCIONAL y desactivado por defecto. Si lo armas y Tor muere (o su
+bootstrap colapsa >30 s, nunca en los primeros 120 s tras arrancar),
+la guardia corta TODA la red: nftables drop-all + rfkill + Wi-Fi off,
+para que nada salga en claro sin Tor. Botón PANIC para corte manual
+inmediato. Restaurar es siempre manual.
+
+Límites honestos (también en la UI): el killswitch corta la red, NO
+borra datos (eso es el Duress PIN). Mientras está activado no hay
+conectividad hasta que restaures. Todo pasa por marock-agentd
+(acciones killswitch_*) en /run/marock/agent.sock.
+
+Log cifrado entre apagados: con contraseña propia guarda eventos,
+tiempo armado y si el apagado fue limpio; al desbloquear en el
+siguiente arranque muestra cuánto tiempo pasó y, si quedó armado y
+el apagado NO fue limpio, se auto-activa hasta restaurar manual.
+"""
+import argparse
+import json
+import socket
+import sys
+import time
+
+SOCKET_PATH = "/run/marock/agent.sock"
+
+
+class AgentError(Exception):
+    pass
+
+
+def agent_call(action, params=None, timeout=60):
+    req = json.dumps({"action": action, "params": params or {}}) + "\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(SOCKET_PATH)
+            sock.sendall(req.encode("utf-8"))
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = sock.recv(262144)
+                if not chunk:
+                    break
+                buf += chunk
+    except (OSError, socket.timeout) as exc:
+        raise AgentError(
+            "No se pudo contactar al agente de Marock (%s): %s. "
+            "¿Está corriendo marock-agentd?" % (SOCKET_PATH, exc))
+    try:
+        resp = json.loads(buf.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise AgentError("Respuesta inválida del agente: %s" % exc)
+    if not resp.get("ok"):
+        raise AgentError(resp.get("error") or "Error desconocido")
+    return resp.get("data") or {}
+
+
+def state_text(st):
+    if st.get("triggered"):
+        return ("ACTIVADO — RED CORTADA", "#ff4444")
+    if st.get("enabled"):
+        return ("ARMADO — vigilando Tor", "#ffaa00")
+    return ("DESARMADO (opcional, apagado)", "#888888")
+
+
+def run_gui():
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, Gdk, GLib
+    except Exception as exc:
+        sys.stderr.write("Marock Killswitch necesita Gtk 3 "
+                         "(python3-gi), no disponible: %s\n" % exc)
+        return 2
+
+    css = Gtk.CssProvider()
+    css.load_from_data(b"""
+        window { background-color: #000000; color: #ffffff; }
+        label { color: #ffffff; }
+        button { background-color: #1a1a1a; color: #ffffff;
+                 border: 1px solid #444444; padding: 8px; }
+        button.panic { background-color: #8b0000; color: #ffffff;
+                       font-weight: bold; font-size: 16px; }
+        button.restore { background-color: #14532d; color: #ffffff;
+                         font-weight: bold; }
+    """)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Gtk.Window(title="Marock Killswitch")
+    win.set_default_size(520, 560)
+    win.connect("destroy", Gtk.main_quit)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    box.set_margin_start(18); box.set_margin_end(18)
+    box.set_margin_top(18); box.set_margin_bottom(18)
+    win.add(box)
+
+    title = Gtk.Label()
+    title.set_markup("<span size='xx-large' weight='bold'>"
+                     "MAROCK KILLSWITCH</span>")
+    box.pack_start(title, False, False, 0)
+
+    status_label = Gtk.Label()
+    status_label.set_markup("<span size='x-large'>…</span>")
+    box.pack_start(status_label, False, False, 0)
+
+    health_label = Gtk.Label()
+    health_label.set_line_wrap(True)
+    box.pack_start(health_label, False, False, 0)
+
+    toggle_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                         spacing=10)
+    toggle_label = Gtk.Label(
+        label="Armar killswitch (opcional): si Tor cae, se corta "
+              "toda la red")
+    toggle_label.set_line_wrap(True)
+    switch = Gtk.Switch()
+    toggle_row.pack_start(toggle_label, True, True, 0)
+    toggle_row.pack_start(switch, False, False, 0)
+    box.pack_start(toggle_row, False, False, 0)
+
+    panic_btn = Gtk.Button(label="⛔ PANIC — CORTAR RED AHORA")
+    panic_btn.get_style_context().add_class("panic")
+    box.pack_start(panic_btn, False, False, 0)
+
+    restore_btn = Gtk.Button(label="Restaurar red")
+    restore_btn.get_style_context().add_class("restore")
+    box.pack_start(restore_btn, False, False, 0)
+
+    test_btn = Gtk.Button(label="Probar (Tor + reglas nft, sin cortar)")
+    box.pack_start(test_btn, False, False, 0)
+
+    msg_label = Gtk.Label()
+    msg_label.set_line_wrap(True)
+    box.pack_start(msg_label, False, False, 0)
+
+
+    # ---- encrypted log panel ----
+    log_title = Gtk.Label()
+    log_title.set_markup("<b>Log cifrado entre apagados</b>")
+    box.pack_start(log_title, False, False, 0)
+    log_label = Gtk.Label()
+    log_label.set_line_wrap(True)
+    box.pack_start(log_label, False, False, 0)
+    log_pass = Gtk.Entry()
+    log_pass.set_visibility(False)
+    log_pass.set_placeholder_text(
+        "Contraseña del log (mín. 12 caracteres)")
+    box.pack_start(log_pass, False, False, 0)
+    log_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                      spacing=10)
+    log_setup_btn = Gtk.Button(label="Configurar log")
+    log_unlock_btn = Gtk.Button(label="Desbloquear log")
+    log_row.pack_start(log_setup_btn, True, True, 0)
+    log_row.pack_start(log_unlock_btn, True, True, 0)
+    box.pack_start(log_row, False, False, 0)
+    log_events = Gtk.Label()
+    log_events.set_line_wrap(True)
+    log_events.set_selectable(True)
+    box.pack_start(log_events, False, False, 0)
+
+    def fmt_duration(seconds):
+        if seconds is None:
+            return "?"
+        seconds = int(seconds)
+        if seconds < 60:
+            return "%d s" % seconds
+        if seconds < 3600:
+            return "%d min" % (seconds // 60)
+        return "%.1f h" % (seconds / 3600.0)
+
+    def show_log(data, decision=None):
+        lines = []
+        if data.get("warning"):
+            lines.append("⚠ " + data["warning"])
+        summary = decision or data.get("summary") or {}
+        if summary:
+            lines.append(
+                "Tiempo armado total: %s · disparos: %s · "
+                "arranques: %s" % (
+                    fmt_duration(summary.get("total_armed_seconds")),
+                    summary.get("trigger_count"),
+                    summary.get("boot_count")))
+            if summary.get("elapsed_seconds") is not None:
+                lines.append(
+                    "Desde el último apagado: %s (aproximado; el "
+                    "reloj puede fallar antes de Tor/NTP) · "
+                    "apagado limpio: %s" % (
+                        fmt_duration(summary["elapsed_seconds"]),
+                        "sí" if summary.get("clean_shutdown")
+                        else "NO"))
+        log_label.set_text("\n".join(lines) or
+                           "Log sin desbloquear.")
+        events = data.get("events") or []
+        log_events.set_text("\n".join(
+            "%s  %s%s" % (
+                time.strftime("%d/%m %H:%M:%S",
+                              time.localtime(ev.get("ts") or 0)),
+                ev.get("event"),
+                (" — " + ev["detail"]) if ev.get("detail") else "")
+            for ev in events[-12:]))
+
+    def refresh_log():
+        try:
+            data = agent_call("killswitch_log_status")
+        except AgentError as exc:
+            log_label.set_text("Log: %s" % exc)
+            return
+        if not data.get("configured"):
+            log_label.set_text(
+                "Sin log cifrado todavía. Configura una contraseña "
+                "para guardar el estado entre apagados"
+                + ("" if data.get("persistent") else
+                   " (⚠ sin persistencia desbloqueada no "
+                   "sobrevivirá al apagado)") + ".")
+            return
+        show_log(data)
+
+    def on_log_setup(_btn):
+        try:
+            data = agent_call("killswitch_log_setup",
+                              {"passphrase": log_pass.get_text()})
+            log_pass.set_text("")
+            msg_label.set_text("Log cifrado configurado.")
+            show_log(data)
+        except AgentError as exc:
+            show_error(exc)
+        refresh_log()
+
+    def on_log_unlock(_btn):
+        try:
+            data = agent_call("killswitch_log_unlock",
+                              {"passphrase": log_pass.get_text()})
+            log_pass.set_text("")
+            decision = data.get("decision") or {}
+            show_log(data, decision)
+            if decision.get("should_auto_activate"):
+                msg_label.set_markup(
+                    "<span color='#ff4444'><b>El apagado anterior "
+                    "NO fue limpio y el killswitch estaba armado: "
+                    "auto-activando corte de red…</b></span>")
+                agent_call("killswitch_apply_boot_decision")
+                refresh()
+            else:
+                msg_label.set_text("Log desbloqueado.")
+        except AgentError as exc:
+            show_error(exc)
+        refresh_log()
+
+    log_setup_btn.connect("clicked", on_log_setup)
+    log_unlock_btn.connect("clicked", on_log_unlock)
+
+    notes = Gtk.Label()
+    notes.set_line_wrap(True)
+    notes.set_markup(
+        "<small>El killswitch corta la red a nivel nftables + rfkill; "
+        "NO borra datos (eso es el Duress PIN). Nunca se dispara en "
+        "los primeros 120 s tras arrancar ni con Tor sano. Mientras "
+        "esté activado no hay conectividad: restaurar es manual. "
+        "Bluetooth/WWAN quedan bloqueados tras restaurar "
+        "(privacidad Marock).</small>")
+    box.pack_start(notes, False, False, 0)
+
+    state = {"updating": False}
+
+    def show_error(exc):
+        msg_label.set_markup("<span color='#ff6666'>%s</span>" % exc)
+
+    def refresh():
+        try:
+            st = agent_call("killswitch_status")
+        except AgentError as exc:
+            show_error(exc)
+            return True
+        text, color = state_text(st)
+        status_label.set_markup(
+            "<span size='x-large' weight='bold' color='%s'>%s</span>"
+            % (color, text))
+        tor = "Tor: %s" % ("corriendo" if st.get("tor_running")
+                            else "CAÍDO")
+        if st.get("bootstrap") is not None:
+            tor += " · bootstrap %s%%" % st["bootstrap"]
+        if st.get("triggered") and st.get("since"):
+            tor += "\nActivado: %s (motivo: %s)" % (
+                time.strftime("%H:%M:%S",
+                              time.localtime(st["since"])),
+                st.get("reason") or "?")
+        health_label.set_text(tor)
+        state["updating"] = True
+        switch.set_active(bool(st.get("enabled")))
+        state["updating"] = False
+        restore_btn.set_sensitive(bool(st.get("triggered")))
+        panic_btn.set_sensitive(not st.get("triggered"))
+        return True
+
+    def confirm(text):
+        dlg = Gtk.MessageDialog(
+            transient_for=win, modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.OK_CANCEL, text=text)
+        resp = dlg.run()
+        dlg.destroy()
+        return resp == Gtk.ResponseType.OK
+
+    def on_switch(_sw, active):
+        if state["updating"]:
+            return
+        try:
+            agent_call("killswitch_set", {"enabled": bool(active)})
+            msg_label.set_text(
+                "Killswitch %s." % ("ARMADO" if active else "desarmado"))
+        except AgentError as exc:
+            show_error(exc)
+        refresh()
+
+    def on_panic(_btn):
+        if not confirm("¿Cortar TODA la red ahora mismo?\n\n"
+                       "Sin conectividad hasta que restaures "
+                       "manualmente."):
+            return
+        try:
+            data = agent_call("killswitch_panic")
+            msg_label.set_text("Red cortada: %s"
+                               % ", ".join(data.get("actions") or []))
+        except AgentError as exc:
+            show_error(exc)
+        refresh()
+
+    def on_restore(_btn):
+        try:
+            data = agent_call("killswitch_restore")
+            msg_label.set_text("Red restaurada: %s"
+                               % ", ".join(data.get("actions") or []))
+        except AgentError as exc:
+            show_error(exc)
+        refresh()
+
+    def on_test(_btn):
+        try:
+            data = agent_call("killswitch_test")
+            msg_label.set_text(
+                "Tor corriendo: %s · bootstrap: %s · reglas nft OK: %s"
+                % (data.get("tor_running"), data.get("bootstrap"),
+                   data.get("nft_syntax_ok")))
+        except AgentError as exc:
+            show_error(exc)
+
+    switch.connect("state-set", on_switch)
+    panic_btn.connect("clicked", on_panic)
+    restore_btn.connect("clicked", on_restore)
+    test_btn.connect("clicked", on_test)
+
+    refresh()
+    refresh_log()
+    GLib.timeout_add_seconds(5, refresh)
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="marock-killswitch",
+        description="Marock Killswitch: corte de red opcional si Tor "
+                    "cae (GUI). Desactivado por defecto.")
+    parser.parse_args(argv)
+    return run_gui()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

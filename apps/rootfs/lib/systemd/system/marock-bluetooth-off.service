@@ -1,0 +1,16 @@
+[Unit]
+Description=Marock Bluetooth off at boot (anti-tracking default)
+Before=bluetooth.service
+After=systemd-rfkill.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Fail-soft: missing rfkill/bluetooth must never block boot.
+ExecStart=-/usr/sbin/rfkill block bluetooth
+ExecStart=-/bin/systemctl mask bluetooth.service
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

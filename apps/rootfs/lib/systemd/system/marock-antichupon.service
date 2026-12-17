@@ -1,0 +1,17 @@
+[Unit]
+Description=Marock Anti-Chupon accounting counters (observe/alert only)
+Documentation=file:///etc/nftables/marock-antichupon.nft
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target NetworkManager.service
+After=local-fs.target marock-firewall.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Counters only: this table never permits or redirects traffic.
+ExecStart=/usr/sbin/nft -c -f /etc/nftables/marock-antichupon.nft
+ExecStart=/usr/sbin/nft -f /etc/nftables/marock-antichupon.nft
+
+[Install]
+WantedBy=multi-user.target

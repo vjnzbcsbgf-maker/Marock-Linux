@@ -1,0 +1,29 @@
+[Unit]
+Description=Marock Killswitch guard (optional; cuts network if Tor dies)
+After=NetworkManager.service marock-agentd.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/marock-killswitch-guard
+Restart=on-failure
+RestartSec=5
+# Root by design: loads nftables drop table + rfkill on trigger.
+# Idles doing nothing unless armed in /etc/marock/killswitch.conf.
+NoNewPrivileges=no
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadWritePaths=/etc/marock /run/marock
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

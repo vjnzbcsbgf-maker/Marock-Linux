@@ -1,0 +1,14 @@
+[Unit]
+Description=Marock Tor hardening (include torrc.d snippet)
+Before=tor@default.service tor.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Idempotent: append the %include line only if missing. Tails owns
+# /etc/tor/torrc; we add one include, never rewrite its configuration.
+ExecStart=/bin/sh -c 'grep -qxF "%%include /etc/tor/torrc.d/99-marock.conf" /etc/tor/torrc 2>/dev/null || echo "%%include /etc/tor/torrc.d/99-marock.conf" >> /etc/tor/torrc'
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+/scripts/init-bottom/copy_repartitioning_error_flag_file "$@"
+[ -e /conf/param.conf ] && . /conf/param.conf
+/scripts/init-bottom/early_patch "$@"
+[ -e /conf/param.conf ] && . /conf/param.conf
+/scripts/init-bottom/udev "$@"
+[ -e /conf/param.conf ] && . /conf/param.conf
+/scripts/init-bottom/plymouth "$@"
+[ -e /conf/param.conf ] && . /conf/param.conf
+/scripts/init-bottom/0060-marock-apps "$@"
+[ -e /conf/param.conf ] && . /conf/param.conf

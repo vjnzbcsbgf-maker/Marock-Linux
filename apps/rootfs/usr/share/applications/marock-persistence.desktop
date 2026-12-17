@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Persistencia Cifrada
+Comment=Crear, desbloquear y borrar la persistencia LUKS2
+Exec=marock-control --page persistence
+Icon=drive-removable-media
+Terminal=false
+Categories=System;Security;
+Keywords=marock;privacidad;cifrado;tor;

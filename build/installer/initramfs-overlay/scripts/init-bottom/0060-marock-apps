@@ -1,0 +1,105 @@
+#!/bin/sh
+# Marock apps installer (init-bottom: live rootfs already mounted at
+# ${rootmnt}, before switch_root).
+#
+# Copies the Marock apps tree embedded in this initrd at /marock-rootfs
+# (built from apps/rootfs/ in the repo: GNOME .desktop entries, ML
+# wallpaper + dconf defaults, privacy/encryption GUI tools, systemd
+# units, modprobe/sysctl/usbguard policy) into the live rootfs. The live
+# rootfs is a tmpfs overlay over the read-only squashfs, so the copy is
+# amnesic: it exists for this session only and never writes to the USB.
+#
+# Runs identically in Normal and Secure modes. It NEVER mounts, unlocks
+# or even probes LUKS partitions: in Normal Mode the encrypted BOOT /
+# SYSTEM / persistence partitions stay sealed and untouched, and the
+# session simply has no access to that data (Mario requirement).
+#
+# Fail-soft by design: any error is logged and boot continues. A broken
+# apps tree must never stop Normal Mode from booting.
+PREREQ=""
+prereqs() { echo "${PREREQ}"; }
+case "${1:-}" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+log() { echo "marock-apps: $*" >&2; }
+
+rootmnt=${rootmnt:-/root}
+src=/marock-rootfs
+copy_errors=0
+
+# Recursive merge copy. Plain `cp -a src/. rootmnt/` breaks on usrmerge:
+# the apps tree has real lib/ bin/ sbin/ dirs while the live rootfs has
+# them as symlinks to usr/lib etc., and cp refuses to overwrite a symlink
+# with a directory. So: descend through destination symlink-dirs into
+# their target, copy files/symlinks with cp -a (modes + links preserved,
+# systemd *.wants enablement links included).
+copy_tree() {
+    # $1 = source dir, $2 = destination dir (must exist)
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ -e "${entry}" ] || [ -L "${entry}" ] || continue
+        name=${entry##*/}
+        dest=$2/${name}
+        if [ -d "${entry}" ] && [ ! -L "${entry}" ]; then
+            if [ -L "${dest}" ]; then
+                target=$(readlink "${dest}") || target=""
+                case "${target}" in
+                    /*) dest=${rootmnt}${target} ;;
+                    *) dest=$2/${target} ;;
+                esac
+            fi
+            mkdir -p "${dest}" 2>/dev/null \
+                || { copy_errors=$((copy_errors + 1)); continue; }
+            chmod "$(stat -c %a "${entry}" 2>/dev/null || echo 755)" \
+                "${dest}" 2>/dev/null || true
+            copy_tree "${entry}" "${dest}"
+        else
+            cp -a "${entry}" "${dest}" 2>/dev/null \
+                || copy_errors=$((copy_errors + 1))
+        fi
+    done
+}
+
+if [ ! -d "${src}" ]; then
+    log "no /marock-rootfs embedded in initrd; skipping (stock session)"
+    exit 0
+fi
+if [ ! -d "${rootmnt}" ]; then
+    log "rootmnt ${rootmnt} not mounted; skipping Marock apps"
+    exit 0
+fi
+
+copy_tree "${src}" "${rootmnt}"
+if [ "${copy_errors}" -eq 0 ]; then
+    log "Marock apps rootfs installed into live session"
+else
+    log "WARNING: ${copy_errors} file(s) failed to copy; continuing boot"
+fi
+
+# Compile dconf system databases (wallpaper + GNOME defaults) so the
+# first login already sees them. Non-fatal: a stale db only loses defaults.
+if [ -x "${rootmnt}/usr/bin/dconf" ] && [ -d "${rootmnt}/etc/dconf/db" ]; then
+    chroot "${rootmnt}" /usr/bin/dconf update >/dev/null 2>&1 \
+        || log "dconf update failed (non-fatal; defaults may not apply)"
+fi
+
+# Refresh the linker cache only if the apps tree shipped shared libs.
+for lib in "${src}"/usr/local/lib/*.so*; do
+    [ -e "${lib}" ] || break
+    if [ -x "${rootmnt}/sbin/ldconfig" ]; then
+        chroot "${rootmnt}" /sbin/ldconfig >/dev/null 2>&1 \
+            || log "ldconfig failed (non-fatal)"
+    fi
+    break
+done
+
+# Enable Marock systemd units. Wants symlinks are created here instead of
+# shipped in the repo (snapshot uploads cannot carry symlinks).
+wants="${rootmnt}/lib/systemd/system/multi-user.target.wants"
+mkdir -p "${wants}" 2>/dev/null || true
+for unit in "${rootmnt}"/lib/systemd/system/marock-*.service; do
+    [ -e "${unit}" ] || continue
+    ln -sf "../$(basename "${unit}")" "${wants}/$(basename "${unit}")" 2>/dev/null || true
+done
+
+exit 0

@@ -1,0 +1,107 @@
+#!/bin/sh
+# marock-run -- per-app network choice launcher (Marock per-app network).
+#
+#   marock-run --mode=nonet -- <command...>
+#       Run the command with NO network at all: a private network
+#       namespace (systemd-run --user -p PrivateNetwork=yes, falling
+#       back to unshare --net). Loopback inside the namespace is down,
+#       so even local Tor SOCKS is unreachable. Use for offline tools:
+#       document editors, media players, anything that must not phone
+#       home. GUI apps still reach the display via the session bus /
+#       Wayland socket, which are not network-namespace resources.
+#
+#   marock-run --mode=tor -- <command...>
+#       Run normally. On Marock/Tails, application traffic is forced
+#       through Tor by the system firewall; direct egress is dropped
+#       (and counted by Anti-Chupon). This mode exists so launchers
+#       and .desktop entries can state the choice explicitly.
+#
+# There is deliberately no --mode=direct here: clearnet bypass is the
+# Unsafe Browser's job, with its warnings, not a silent launcher flag.
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: marock-run --mode=<nonet|tor> -- <command...>
+
+  --mode=nonet   run with no network (private network namespace)
+  --mode=tor     run normally (traffic forced through Tor by Marock/Tails)
+  -h, --help     show this help
+EOF
+}
+
+mode=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --mode=nonet|--mode=tor)
+            mode="${1#--mode=}"
+            shift
+            ;;
+        --mode)
+            shift
+            [ $# -gt 0 ] || { echo "marock-run: --mode needs a value" >&2; exit 2; }
+            mode="$1"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "marock-run: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$mode" in
+    nonet|tor) ;;
+    "")
+        echo "marock-run: --mode is required" >&2
+        usage >&2
+        exit 2
+        ;;
+    *)
+        echo "marock-run: invalid mode: $mode (expected nonet or tor)" >&2
+        exit 2
+        ;;
+esac
+
+if [ $# -eq 0 ]; then
+    echo "marock-run: no command given" >&2
+    usage >&2
+    exit 2
+fi
+
+if [ "$mode" = "tor" ]; then
+    exec "$@"
+fi
+
+# mode=nonet: private network namespace, no interfaces at all.
+if command -v systemd-run >/dev/null 2>&1; then
+    if systemd-run --user --scope --quiet \
+            -p PrivateNetwork=yes -- "$@"; then
+        exit 0
+    fi
+    # systemd-run failed before/at exec; fall through to unshare only
+    # when it looks like the scope could not be created. A command that
+    # ran and exited non-zero also lands here, so check whether a user
+    # manager is reachable at all before retrying (avoid double-run).
+    if systemctl --user show-environment >/dev/null 2>&1; then
+        echo "marock-run: command failed under PrivateNetwork scope" >&2
+        exit 1
+    fi
+fi
+
+if command -v unshare >/dev/null 2>&1; then
+    exec unshare --net -- "$@"
+fi
+
+echo "marock-run: cannot create a private network namespace" >&2
+echo "marock-run: refusing to run with network access in nonet mode" >&2
+exit 1

@@ -240,7 +240,7 @@ set default=0
 menuentry "Marock Linux — Secure Mode" --unrestricted --class marock {
     echo "Marock Secure Mode: initramfs will verify signed manifest + dm-verity,"
     echo "then unlock SYSTEM with the keyfile from this encrypted BOOT partition."
-    linux /vmlinuz boot=live config nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace lockdown=integrity marock.mode=secure marock.system_uuid=${system_uuid} marock.require_verity=1 marock.require_manifest=1 quiet
+    linux /vmlinuz boot=live config nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace lockdown=integrity iommu=force pti=on debugfs=off marock.mode=secure marock.system_uuid=${system_uuid} marock.require_verity=1 marock.require_manifest=1 quiet
     initrd /initrd.img
 }
 menuentry "Marock Linux — Normal Mode (upstream Tails behavior)" --unrestricted --class marock {

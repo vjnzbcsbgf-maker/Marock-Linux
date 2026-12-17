@@ -1,0 +1,31 @@
+[Unit]
+Description=Marock Killswitch encrypted log (clean-shutdown entry)
+# ExecStop runs during shutdown; must complete before filesystems go
+# away, and must not be stopped early by other units.
+Before=shutdown.target reboot.target halt.target
+Conflicts=shutdown.target reboot.target halt.target
+After=marock-agentd.service local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/marock-killswitch-log-write
+TimeoutStopSec=15
+# Root by design: writes encrypted log to persistence, reads key
+# from /run/marock tmpfs. Always exits 0, never blocks shutdown.
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadWritePaths=/etc/marock /run/marock /live/persistence
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

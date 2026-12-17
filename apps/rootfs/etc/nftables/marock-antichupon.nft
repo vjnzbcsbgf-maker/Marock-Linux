@@ -1,0 +1,58 @@
+#!/usr/sbin/nft -f
+# Marock Anti-Chupon POTENTISIMO -- accounting counters ONLY.
+#
+# This table counts packets and bytes so the GUI can show exactly what
+# tried to leave the machine, per category and per local uid, and raise
+# visible alerts on unexpected/background traffic. It contains no
+# permissive verdict and no traffic steering of any kind: it can never let
+# traffic out, never bypass Tor, and provides no carrier-billing
+# circumvention. Enforcement lives in marock-firewall.nft plus Tails'
+# own Tor firewall; this layer only observes, at priority -10 so even
+# packets dropped later are counted.
+#
+# Read with: nft -j list counters table inet marock_antichupon
+# (marock-agentd antichupon_stats merges these with the fw_* counters,
+# whose secure/lockdown counts are the blocked-traffic numbers.)
+
+table inet marock_antichupon { }
+flush table inet marock_antichupon
+
+table inet marock_antichupon {
+	counter ac_out_total { }
+	counter ac_out_dns { }
+	counter ac_out_ipv6 { }
+	counter ac_out_icmp { }
+	counter ac_out_lan { }
+	counter ac_out_amnesia { }
+	counter ac_out_root { }
+	counter ac_out_other_uid { }
+	counter ac_in_total { }
+
+	set ac_lan_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+			     169.254.0.0/16, 100.64.0.0/10 }
+	}
+
+	chain ac_output {
+		type filter hook output priority -10;
+
+		counter name ac_out_total
+		udp dport { 53, 853 } counter name ac_out_dns
+		tcp dport { 53, 853 } counter name ac_out_dns
+		meta nfproto ipv6 counter name ac_out_ipv6
+		ip protocol icmp counter name ac_out_icmp
+		ip6 nexthdr icmpv6 counter name ac_out_icmp
+		ip daddr @ac_lan_v4 counter name ac_out_lan
+		meta skuid 1000 counter name ac_out_amnesia
+		meta skuid 0 counter name ac_out_root
+		meta skuid != { 0, 1000 } counter name ac_out_other_uid
+	}
+
+	chain ac_input {
+		type filter hook input priority -10;
+
+		counter name ac_in_total
+	}
+}

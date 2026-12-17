@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Perfiles
+Comment=Multiperfil de seguridad: Normal, Blindado, Lockdown, Anti-ISP y personalizados
+Exec=marock-profiles
+Icon=preferences-system-privacy
+Terminal=false
+Categories=System;Security;
+Keywords=marock;perfiles;privacidad;seguridad;lockdown;anti-isp;

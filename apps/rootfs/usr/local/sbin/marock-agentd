@@ -1,0 +1,1286 @@
+#!/usr/bin/env python3
+"""Marock agent daemon (root): the single privileged backend for Marock GUI tools.
+
+Protocol: JSON-lines over a unix socket (/run/marock/agent.sock, mode 0660,
+group "amnesia" when that group exists, else root). One request per line:
+
+    {"action": "<name>", "params": {...}}  ->  {"ok": true,  "data": {...}}
+                                           ->  {"ok": false, "error": "..."}
+
+Security model:
+  * Strict action allowlist; unknown actions are rejected, never dispatched.
+  * Caller uid is checked via SO_PEERCRED on every connection: only uid 0
+    (root) and uid 1000 (the Tails "amnesia" live user) may talk to us.
+  * Every parameter is type/length/format validated before use.
+  * No shell anywhere: subprocesses are argv lists only, never shell=True,
+    and user input is never interpolated into a command line.
+  * Secrets (passphrases, PINs) are never logged. Logs carry action names
+    and outcomes only, printed to stdout for the journal.
+  * duress_trigger is rate-limited in the daemon (the duress module may
+    enforce its own stricter policy on top).
+
+Feature logic lives in sibling modules written by other Marock agents and
+imported defensively from /usr/local/lib/marock/:
+    privacy.py      camera_set(enabled), mic_set(enabled), state(),
+                    gps_set(enabled), bluetooth_set(enabled),
+                    tracking_status()
+    appnet.py       list_apps(), set_mode(app_id, mode)
+    encryption.py   status(), change_boot_password(old, new),
+                    add_recovery(current, recovery)
+    torctl.py       status(), circuits(), relays(limit, country),
+                    new_identity(), set_rotation(minutes),
+                    set_exit_country(cc), set_entry_country(cc),
+                    exclude_country(cc), clear_node_prefs(), restart(),
+                    set_exit_relay(fp), set_entry_relay(fp),
+                    random_relay(role), location(), isp_status(),
+                    set_bridges(mode)
+    duress.py       setup(pin, erase_persistence), trigger(pin), status()
+    persistence.py  status(), create(passphrase, size_gib), unlock(passphrase),
+                    lock(), change_passphrase(old, new), erase()
+    profiles.py     list_profiles(), apply(name, ctx), save(), delete(),
+                    capture(status, tracking)
+    stingray.py     handle(action, params) for stingray_*/cellular_*
+    killswitch.py   status(), set_enabled(), panic(), restore(), test(),
+                    handle(action, params) for killswitch_log_* /
+                    killswitch_apply_boot_decision
+    privacy.py      also network_kill_set(killed), network_kill_state()
+A module may alternatively expose handle(action, params). If a module is
+missing the daemon still runs and the action returns
+{"ok": false, "error": "module not installed: <name>"}.
+
+Firewall/Anti-Chupon enforcement is implemented here directly: firewall_set
+renders /etc/nftables/marock-firewall.nft with mode-specific defines
+(TOR_UID resolved from the live debian-tor account, never guessed) and
+loads it with nft. The chosen mode is persisted to /etc/marock/firewall.mode
+(session tmpfs on the live system). Modes:
+    normal    Tails-compatible egress: this layer only counts; Tails' own
+              Tor default-deny firewall remains the enforcer. Captive
+              portal / Unsafe Browser keep working exactly as on Tails.
+    secure    Default-deny egress except the debian-tor uid; cleartext
+              DNS/DoT, IPv6 and LAN destinations dropped and counted.
+              Captive portals that need LAN/DNS will NOT work in secure.
+    lockdown  secure + ICMP dropped as well.
+Normal Mode never touches the encrypted BOOT/SYSTEM/persistence data: the
+system is fully usable without unlocking anything Marock-encrypted.
+"""
+from __future__ import annotations
+
+import argparse
+import grp
+import importlib
+import inspect
+import json
+import os
+import pwd
+import re
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+VERSION = "0.3.0-experimental"
+
+SOCKET_PATH = os.environ.get("MAROCK_AGENT_SOCKET", "/run/marock/agent.sock")
+LIB_DIR = os.environ.get("MAROCK_LIB_DIR", "/usr/local/lib/marock")
+ETC_DIR = os.environ.get("MAROCK_ETC_DIR", "/etc/marock")
+NFT_DIR = os.environ.get("MAROCK_NFT_DIR", "/etc/nftables")
+FIREWALL_NFT = os.path.join(NFT_DIR, "marock-firewall.nft")
+FIREWALL_MODE_FILE = os.path.join(ETC_DIR, "firewall.mode")
+
+ALLOWED_UIDS = frozenset({0, 1000})
+MAX_LINE = 64 * 1024
+FIREWALL_MODES = ("normal", "secure", "lockdown")
+APPNET_MODES = ("tor", "nonet", "direct")
+APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+PIN_RE = re.compile(r"^[0-9]{4,12}$")
+CC_RE = re.compile(r"^[A-Z]{2}$")
+FP_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
+RELAY_ROLES = ("exit", "entry", "both")
+BRIDGE_MODES = ("off", "obfs4", "snowflake", "meek")
+
+# Verdict-map keys used by marock-firewall.nft: 100 = accept in the Marock
+# chain (Tails' own firewall still applies afterwards), 101 = drop+count.
+VERDICT_ACCEPT = 100
+VERDICT_DROP = 101
+MODE_DEFINES = {
+    #          MODE_DNS        MODE_IPV6       MODE_LAN        MODE_ICMP       MODE_FINAL
+    "normal":   (VERDICT_ACCEPT, VERDICT_ACCEPT, VERDICT_ACCEPT, VERDICT_ACCEPT, VERDICT_ACCEPT),
+    "secure":   (VERDICT_DROP,   VERDICT_DROP,   VERDICT_DROP,   VERDICT_ACCEPT, VERDICT_DROP),
+    "lockdown": (VERDICT_DROP,   VERDICT_DROP,   VERDICT_DROP,   VERDICT_DROP,   VERDICT_DROP),
+}
+DEFINE_NAMES = ("MODE_DNS", "MODE_IPV6", "MODE_LAN", "MODE_ICMP", "MODE_FINAL")
+
+
+def log(msg: str) -> None:
+    print(f"[marock-agentd] {msg}", flush=True)
+
+
+class ActionError(Exception):
+    """User-facing error: message is returned verbatim in {"error": ...}."""
+
+
+# --------------------------------------------------------------------------
+# Parameter validation
+# --------------------------------------------------------------------------
+
+def _require(params: dict, name: str):
+    if name not in params:
+        raise ActionError(f"missing parameter: {name}")
+    return params[name]
+
+
+def v_bool(params: dict, name: str, default=None) -> bool:
+    if name not in params and default is not None:
+        return default
+    value = _require(params, name)
+    if not isinstance(value, bool):
+        raise ActionError(f"parameter {name} must be a boolean")
+    return value
+
+
+def v_str(params: dict, name: str, min_len: int = 1, max_len: int = 1024) -> str:
+    value = _require(params, name)
+    if not isinstance(value, str):
+        raise ActionError(f"parameter {name} must be a string")
+    if not (min_len <= len(value) <= max_len):
+        raise ActionError(
+            f"parameter {name} length must be {min_len}..{max_len} characters")
+    if "\x00" in value:
+        raise ActionError(f"parameter {name} contains NUL")
+    return value
+
+
+def v_passphrase(params: dict, name: str, min_len: int = 14) -> str:
+    return v_str(params, name, min_len=min_len, max_len=1024)
+
+
+def v_enum(params: dict, name: str, allowed) -> str:
+    value = v_str(params, name, min_len=1, max_len=64)
+    if value not in allowed:
+        raise ActionError(
+            f"parameter {name} must be one of: {', '.join(allowed)}")
+    return value
+
+
+def v_app_id(params: dict) -> str:
+    value = v_str(params, "app_id", min_len=1, max_len=128)
+    if not APP_ID_RE.match(value):
+        raise ActionError("parameter app_id has invalid format")
+    return value
+
+
+def v_pin(params: dict, name: str = "pin") -> str:
+    value = v_str(params, name, min_len=4, max_len=12)
+    if not PIN_RE.match(value):
+        raise ActionError(f"parameter {name} must be 4..12 digits")
+    return value
+
+
+def v_size_gib(params: dict) -> int:
+    value = _require(params, "size_gib")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ActionError("parameter size_gib must be an integer")
+    if not (1 <= value <= 64):
+        raise ActionError("parameter size_gib must be 1..64")
+    return value
+
+
+def v_cc(params: dict, name: str = "cc", required: bool = True):
+    """Country code: exactly 2 uppercase letters, or None (clear)."""
+    if name not in params:
+        if required:
+            raise ActionError(f"missing parameter: {name}")
+        return None
+    value = params[name]
+    if value is None:
+        return None
+    if not isinstance(value, str) or not CC_RE.match(value):
+        raise ActionError(
+            f"parameter {name} must be a 2-letter uppercase country "
+            "code or null")
+    return value
+
+
+def v_minutes(params: dict) -> int:
+    value = _require(params, "minutes")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ActionError("parameter minutes must be an integer")
+    if value != 0 and not (1 <= value <= 1440):
+        raise ActionError("parameter minutes must be 0 (off) or 1..1440")
+    return value
+
+
+def v_limit(params: dict, default: int = 100) -> int:
+    value = params.get("limit", default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ActionError("parameter limit must be an integer")
+    if not (1 <= value <= 1000):
+        raise ActionError("parameter limit must be 1..1000")
+    return value
+
+
+def v_fingerprint(params: dict) -> str:
+    value = v_str(params, "fingerprint", min_len=40, max_len=40)
+    if not FP_RE.match(value):
+        raise ActionError(
+            "parameter fingerprint must be 40 hex characters")
+    return value.upper()
+
+
+# --------------------------------------------------------------------------
+# Defensive module delegation
+# --------------------------------------------------------------------------
+
+_module_cache: dict = {}
+_module_lock = threading.Lock()
+
+
+def load_module(name: str):
+    """Import /usr/local/lib/marock/<name>.py; return None when absent."""
+    with _module_lock:
+        if name in _module_cache:
+            return _module_cache[name]
+        module = None
+        if os.path.isdir(LIB_DIR):
+            if LIB_DIR not in sys.path:
+                sys.path.insert(0, LIB_DIR)
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                module = None
+            except Exception as exc:  # broken module must not kill the daemon
+                log(f"module {name} failed to import: {exc!r}")
+                module = None
+        _module_cache[name] = module
+        return module
+
+
+def _call_module_fn(fn, args, kwargs):
+    """Call a module function by keyword when its parameter names match
+    our kwargs, else positionally. Never both (duplicate-argument bug)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(**kwargs)
+    named = {k: v for k, v in kwargs.items() if k in params}
+    if named and len(named) == len(kwargs):
+        return fn(**named)
+    return fn(*args)
+
+
+def delegate(module_name: str, action: str, fn_names, args=(), kwargs=None):
+    """Call a sibling module function, normalizing its result.
+
+    Tries fn_names in order, then a generic handle(action, params).
+    Module results: dict with "ok" is passed through; any other value is
+    wrapped as data. ActionError propagates; other exceptions are reported
+    generically (details to journal, never secrets).
+    """
+    module = load_module(module_name)
+    if module is None:
+        raise ActionError(f"module not installed: {module_name}")
+    fn = None
+    for candidate in fn_names:
+        fn = getattr(module, candidate, None)
+        if callable(fn):
+            break
+        fn = None
+    try:
+        if fn is not None:
+            result = _call_module_fn(fn, args, kwargs or {})
+        elif callable(getattr(module, "handle", None)):
+            result = module.handle(action, dict(kwargs or {}))
+        else:
+            raise ActionError(
+                f"module {module_name} does not implement {action}")
+    except ActionError:
+        raise
+    except Exception as exc:
+        log(f"{action}: module {module_name} raised {exc!r}")
+        raise ActionError(f"{action} failed in module {module_name}") from None
+    if isinstance(result, dict) and "ok" in result:
+        if result["ok"]:
+            if isinstance(result.get("data"), dict):
+                return result["data"]
+            return {k: v for k, v in result.items() if k != "ok"}
+        # Partial results carrying actions/errors are data for the GUI
+        # (e.g. cellular_kill, killswitch panic), not a generic failure.
+        data = result.get("data")
+        if isinstance(data, dict) and ("actions" in data
+                                       or "errors" in data):
+            return data
+        errors = result.get("errors")
+        if isinstance(errors, list) and errors:
+            raise ActionError("; ".join(str(e) for e in errors)[:512])
+        raise ActionError(str(result.get("error", f"{action} failed"))[:512])
+    return result if isinstance(result, dict) else {"result": result}
+
+
+# --------------------------------------------------------------------------
+# Rate limiting (duress_trigger)
+# --------------------------------------------------------------------------
+
+class RateLimiter:
+    """Sliding-window limiter: at most max_events per window_seconds."""
+
+    def __init__(self, max_events: int, window_seconds: float):
+        self.max_events = max_events
+        self.window = window_seconds
+        self._events: list = []
+        self._lock = threading.Lock()
+
+    def allow(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            self._events = [t for t in self._events if now - t < self.window]
+            if len(self._events) >= self.max_events:
+                return False
+            self._events.append(now)
+            return True
+
+
+DURESS_LIMITER = RateLimiter(max_events=5, window_seconds=300.0)
+
+
+# --------------------------------------------------------------------------
+# System state helpers
+# --------------------------------------------------------------------------
+
+def boot_mode(cmdline: str | None = None) -> str:
+    """Marock boot mode from kernel cmdline: normal | secure | setup."""
+    if cmdline is None:
+        try:
+            with open("/proc/cmdline", "r", encoding="utf-8") as fh:
+                cmdline = fh.read()
+        except OSError:
+            return "normal"
+    for param in cmdline.split():
+        if param.startswith("marock.mode="):
+            mode = param.split("=", 1)[1]
+            if mode in ("normal", "secure", "setup"):
+                return mode
+    return "normal"
+
+
+def tor_active() -> bool | None:
+    """True/False from systemd, None when it cannot be determined."""
+    try:
+        proc = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "tor"],
+            timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.returncode == 0
+
+
+def firewall_mode() -> str:
+    try:
+        with open(FIREWALL_MODE_FILE, "r", encoding="utf-8") as fh:
+            mode = fh.read().strip()
+        if mode in FIREWALL_MODES:
+            return mode
+    except OSError:
+        pass
+    # Default follows the boot mode: Secure Mode boots locked down,
+    # Normal Mode keeps Tails-compatible egress.
+    return "secure" if boot_mode() == "secure" else "normal"
+
+
+def tor_uid() -> int:
+    try:
+        return pwd.getpwnam("debian-tor").pw_uid
+    except KeyError:
+        raise ActionError(
+            "debian-tor account not found; refusing to guess TOR_UID") from None
+
+
+def render_firewall(mode: str, uid: int, template: str) -> str:
+    """Rewrite the define lines of marock-firewall.nft for mode + TOR_UID."""
+    if mode not in MODE_DEFINES:
+        raise ActionError(f"unknown firewall mode: {mode}")
+    values = dict(zip(DEFINE_NAMES, MODE_DEFINES[mode]))
+    values["TOR_UID"] = uid
+    rendered = template
+    for name, value in values.items():
+        pattern = re.compile(rf"^define {name} = .*$", re.MULTILINE)
+        rendered, count = pattern.subn(f"define {name} = {value}", rendered)
+        if count != 1:
+            raise ActionError(
+                f"firewall template missing define {name}; not applying")
+    return rendered
+
+
+def apply_firewall(mode: str) -> dict:
+    uid = tor_uid()
+    try:
+        with open(FIREWALL_NFT, "r", encoding="utf-8") as fh:
+            template = fh.read()
+    except OSError as exc:
+        raise ActionError(f"cannot read {FIREWALL_NFT}: {exc.strerror}") from None
+    rendered = render_firewall(mode, uid, template)
+    os.makedirs(ETC_DIR, exist_ok=True)
+    tmp_path = os.path.join(ETC_DIR, ".marock-firewall.rendered.nft")
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(rendered)
+    os.chmod(tmp_path, 0o600)
+    try:
+        for argv in (["nft", "-c", "-f", tmp_path], ["nft", "-f", tmp_path]):
+            try:
+                proc = subprocess.run(argv, timeout=15, capture_output=True,
+                                      text=True, check=False)
+            except FileNotFoundError:
+                raise ActionError("nft binary not found") from None
+            except subprocess.TimeoutExpired:
+                raise ActionError("nft timed out") from None
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()[:512]
+                raise ActionError(f"nft failed: {detail}")
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    with open(FIREWALL_MODE_FILE, "w", encoding="utf-8") as fh:
+        fh.write(mode + "\n")
+    os.chmod(FIREWALL_MODE_FILE, 0o644)
+    return {"firewall_mode": mode, "tor_uid": uid}
+
+
+def parse_nft_counters(obj: dict) -> dict:
+    """Extract named counters from `nft -j list counters` JSON."""
+    counters = {}
+    for entry in obj.get("nftables", []):
+        counter = entry.get("counter") if isinstance(entry, dict) else None
+        if isinstance(counter, dict) and "name" in counter:
+            counters[counter["name"]] = {
+                "packets": int(counter.get("packets", 0)),
+                "bytes": int(counter.get("bytes", 0)),
+                "table": counter.get("table"),
+            }
+    return counters
+
+
+def parse_proc_net_dev(text: str) -> dict:
+    interfaces = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        name, _, rest = line.partition(":")
+        nums = rest.split()
+        if len(nums) < 16 or not nums[0].isdigit():
+            continue
+        interfaces[name.strip()] = {
+            "rx_bytes": int(nums[0]), "rx_packets": int(nums[1]),
+            "tx_bytes": int(nums[8]), "tx_packets": int(nums[9]),
+        }
+    return interfaces
+
+
+def antichupon_stats() -> dict:
+    """Accounting snapshot. Anti-Chupon counts and alerts; it never permits
+    or redirects traffic, and this action never changes any rule."""
+    stats = {"nft_available": False, "counters": {}, "interfaces": {},
+             "firewall_mode": firewall_mode(), "boot_mode": boot_mode()}
+    try:
+        with open("/proc/net/dev", "r", encoding="utf-8") as fh:
+            stats["interfaces"] = parse_proc_net_dev(fh.read())
+    except OSError:
+        pass
+    try:
+        proc = subprocess.run(["nft", "-j", "list", "counters"], timeout=10,
+                              capture_output=True, text=True, check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        _enrich_stats(stats)
+        return stats
+    if proc.returncode != 0:
+        _enrich_stats(stats)
+        return stats
+    try:
+        stats["counters"] = parse_nft_counters(json.loads(proc.stdout))
+        stats["nft_available"] = True
+    except (ValueError, TypeError):
+        pass
+    _enrich_stats(stats)
+    return stats
+
+
+def _enrich_stats(stats: dict) -> None:
+    counters = stats["counters"]
+    ifaces = {k: v for k, v in stats["interfaces"].items() if k != "lo"}
+    stats["tx_bytes"] = sum(v["tx_bytes"] for v in ifaces.values())
+    stats["rx_bytes"] = sum(v["rx_bytes"] for v in ifaces.values())
+
+    def cbytes(name):
+        return counters.get(name, {}).get("bytes", 0)
+
+    blocked_names = ("fw_dns", "fw_ipv6", "fw_lan", "fw_icmp",
+                     "fw_final", "fw_in_final")
+    seen_blocked = sum(cbytes(n) for n in blocked_names)
+    # In normal mode those counters only observe (Tails enforces); the
+    # honest "blocked by Marock" number is zero there.
+    stats["blocked_bytes"] = seen_blocked if stats["firewall_mode"] != "normal" else 0
+    stats["blocked_packets"] = (
+        sum(counters.get(n, {}).get("packets", 0) for n in blocked_names)
+        if stats["firewall_mode"] != "normal" else 0)
+    stats["apps"] = [
+        {"app_id": "amnesia (uid 1000)", "tx_bytes": cbytes("ac_out_amnesia"),
+         "rx_bytes": 0, "blocked_bytes": 0},
+        {"app_id": "root (uid 0)", "tx_bytes": cbytes("ac_out_root"),
+         "rx_bytes": 0, "blocked_bytes": 0},
+        {"app_id": "otros uid / Tor", "tx_bytes": cbytes("ac_out_other_uid"),
+         "rx_bytes": 0, "blocked_bytes": 0},
+        {"app_id": "Tor (salida)", "tx_bytes": cbytes("fw_out_tor"),
+         "rx_bytes": 0, "blocked_bytes": stats["blocked_bytes"]},
+    ]
+
+
+def privacy_state() -> dict:
+    module = load_module("privacy")
+    if module is None:
+        return {"camera_enabled": None, "mic_enabled": None}
+    for candidate in ("state", "status"):
+        fn = getattr(module, candidate, None)
+        if callable(fn):
+            try:
+                result = fn()
+            except Exception as exc:
+                log(f"privacy.{candidate} raised {exc!r}")
+                break
+            if isinstance(result, dict):
+                data = result.get("data", result) if "ok" in result else result
+                if isinstance(data, dict):
+                    def _enabled(key):
+                        value = data.get(f"{key}_enabled", data.get(key))
+                        if isinstance(value, dict):
+                            return value.get("enabled")
+                        return value
+                    return {"camera_enabled": _enabled("camera"),
+                            "mic_enabled": _enabled("mic")}
+            break
+    return {"camera_enabled": None, "mic_enabled": None}
+
+
+# --------------------------------------------------------------------------
+# Actions (strict allowlist)
+# --------------------------------------------------------------------------
+
+def act_status(params: dict) -> dict:
+    state = privacy_state()
+    return {
+        "version": VERSION,
+        "boot_mode": boot_mode(),
+        "firewall_mode": firewall_mode(),
+        "tor_active": tor_active(),
+        "tor": tor_active(),
+        "camera_enabled": state["camera_enabled"],
+        "camera": state["camera_enabled"],
+        "mic_enabled": state["mic_enabled"],
+        "mic": state["mic_enabled"],
+    }
+
+
+def act_antichupon_stats(params: dict) -> dict:
+    return antichupon_stats()
+
+
+def act_firewall_set(params: dict) -> dict:
+    mode = v_enum(params, "mode", FIREWALL_MODES)
+    result = apply_firewall(mode)
+    log(f"firewall mode set to {mode}")
+    return result
+
+
+def act_appnet_list(params: dict) -> dict:
+    data = delegate("appnet", "appnet_list", ("list_apps", "appnet_list"))
+    apps = data.get("result") if isinstance(data, dict) else None
+    if isinstance(apps, list):
+        normalized = []
+        for app in apps:
+            if isinstance(app, dict):
+                app = dict(app)
+                app.setdefault("app_id", app.get("id"))
+                normalized.append(app)
+        return {"apps": normalized}
+    return data
+
+
+def act_appnet_set(params: dict) -> dict:
+    app_id = v_app_id(params)
+    mode = v_enum(params, "mode", APPNET_MODES)
+    return delegate("appnet", "appnet_set", ("set_mode", "appnet_set"),
+                    args=(app_id, mode),
+                    kwargs={"app_id": app_id, "mode": mode})
+
+
+def act_camera_set(params: dict) -> dict:
+    enabled = v_bool(params, "enabled")
+    return delegate("privacy", "camera_set", ("camera_set",),
+                    args=(enabled,), kwargs={"enabled": enabled})
+
+
+def act_mic_set(params: dict) -> dict:
+    enabled = v_bool(params, "enabled")
+    return delegate("privacy", "mic_set", ("mic_set",),
+                    args=(enabled,), kwargs={"enabled": enabled})
+
+
+def act_gps_set(params: dict) -> dict:
+    enabled = v_bool(params, "enabled")
+    return delegate("privacy", "gps_set", ("gps_set",),
+                    args=(enabled,), kwargs={"enabled": enabled})
+
+
+def act_bluetooth_set(params: dict) -> dict:
+    enabled = v_bool(params, "enabled")
+    return delegate("privacy", "bluetooth_set", ("bluetooth_set",),
+                    args=(enabled,), kwargs={"enabled": enabled})
+
+
+def act_tracking_status(params: dict) -> dict:
+    return delegate("privacy", "tracking_status", ("tracking_status",))
+
+
+def act_encryption_status(params: dict) -> dict:
+    return delegate("encryption", "encryption_status", ("status",))
+
+
+def act_boot_password_change(params: dict) -> dict:
+    old = v_passphrase(params, "old", min_len=1)
+    new = v_passphrase(params, "new", min_len=14)
+    if old == new:
+        raise ActionError("new boot password must differ from the old one")
+    return delegate("encryption", "boot_password_change",
+                    ("change_boot_password", "boot_password_change"),
+                    args=(old, new), kwargs={"old": old, "new": new})
+
+
+def act_recovery_add(params: dict) -> dict:
+    passphrase = v_passphrase(params, "passphrase", min_len=14)
+    current = params.get("current", params.get("old"))
+    if not isinstance(current, str) or not current:
+        raise ActionError(
+            "recovery_add also needs the current boot passphrase "
+            "(parameter current) to open a new LUKS slot")
+    if len(current) > 1024 or "\x00" in current:
+        raise ActionError("parameter current is invalid")
+    return delegate("encryption", "recovery_add",
+                    ("add_recovery", "recovery_add"),
+                    args=(current, passphrase),
+                    kwargs={"current": current, "recovery": passphrase})
+
+
+def act_duress_setup(params: dict) -> dict:
+    pin = v_pin(params)
+    erase = v_bool(params, "erase_persistence", default=False)
+    return delegate("duress", "duress_setup", ("setup", "duress_setup"),
+                    args=(pin, erase),
+                    kwargs={"pin": pin, "erase_persistence": erase})
+
+
+def act_duress_trigger(params: dict) -> dict:
+    pin = v_pin(params)
+    if not DURESS_LIMITER.allow():
+        log("duress_trigger rate limited")
+        raise ActionError("too many duress attempts; try again later")
+    return delegate("duress", "duress_trigger", ("trigger", "duress_trigger"),
+                    args=(pin,), kwargs={"pin": pin})
+
+
+def act_duress_status(params: dict) -> dict:
+    return delegate("duress", "duress_status", ("status", "duress_status"))
+
+
+def act_persistence_status(params: dict) -> dict:
+    return delegate("persistence", "persistence_status", ("status",))
+
+
+def act_persistence_create(params: dict) -> dict:
+    passphrase = v_passphrase(params, "passphrase", min_len=14)
+    size_gib = v_size_gib(params)
+    return delegate("persistence", "persistence_create", ("create",),
+                    args=(passphrase, size_gib),
+                    kwargs={"passphrase": passphrase, "size_gib": size_gib})
+
+
+def act_persistence_unlock(params: dict) -> dict:
+    passphrase = v_passphrase(params, "passphrase", min_len=1)
+    return delegate("persistence", "persistence_unlock", ("unlock",),
+                    args=(passphrase,), kwargs={"passphrase": passphrase})
+
+
+def act_persistence_lock(params: dict) -> dict:
+    return delegate("persistence", "persistence_lock", ("lock",))
+
+
+def act_persistence_change_passphrase(params: dict) -> dict:
+    old = v_passphrase(params, "old", min_len=1)
+    new = v_passphrase(params, "new", min_len=14)
+    if old == new:
+        raise ActionError("new persistence passphrase must differ from the old one")
+    return delegate("persistence", "persistence_change_passphrase",
+                    ("change_passphrase",), args=(old, new),
+                    kwargs={"old": old, "new": new})
+
+
+def act_persistence_erase(params: dict) -> dict:
+    if params.get("confirm") != "BORRAR":
+        raise ActionError('persistence_erase requires confirm="BORRAR"')
+    log("persistence_erase confirmed by caller")
+    return delegate("persistence", "persistence_erase", ("erase",),
+                    args=("BORRAR",), kwargs={"confirm": "BORRAR"})
+
+
+def act_tor_status(params: dict) -> dict:
+    return delegate("torctl", "tor_status", ("status", "tor_status"))
+
+
+def act_tor_circuits(params: dict) -> dict:
+    return delegate("torctl", "tor_circuits", ("circuits", "tor_circuits"))
+
+
+def act_tor_relays(params: dict) -> dict:
+    limit = v_limit(params)
+    country = v_cc(params, "country", required=False)
+    return delegate("torctl", "tor_relays", ("relays", "tor_relays"),
+                    args=(limit, country),
+                    kwargs={"limit": limit, "country": country})
+
+
+def act_tor_new_identity(params: dict) -> dict:
+    return delegate("torctl", "tor_new_identity",
+                    ("new_identity", "tor_new_identity"))
+
+
+def act_tor_set_rotation(params: dict) -> dict:
+    minutes = v_minutes(params)
+    return delegate("torctl", "tor_set_rotation",
+                    ("set_rotation", "tor_set_rotation"),
+                    args=(minutes,), kwargs={"minutes": minutes})
+
+
+def _tor_country_action(action, fn_names, params):
+    # GUI sends {"country": cc}; accept {"cc": cc} too.
+    if "country" in params:
+        cc = v_cc(params, "country")
+    else:
+        cc = v_cc(params, "cc")
+    return delegate("torctl", action, fn_names,
+                    args=(cc,), kwargs={"cc": cc})
+
+
+def act_tor_set_exit_country(params: dict) -> dict:
+    return _tor_country_action(
+        "tor_set_exit_country",
+        ("set_exit_country", "tor_set_exit_country"), params)
+
+
+def act_tor_set_entry_country(params: dict) -> dict:
+    return _tor_country_action(
+        "tor_set_entry_country",
+        ("set_entry_country", "tor_set_entry_country"), params)
+
+
+def act_tor_exclude_country(params: dict) -> dict:
+    return _tor_country_action(
+        "tor_exclude_country",
+        ("exclude_country", "tor_exclude_country"), params)
+
+
+def act_tor_clear_node_prefs(params: dict) -> dict:
+    return delegate("torctl", "tor_clear_node_prefs",
+                    ("clear_node_prefs", "tor_clear_node_prefs"))
+
+
+def act_tor_restart(params: dict) -> dict:
+    log("tor_restart requested")
+    return delegate("torctl", "tor_restart", ("restart", "tor_restart"))
+
+
+def act_tor_set_exit_relay(params: dict) -> dict:
+    fingerprint = v_fingerprint(params)
+    return delegate("torctl", "tor_set_exit_relay",
+                    ("set_exit_relay", "tor_set_exit_relay"),
+                    args=(fingerprint,),
+                    kwargs={"fingerprint": fingerprint})
+
+
+def act_tor_set_entry_relay(params: dict) -> dict:
+    fingerprint = v_fingerprint(params)
+    return delegate("torctl", "tor_set_entry_relay",
+                    ("set_entry_relay", "tor_set_entry_relay"),
+                    args=(fingerprint,),
+                    kwargs={"fingerprint": fingerprint})
+
+
+def act_tor_random_relay(params: dict) -> dict:
+    role = params.get("role", "exit")
+    if role not in RELAY_ROLES:
+        raise ActionError(
+            f"parameter role must be one of: {', '.join(RELAY_ROLES)}")
+    return delegate("torctl", "tor_random_relay",
+                    ("random_relay", "tor_random_relay"),
+                    args=(role,), kwargs={"role": role})
+
+
+def act_tor_location(params: dict) -> dict:
+    return delegate("torctl", "tor_location", ("location", "tor_location"))
+
+
+def act_tor_isp_status(params: dict) -> dict:
+    return delegate("torctl", "tor_isp_status",
+                    ("isp_status", "tor_isp_status"))
+
+
+def act_tor_set_bridges(params: dict) -> dict:
+    mode = v_enum(params, "mode", BRIDGE_MODES)
+    return delegate("torctl", "tor_set_bridges",
+                    ("set_bridges", "tor_set_bridges"),
+                    args=(mode,), kwargs={"mode": mode})
+
+
+
+PROFILE_NAME_RE = re.compile(
+    r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 _\-]{0,39}$")
+PROFILE_CTX_ACTIONS = (
+    "firewall_set", "camera_set", "mic_set", "gps_set", "bluetooth_set",
+    "tor_set_rotation", "tor_set_bridges", "tor_clear_node_prefs",
+    "tor_set_exit_country", "tor_random_relay")
+
+
+def v_profile_name(params: dict) -> str:
+    value = v_str(params, "name", min_len=1, max_len=40)
+    if not PROFILE_NAME_RE.match(value.strip()):
+        raise ActionError("parameter name has invalid format")
+    return value.strip()
+
+
+def _module_or_error(name: str):
+    module = load_module(name)
+    if module is None:
+        raise ActionError(f"module not installed: {name}")
+    return module
+
+
+def _normalize_module_result(action: str, result) -> dict:
+    """Same normalization as delegate(), for direct module calls."""
+    if isinstance(result, dict) and "ok" in result:
+        if result["ok"]:
+            if isinstance(result.get("data"), dict):
+                return result["data"]
+            return {k: v for k, v in result.items() if k != "ok"}
+        errors = result.get("errors")
+        if isinstance(errors, list) and errors:
+            raise ActionError("; ".join(str(e) for e in errors)[:512])
+        raise ActionError(str(result.get("error", f"{action} failed"))[:512])
+    return result if isinstance(result, dict) else {"result": result}
+
+
+def _profile_ctx() -> dict:
+    """ctx for profiles.apply: daemon action fns taking a params dict."""
+    ctx = {}
+    for action in PROFILE_CTX_ACTIONS:
+        fn = ACTIONS[action]
+
+        def _call(params, _fn=fn):
+            return {"ok": True, **_fn(params)}
+
+        ctx[action] = _call
+    return ctx
+
+
+def act_profile_list(params: dict) -> dict:
+    module = _module_or_error("profiles")
+    try:
+        return _normalize_module_result("profile_list",
+                                        module.list_profiles())
+    except ValueError as exc:
+        raise ActionError(str(exc)[:512]) from None
+
+
+def act_profile_apply(params: dict) -> dict:
+    name = v_profile_name(params)
+    module = _module_or_error("profiles")
+    try:
+        result = module.apply(name, _profile_ctx())
+    except ValueError as exc:
+        raise ActionError(str(exc)[:512]) from None
+    # Partial application is reported in data.errors for the GUI,
+    # not hidden behind a generic failure.
+    if isinstance(result, dict):
+        return {k: v for k, v in result.items() if k != "ok"}
+    return {"result": result}
+
+
+def act_profile_save(params: dict) -> dict:
+    name = v_profile_name(params)
+    settings = _require(params, "settings")
+    if not isinstance(settings, dict):
+        raise ActionError("parameter settings must be a JSON object")
+    if len(json.dumps(settings)) > 8192:
+        raise ActionError("parameter settings too large")
+    description = params.get("description", "")
+    if not isinstance(description, str) or len(description) > 200 \
+            or "\x00" in description:
+        raise ActionError("parameter description is invalid")
+    module = _module_or_error("profiles")
+    try:
+        return _normalize_module_result(
+            "profile_save", module.save(name, settings, description))
+    except ValueError as exc:
+        raise ActionError(str(exc)[:512]) from None
+
+
+def act_profile_delete(params: dict) -> dict:
+    name = v_profile_name(params)
+    module = _module_or_error("profiles")
+    try:
+        return _normalize_module_result("profile_delete",
+                                        module.delete(name))
+    except ValueError as exc:
+        raise ActionError(str(exc)[:512]) from None
+
+
+def act_profile_save_current(params: dict) -> dict:
+    name = v_profile_name(params)
+    module = _module_or_error("profiles")
+    try:
+        tracking = act_tracking_status({})
+    except ActionError:
+        tracking = {}
+    try:
+        settings = module.capture(act_status({}), tracking)
+        return _normalize_module_result(
+            "profile_save_current", module.save(name, settings))
+    except ValueError as exc:
+        raise ActionError(str(exc)[:512]) from None
+
+
+def _stingray_action(action: str, params: dict) -> dict:
+    module = _module_or_error("stingray")
+    if not callable(getattr(module, "handle", None)):
+        raise ActionError(f"module stingray does not implement {action}")
+    return _normalize_module_result(action, module.handle(action, params))
+
+
+def act_stingray_scan(params: dict) -> dict:
+    return _stingray_action("stingray_scan", {})
+
+
+def act_stingray_status(params: dict) -> dict:
+    return _stingray_action("stingray_status", {})
+
+
+def act_stingray_guard_check(params: dict) -> dict:
+    return _stingray_action("stingray_guard_check", {})
+
+
+def _v_ssid(params: dict) -> str:
+    value = v_str(params, "ssid", min_len=1, max_len=64)
+    if any(ord(c) < 0x20 for c in value):
+        raise ActionError("parameter ssid contains control characters")
+    return value
+
+
+def act_stingray_pin(params: dict) -> dict:
+    return _stingray_action("stingray_pin", {"ssid": _v_ssid(params)})
+
+
+def act_stingray_unpin(params: dict) -> dict:
+    return _stingray_action("stingray_unpin", {"ssid": _v_ssid(params)})
+
+
+def act_stingray_guard_set(params: dict) -> dict:
+    clean = {}
+    for key in ("enabled", "autodisconnect"):
+        if key in params:
+            clean[key] = v_bool(params, key)
+    if not clean:
+        raise ActionError(
+            "stingray_guard_set needs enabled and/or autodisconnect")
+    return _stingray_action("stingray_guard_set", clean)
+
+
+def act_cellular_status(params: dict) -> dict:
+    return _stingray_action("cellular_status", {})
+
+
+def act_cellular_kill(params: dict) -> dict:
+    log("cellular_kill requested")
+    return _stingray_action("cellular_kill", {})
+
+
+def act_killswitch_status(params: dict) -> dict:
+    return delegate("killswitch", "killswitch_status", ("status",))
+
+
+def act_killswitch_set(params: dict) -> dict:
+    enabled = v_bool(params, "enabled")
+    return delegate("killswitch", "killswitch_set", ("set_enabled",),
+                    args=(enabled,), kwargs={"enabled": enabled})
+
+
+def _killswitch_direct(action: str, fn_name: str) -> dict:
+    module = _module_or_error("killswitch")
+    fn = getattr(module, fn_name, None)
+    if not callable(fn):
+        raise ActionError(f"module killswitch does not implement {action}")
+    try:
+        result = fn()
+    except (ValueError, OSError) as exc:
+        raise ActionError(str(exc)[:512]) from None
+    if isinstance(result, dict):
+        return {k: v for k, v in result.items() if k != "ok"}
+    return {"result": result}
+
+
+def act_killswitch_panic(params: dict) -> dict:
+    log("killswitch_panic requested")
+    return _killswitch_direct("killswitch_panic", "panic")
+
+
+def act_killswitch_restore(params: dict) -> dict:
+    log("killswitch_restore requested")
+    return _killswitch_direct("killswitch_restore", "restore")
+
+
+def act_killswitch_test(params: dict) -> dict:
+    return _killswitch_direct("killswitch_test", "test")
+
+
+def _killswitch_log_action(action: str, params: dict) -> dict:
+    module = _module_or_error("killswitch")
+    if not callable(getattr(module, "handle", None)):
+        raise ActionError(f"module killswitch does not implement {action}")
+    return _normalize_module_result(action, module.handle(action, params))
+
+
+def act_killswitch_log_setup(params: dict) -> dict:
+    passphrase = v_passphrase(params, "passphrase", min_len=12)
+    return _killswitch_log_action(
+        "killswitch_log_setup", {"passphrase": passphrase})
+
+
+def act_killswitch_log_unlock(params: dict) -> dict:
+    passphrase = v_passphrase(params, "passphrase", min_len=1)
+    return _killswitch_log_action(
+        "killswitch_log_unlock", {"passphrase": passphrase})
+
+
+def act_killswitch_log_status(params: dict) -> dict:
+    return _killswitch_log_action("killswitch_log_status", {})
+
+
+def act_killswitch_apply_boot_decision(params: dict) -> dict:
+    log("killswitch_apply_boot_decision requested")
+    return _killswitch_log_action("killswitch_apply_boot_decision", {})
+
+
+def act_network_kill_set(params: dict) -> dict:
+    killed = v_bool(params, "killed")
+    return delegate("privacy", "network_kill_set", ("network_kill_set",),
+                    args=(killed,), kwargs={"killed": killed})
+
+
+def act_network_kill_status(params: dict) -> dict:
+    return delegate("privacy", "network_kill_status",
+                    ("network_kill_state", "network_kill_status"))
+
+
+ACTIONS = {
+    "status": act_status,
+    "antichupon_stats": act_antichupon_stats,
+    "firewall_set": act_firewall_set,
+    "appnet_list": act_appnet_list,
+    "appnet_set": act_appnet_set,
+    "camera_set": act_camera_set,
+    "mic_set": act_mic_set,
+    "gps_set": act_gps_set,
+    "bluetooth_set": act_bluetooth_set,
+    "tracking_status": act_tracking_status,
+    "encryption_status": act_encryption_status,
+    "boot_password_change": act_boot_password_change,
+    "recovery_add": act_recovery_add,
+    "duress_setup": act_duress_setup,
+    "duress_trigger": act_duress_trigger,
+    "duress_status": act_duress_status,
+    "persistence_status": act_persistence_status,
+    "persistence_create": act_persistence_create,
+    "persistence_unlock": act_persistence_unlock,
+    "persistence_lock": act_persistence_lock,
+    "persistence_change_passphrase": act_persistence_change_passphrase,
+    "persistence_erase": act_persistence_erase,
+    "tor_status": act_tor_status,
+    "tor_circuits": act_tor_circuits,
+    "tor_relays": act_tor_relays,
+    "tor_new_identity": act_tor_new_identity,
+    "tor_set_rotation": act_tor_set_rotation,
+    "tor_set_exit_country": act_tor_set_exit_country,
+    "tor_set_entry_country": act_tor_set_entry_country,
+    "tor_exclude_country": act_tor_exclude_country,
+    "tor_clear_node_prefs": act_tor_clear_node_prefs,
+    "tor_restart": act_tor_restart,
+    "tor_set_exit_relay": act_tor_set_exit_relay,
+    "tor_set_entry_relay": act_tor_set_entry_relay,
+    "tor_random_relay": act_tor_random_relay,
+    "tor_location": act_tor_location,
+    "tor_isp_status": act_tor_isp_status,
+    "tor_set_bridges": act_tor_set_bridges,
+    "profile_list": act_profile_list,
+    "profile_apply": act_profile_apply,
+    "profile_save": act_profile_save,
+    "profile_delete": act_profile_delete,
+    "profile_save_current": act_profile_save_current,
+    "stingray_scan": act_stingray_scan,
+    "stingray_status": act_stingray_status,
+    "stingray_guard_check": act_stingray_guard_check,
+    "stingray_pin": act_stingray_pin,
+    "stingray_unpin": act_stingray_unpin,
+    "stingray_guard_set": act_stingray_guard_set,
+    "cellular_status": act_cellular_status,
+    "cellular_kill": act_cellular_kill,
+    "killswitch_status": act_killswitch_status,
+    "killswitch_set": act_killswitch_set,
+    "killswitch_panic": act_killswitch_panic,
+    "killswitch_restore": act_killswitch_restore,
+    "killswitch_test": act_killswitch_test,
+    "killswitch_log_setup": act_killswitch_log_setup,
+    "killswitch_log_unlock": act_killswitch_log_unlock,
+    "killswitch_log_status": act_killswitch_log_status,
+    "killswitch_apply_boot_decision": act_killswitch_apply_boot_decision,
+    "network_kill_set": act_network_kill_set,
+    "network_kill_status": act_network_kill_status,
+}
+
+
+def handle_request(request) -> dict:
+    """Validate and dispatch one decoded JSON request. Pure; unit-tested."""
+    if not isinstance(request, dict):
+        return {"ok": False, "error": "request must be a JSON object"}
+    action = request.get("action")
+    if not isinstance(action, str) or action not in ACTIONS:
+        return {"ok": False, "error": "unknown action"}
+    params = request.get("params", {})
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return {"ok": False, "error": "params must be a JSON object"}
+    try:
+        data = ACTIONS[action](params)
+    except ActionError as exc:
+        log(f"{action}: rejected: {exc}")
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:  # never leak internals to the caller
+        log(f"{action}: internal error {exc!r}")
+        return {"ok": False, "error": "internal error"}
+    log(f"{action}: ok")
+    return {"ok": True, "data": data if isinstance(data, dict) else {"result": data}}
+
+
+# --------------------------------------------------------------------------
+# Socket server
+# --------------------------------------------------------------------------
+
+def peer_uid(conn: socket.socket) -> int | None:
+    try:
+        creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                struct.calcsize("iII"))
+        _pid, uid, _gid = struct.unpack("iII", creds)
+        return uid
+    except OSError:
+        return None
+
+
+def serve_client(conn: socket.socket, allowed_uids) -> None:
+    try:
+        uid = peer_uid(conn)
+        if uid is None or uid not in allowed_uids:
+            log(f"rejected connection from uid={uid}")
+            conn.sendall(b'{"ok": false, "error": "forbidden"}\n')
+            return
+        conn.settimeout(120)
+        buf = b""
+        while True:
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if len(line) > MAX_LINE:
+                    response = {"ok": False, "error": "request too large"}
+                elif not line.strip():
+                    continue
+                else:
+                    try:
+                        request = json.loads(line.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        response = {"ok": False, "error": "invalid JSON"}
+                    else:
+                        response = handle_request(request)
+                conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
+            if len(buf) > MAX_LINE:
+                conn.sendall(b'{"ok": false, "error": "request too large"}\n')
+                return
+    except (OSError, socket.timeout):
+        return
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def make_server(socket_path: str) -> socket.socket:
+    directory = os.path.dirname(socket_path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    try:
+        os.unlink(socket_path)
+    except FileNotFoundError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(socket_path)
+    try:
+        gid = grp.getgrnam("amnesia").gr_gid
+    except KeyError:
+        gid = 0
+    try:
+        os.chown(socket_path, 0, gid)
+    except OSError:
+        pass
+    os.chmod(socket_path, 0o660)
+    server.listen(16)
+    return server
+
+
+def serve(socket_path: str = SOCKET_PATH, allowed_uids=ALLOWED_UIDS) -> None:
+    server = make_server(socket_path)
+    log(f"listening on {socket_path} (version {VERSION})")
+    while True:
+        conn, _ = server.accept()
+        thread = threading.Thread(target=serve_client,
+                                  args=(conn, allowed_uids), daemon=True)
+        thread.start()
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="marock-agentd",
+        description="Marock privileged agent daemon (unix socket, JSON-lines)")
+    parser.add_argument("--socket", default=SOCKET_PATH,
+                        help=f"socket path (default {SOCKET_PATH})")
+    parser.add_argument("--version", action="version", version=VERSION)
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        log("warning: not running as root; privileged actions will fail")
+    serve(args.socket)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

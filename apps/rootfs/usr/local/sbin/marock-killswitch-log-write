@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Write the killswitch encrypted log final entry at shutdown.
+
+Run by marock-killswitch-log.service ExecStop. Uses the derived key
+the daemon left in /run/marock (tmpfs, 0600); without it, writes
+nothing and the log stays pending (next boot reads unclean, which
+is the fail-safe direction). Never blocks shutdown: always exit 0.
+"""
+import sys
+
+sys.path.insert(0, "/usr/local/lib/marock")
+
+
+def main():
+    try:
+        import killswitch
+        result = killswitch.shutdown_write()
+        print("marock-killswitch-log: %s" % result)
+    except Exception as exc:  # never block shutdown
+        print("marock-killswitch-log: %s" % exc)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

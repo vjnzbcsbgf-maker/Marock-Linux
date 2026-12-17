@@ -1,0 +1,104 @@
+# Marock agent daemon AppArmor profile (enforce).
+# The daemon is the privileged backend for the Marock GUI tools: it loads
+# nft rules and delegates to /usr/local/lib/marock/*.py modules (camera/mic
+# system kill, per-app network, LUKS boot/persistence operations, duress).
+# The profile therefore grants the specific capabilities and paths those
+# jobs need, and nothing like general root filesystem access.
+#include <tunables/global>
+
+/usr/local/sbin/marock-agentd flags=(enforce) {
+  #include <abstractions/base>
+  #include <abstractions/python>
+
+  # nft ruleset loading, module unload (camera/mic kill), LUKS device
+  # work via child tools, socket group ownership.
+  capability net_admin,
+  capability sys_admin,
+  capability sys_module,
+  capability dac_override,
+  capability chown,
+  capability fowner,
+  capability kill,
+  capability setuid,
+  capability setgid,
+
+  # Unix socket server + nft netlink.
+  network unix stream,
+  network netlink raw,
+
+  # Daemon code and delegated Marock modules.
+  /usr/local/sbin/marock-agentd r,
+  /usr/local/lib/marock/ r,
+  /usr/local/lib/marock/*.py r,
+  /usr/local/lib/marock/__pycache__/ rw,
+  /usr/local/lib/marock/__pycache__/*.pyc rw,
+
+  # Runtime socket and session state (tmpfs on the live system).
+  /run/marock/ rw,
+  /run/marock/agent.sock rw,
+  /etc/marock/ rw,
+  /etc/marock/** rw,
+
+  # Firewall templates it renders and loads.
+  /etc/nftables/marock-firewall.nft r,
+  /etc/nftables/marock-antichupon.nft r,
+
+  # System state it reads for status/stats.
+  /proc/cmdline r,
+  /proc/net/dev r,
+  /proc/*/status r,
+  /sys/devices/** r,
+  /sys/class/** r,
+  /sys/bus/** r,
+  /run/systemd/system/** r,
+  /run/dbus/system_bus_socket rw,
+
+  # Camera/mic system kill (privacy module): device nodes + sysfs binds.
+  /dev/video* rw,
+  /dev/media* rw,
+  /dev/snd/* rw,
+  /sys/devices/**/bind w,
+  /sys/devices/**/unbind w,
+  /sys/devices/**/authorized w,
+  /sys/devices/**/remove w,
+
+  # Encrypted storage operations (encryption/persistence modules):
+  # block devices of the Marock USB and device-mapper control.
+  /dev/sd* rw,
+  /dev/nvme* rw,
+  /dev/mmcblk* rw,
+  /dev/mapper/* rw,
+  /dev/mapper/control rw,
+  /dev/loop* rw,
+  /dev/urandom r,
+  /dev/random r,
+  /dev/null rw,
+  /dev/zero r,
+
+  # Child tools, inheriting this profile (no shell is ever invoked by
+  # the daemon itself; modules use argv-list subprocesses only).
+  /usr/sbin/nft ix,
+  /usr/sbin/cryptsetup ix,
+  /sbin/cryptsetup ix,
+  /usr/bin/systemctl ix,
+  /bin/systemctl ix,
+  /usr/bin/lsblk ix,
+  /usr/sbin/modprobe ix,
+  /sbin/modprobe ix,
+  /usr/sbin/rmmod ix,
+  /sbin/rmmod ix,
+  /usr/bin/udevadm ix,
+  /usr/bin/systemd-run ix,
+  /usr/sbin/poweroff ix,
+  /sbin/poweroff ix,
+  /usr/bin/mount ix,
+  /usr/bin/umount ix,
+  /usr/sbin/mkfs.ext4 ix,
+  /sbin/mkfs.ext4 ix,
+  /usr/bin/python3* ix,
+
+  # Deny the live user's home and persistence plaintext by default;
+  # modules that must mount persistence do so under /run/marock.
+  deny /home/** rwklx,
+  deny /root/** rwklx,
+}

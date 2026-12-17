@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Red por App
+Comment=Qué apps usan Tor y cuáles quedan sin red
+Exec=marock-control --page appnet
+Icon=network-wired
+Terminal=false
+Categories=System;Security;
+Keywords=marock;privacidad;cifrado;tor;

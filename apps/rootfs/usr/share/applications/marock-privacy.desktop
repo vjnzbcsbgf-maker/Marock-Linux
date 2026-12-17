@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Cámara y Micrófono
+Comment=Activar o desactivar cámara y micrófono a nivel sistema
+Exec=marock-control --page privacy
+Icon=camera-web
+Terminal=false
+Categories=System;Security;
+Keywords=marock;privacidad;cifrado;tor;

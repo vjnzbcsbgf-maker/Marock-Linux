@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Anti-Stingray
+Comment=Bloqueo de redes falsas: evil twins Wi-Fi, gateway/DHCP/DNS rogue, kill celular/WWAN
+Exec=marock-stingray
+Icon=network-wireless-encrypted
+Terminal=false
+Categories=System;Security;Network;
+Keywords=marock;stingray;evil-twin;wifi;rogue;imsi;seguridad;

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Killswitch
+Comment=Corte de red opcional si Tor cae (nftables + rfkill)
+Exec=marock-killswitch
+Icon=security-high
+Terminal=false
+Categories=System;Security;Network;
+Keywords=killswitch;tor;firewall;panic;red;
+StartupNotify=true

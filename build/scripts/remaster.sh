@@ -4,6 +4,14 @@
 # What changes vs upstream (and nothing else):
 #   * /marock/ tree injected: build manifest, README, early-hook payload,
 #     plus a verbatim copy of initramfs/ (Agent 07) when present.
+#   * Initramfs overlay appended to the upstream initrd BY DEFAULT
+#     (Mario: apps in the ISO too): scripts/init-bottom/0060-marock-apps
+#     + /marock-rootfs (apps/rootfs: GNOME menu apps, ML wallpaper,
+#     privacy/encryption tools) + /marock payload. At boot the hook
+#     copies the apps tree into the live rootfs in Normal and Secure
+#     modes; it never mounts/unlocks LUKS. The TTY wizard / Secure
+#     unlock hooks are installer-image only: on the ISO, Secure/Setup
+#     entries stay markers and must not power off or provision.
 #   * Marock Normal/Secure menuentries appended to every grub.cfg in the
 #     ISO (upstream entries untouched; see make-grub-entries.py), plus any
 #     boot/grub/*.fragment.cfg fragments (Agent 06) appended verbatim.
@@ -39,10 +47,11 @@ Usage: remaster.sh [--dry-run] [--force] [--input ISO] [--output ISO]
   --input ISO                  upstream ISO (default: .cache/<pinned Tails ISO>)
   --output ISO                 output (default: build/out/marock-linux-<ver>-amd64.iso)
   --force                      overwrite an existing output
-  --append-initramfs-overlay   EXPERIMENTAL: append a deterministic cpio.gz
-                               with the /marock payload to the upstream
-                               initrd (payload present early, not yet wired
-                               into live-boot execution; see Agent 07)
+  --append-initramfs-overlay   append the Marock initramfs overlay
+                               (apps rootfs + init-bottom hook + /marock
+                               payload) to the upstream initrd.
+                               This is now the DEFAULT; flag kept harmless
+                               for existing callers.
   --allow-unverified-input     remaster even if input SHA-256 != pin
                                (recorded in the manifest; never for release)
 EOF
@@ -56,8 +65,9 @@ source "${SCRIPT_DIR}/common.sh"
 INPUT="${MAROCK_CACHE_DIR}/${TAILS_ISO_FILENAME}"
 OUTPUT=""
 FORCE=0
-APPEND_OVERLAY=0
+APPEND_OVERLAY=1
 ALLOW_UNVERIFIED=0
+APPS_EMBEDDED=false
 parse_common_flags "$@"
 args=("${REMAINING_ARGS[@]}")
 i=0
@@ -74,18 +84,17 @@ while [ "${i}" -lt "${#args[@]}" ]; do
 done
 [ -n "${OUTPUT}" ] || OUTPUT="${MAROCK_OUT_DIR}/marock-linux-${MAROCK_VERSION}-amd64.iso"
 
-require_cmd xorriso jq sha256sum python3 date find sort
-
 if [ "${DRY_RUN}" = "1" ]; then
     log "would verify input SHA-256 == ${TAILS_ISO_SHA256}: ${INPUT}"
     log "would stage /marock payload (manifest, README, hooks, initramfs/ copy if present)"
     log "would append Marock entries to each grub.cfg found in the ISO"
-    [ "${APPEND_OVERLAY}" = "1" ] \
-        && log "would append deterministic initramfs overlay cpio.gz to upstream initrd"
+    log "would append initramfs overlay by default (apps rootfs /marock-rootfs + init-bottom 0060-marock-apps + /marock payload) to upstream initrd"
     log "would run xorriso -boot_image any replay with SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
     log "would write ${OUTPUT} (+ .sha256 + .build.json)"
     exit 0
 fi
+
+require_cmd xorriso jq sha256sum python3 date find sort
 
 [ -f "${INPUT}" ] || die "input ISO not found: ${INPUT} (run fetch-verify.sh first)"
 if [ -e "${OUTPUT}" ] && [ "${FORCE}" = "0" ]; then
@@ -118,6 +127,9 @@ cat >"${STAGING}/marock/README.marock" <<EOF
 MAROCK LINUX ${MAROCK_VERSION} (prototype remaster of Tails ${TAILS_VERSION})
 ========================================================================
 Normal Mode preserves upstream Tails behavior and boot parameters.
+Marock apps (GNOME menu tools + ML wallpaper) are embedded in the initrd
+and installed into the live session in both modes; Normal Mode never
+unlocks encrypted partitions, so encrypted data stays sealed there.
 Secure Mode on this ISO is an EXPERIMENTAL prototype entry only: real
 Secure Mode boots from the installed Marock USB layout (ESP + LUKS2 system
 partition + dm-verity + signed manifest). An ISO cannot itself be
@@ -216,16 +228,55 @@ else
     warn "no /isolinux/live64.cfg in input; BIOS menu left upstream-only"
 fi
 
-# --- Optional initramfs overlay ---------------------------------------------
+# --- Initramfs overlay (default: Marock apps in the ISO too) ----------------
+# Same apps overlay as the installer image: init-bottom hook + ORDER +
+# /marock-rootfs + /marock payload. Deliberately NOT the wizard /
+# secure-unlock init-premount hooks: ISO Secure/Setup entries are
+# markers, and secure-unlock failure powers off by design.
 if [ "${APPEND_OVERLAY}" = "1" ]; then
     [ -n "${initrd_iso_path}" ] || die "could not determine initrd path from grub.cfg"
-    log "EXPERIMENTAL: appending overlay cpio.gz to ${initrd_iso_path}"
+    log "appending initramfs overlay (apps rootfs + init-bottom hook) to ${initrd_iso_path}"
     xorriso -osirrox on -indev "${INPUT}" -extract "${initrd_iso_path}" \
         "${STAGING}/initrd.orig" >/dev/null 2>&1
     chmod u+w "${STAGING}/initrd.orig"
+    OVERLAY_DIR="${STAGING}/initrd-overlay"
+    mkdir -p "${OVERLAY_DIR}/scripts/init-bottom"
+    cp "${MAROCK_BUILD_DIR}/installer/initramfs-overlay/scripts/init-bottom/0060-marock-apps" \
+       "${MAROCK_BUILD_DIR}/installer/initramfs-overlay/scripts/init-bottom/ORDER" \
+       "${OVERLAY_DIR}/scripts/init-bottom/"
+    chmod 755 "${OVERLAY_DIR}/scripts/init-bottom/0060-marock-apps"
+    # Apps tree: missing/empty is not fatal (hook logs, stock session).
+    APPS_ROOTFS="${MAROCK_REPO_ROOT}/apps/rootfs"
+    if [ -d "${APPS_ROOTFS}" ] \
+        && [ -n "$(find "${APPS_ROOTFS}" -type f -print -quit)" ]; then
+        mkdir -p "${OVERLAY_DIR}/marock-rootfs"
+        cp -Rd --preserve=mode,timestamps "${APPS_ROOTFS}/." "${OVERLAY_DIR}/marock-rootfs/"
+        # Wallpaper PNG is binary (snapshot pushes are text-only):
+        # generate it deterministically at build time.
+        mkdir -p "${OVERLAY_DIR}/marock-rootfs/usr/share/backgrounds"
+        python3 "${MAROCK_REPO_ROOT}/apps/tools/make-wallpaper.py" \
+            "${OVERLAY_DIR}/marock-rootfs/usr/share/backgrounds/marock-ml.png" >/dev/null
+        find "${OVERLAY_DIR}/marock-rootfs" -type d -name __pycache__ \
+            -exec rm -rf {} + 2>/dev/null || true
+        find "${OVERLAY_DIR}/marock-rootfs" -type f -name '*.pyc' -delete
+        # Snapshot pushes lose exec bits; restore for apps executables.
+        for bindir in usr/local/bin usr/local/sbin usr/bin usr/sbin; do
+            if [ -d "${OVERLAY_DIR}/marock-rootfs/${bindir}" ]; then
+                find "${OVERLAY_DIR}/marock-rootfs/${bindir}" -type f \
+                    -exec chmod 755 {} +
+            fi
+        done
+        APPS_EMBEDDED=true
+        log "embedded apps/rootfs overlay: $(find "${OVERLAY_DIR}/marock-rootfs" -type f | wc -l) file(s) at /marock-rootfs"
+    else
+        log "WARNING: apps/rootfs missing or empty; ISO built without Marock apps overlay"
+    fi
+    cp -Rd --preserve=mode,timestamps "${STAGING}/marock" "${OVERLAY_DIR}/marock"
+    find "${OVERLAY_DIR}" -type d -exec chmod 755 {} +
+    find "${OVERLAY_DIR}" -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
     python3 "${SCRIPT_DIR}/make-overlay-cpio.py" \
-        "${STAGING}/marock" "${STAGING}/overlay.cpio.gz" \
-        --prefix marock --epoch "${SOURCE_DATE_EPOCH}"
+        "${OVERLAY_DIR}" "${STAGING}/overlay.cpio.gz" \
+        --prefix "" --epoch "${SOURCE_DATE_EPOCH}"
     cat "${STAGING}/initrd.orig" "${STAGING}/overlay.cpio.gz" \
         >"${STAGING}/initrd.patched"
     map_args+=(-map "${STAGING}/initrd.patched" "${initrd_iso_path}")
@@ -247,12 +298,14 @@ jq -n -S \
     --argjson source_verified "${input_verified}" \
     --argjson source_date_epoch "${SOURCE_DATE_EPOCH}" \
     --argjson initramfs_overlay_appended "$([ "${APPEND_OVERLAY}" = "1" ] && echo true || echo false)" \
+    --argjson apps_embedded "${APPS_EMBEDDED}" \
     --argjson payload_files "${payload_json}" \
     '{marock_version:$marock_version, channel:$channel, base:{product:"Tails", version:$tails_version,
        source_iso:$source_iso, source_sha256:$source_sha256,
        source_verified_against_pin:$source_verified},
       source_date_epoch:$source_date_epoch,
       initramfs_overlay_appended:$initramfs_overlay_appended,
+      apps_rootfs_embedded:$apps_embedded,
       secure_boot:"not claimed: remaster breaks upstream signatures; needs signed UKI + enrolled MOK",
       payload_files:$payload_files}' \
     >"${STAGING}/marock/manifest.json"

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Tor — Mapa de Relays
+Comment=Mapa 3D de relays Tor, rotación de circuitos y utilidades
+Exec=marock-tor
+Icon=network-vpn
+Terminal=false
+Categories=System;Security;Network;
+Keywords=marock;tor;relays;privacidad;anonimato;

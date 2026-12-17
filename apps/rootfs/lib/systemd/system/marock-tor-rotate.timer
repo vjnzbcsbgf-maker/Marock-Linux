@@ -1,0 +1,14 @@
+[Unit]
+Description=Marock Tor rotation timer (inactive until configured)
+
+[Timer]
+# Fires every minute; marock-tor-rotate itself checks the configured
+# interval in /etc/marock/tor-rotation.conf (0 = disabled, default).
+# This timer is NOT enabled by default: torctl.set_rotation() enables
+# it via systemctl when Mario sets an interval in the GUI.
+OnBootSec=2min
+OnUnitActiveSec=1min
+Unit=marock-tor-rotate.service
+
+[Install]
+WantedBy=timers.target

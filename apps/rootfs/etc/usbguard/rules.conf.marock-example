@@ -1,0 +1,27 @@
+# Marock USBGuard baseline -- EXAMPLE, deliberately NOT installed as
+# rules.conf. Tails already ships and manages its own USBGuard policy;
+# silently overriding it could break the boot USB, keyboards, or the
+# Tails first-boot device allowlisting. Integration step (needs a
+# physical Lenovo test): merge these rules into the Tails-managed
+# policy, or point USBGuard at this file only in Secure Mode after
+# verifying HID + boot stick still work.
+#
+# Intent: allow HID and mass storage (already-present classes needed
+# to use the machine), block everything else by default, and let the
+# Marock privacy switch block video-class (camera) devices at runtime.
+# USBGuard rule syntax: allow/block/reject with interface conditions.
+# Interface class ids: 03=HID, 08=mass storage, 0e=video (camera),
+# 01=audio, e0=wireless, 02/0a=CDC networking.
+
+allow with-interface equals { 03:*:* }
+allow with-interface equals { 08:*:* }
+# Cameras are blocked by default; privacy.py camera ON allows the
+# specific device at runtime.
+block with-interface equals { 0e:*:* }
+# USB network adapters / phone tethering: would bypass Tor-only
+# egress assumptions; block.
+block with-interface equals { e0:*:* }
+block with-interface equals { 02:*:* }
+block with-interface equals { 0a:*:* }
+# Default deny for anything not matched above.
+block

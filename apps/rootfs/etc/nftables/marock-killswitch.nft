@@ -1,0 +1,38 @@
+#!/usr/sbin/nft -f
+# Marock Killswitch (OPCIONAL, desactivado por defecto).
+#
+# This table is NOT loaded at boot. It exists on disk ready for the
+# killswitch backend (killswitch.py panic()) to load instantly when:
+#   * the user presses PANIC in the GUI, or
+#   * the guard detects Tor down while the killswitch is armed.
+#
+# When loaded, ALL egress is dropped except loopback, at priority
+# -300 so it wins over the Marock firewall (-10/0) and Tails' own
+# rules. Restore = delete this table (killswitch.py restore()).
+# Counters let the GUI show how much traffic was cut.
+#
+# The killswitch cuts the network; it does NOT wipe data. Wiping is
+# the Duress PIN's job.
+
+table inet marock_killswitch { }
+flush table inet marock_killswitch
+
+table inet marock_killswitch {
+	counter ks_out_dropped { }
+	counter ks_fwd_dropped { }
+
+	chain ks_output {
+		type filter hook output priority -300; policy drop;
+
+		oifname "lo" accept
+		counter name ks_out_dropped
+		drop
+	}
+
+	chain ks_forward {
+		type filter hook forward priority -300; policy drop;
+
+		counter name ks_fwd_dropped
+		drop
+	}
+}

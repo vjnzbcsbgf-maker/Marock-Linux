@@ -94,7 +94,9 @@ def main() -> int:
             echo=("EXPERIMENTAL: Secure Mode requires the installed Marock USB "
                   "(LUKS2 + dm-verity). On this ISO it only sets marock.mode=secure."),
             linux_line=linux_line, initrd_line=initrd_line,
-            extra_params="marock.mode=secure marock.secure=1",
+            extra_params=("marock.mode=secure marock.secure=1 "
+                              "lockdown=integrity iommu=force pti=on "
+                              "debugfs=off"),
         ),
         ENTRY_TEMPLATE.format(
             title="Marock First-Boot Setup (TTY wizard - provisions encrypted USB)",

@@ -1,0 +1,21 @@
+[Unit]
+Description=Marock enterprise firewall (nftables egress enforcement)
+Documentation=file:///etc/nftables/marock-firewall.nft
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target NetworkManager.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Renders the mode-specific defines (TOR_UID from the live debian-tor
+# account, MODE_* from /etc/marock/firewall.mode or the boot mode) and
+# loads the ruleset BEFORE NetworkManager brings any interface up, so
+# there is no window with unfiltered egress. Fails closed: if the
+# debian-tor account or nft is missing, nothing is loaded and Tails'
+# own firewall remains the enforcer.
+ExecStart=/bin/sh -c 'mode=normal; if [ -f /etc/marock/firewall.mode ]; then mode=$(cat /etc/marock/firewall.mode); elif grep -q "marock.mode=secure" /proc/cmdline; then mode=secure; fi; dns=100; ipv6=100; lan=100; icmp=100; final=100; case "$mode" in secure) dns=101; ipv6=101; lan=101; final=101;; lockdown) dns=101; ipv6=101; lan=101; icmp=101; final=101;; normal) ;; *) echo "marock-firewall: unknown mode $mode, using normal" >&2; mode=normal;; esac; tor=$(id -u debian-tor) || { echo "marock-firewall: debian-tor account missing, not loading" >&2; exit 1; }; mkdir -p /run/marock /etc/marock; sed -e "s/^define TOR_UID = .*/define TOR_UID = $tor/" -e "s/^define MODE_DNS = .*/define MODE_DNS = $dns/" -e "s/^define MODE_IPV6 = .*/define MODE_IPV6 = $ipv6/" -e "s/^define MODE_LAN = .*/define MODE_LAN = $lan/" -e "s/^define MODE_ICMP = .*/define MODE_ICMP = $icmp/" -e "s/^define MODE_FINAL = .*/define MODE_FINAL = $final/" /etc/nftables/marock-firewall.nft > /run/marock/marock-firewall.rendered.nft && nft -c -f /run/marock/marock-firewall.rendered.nft && nft -f /run/marock/marock-firewall.rendered.nft && printf "%s\n" "$mode" > /etc/marock/firewall.mode'
+
+[Install]
+WantedBy=multi-user.target

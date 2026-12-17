@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Cifrado
+Comment=Estado LUKS, contraseña de arranque y recuperación
+Exec=marock-control --page encryption
+Icon=dialog-password
+Terminal=false
+Categories=System;Security;
+Keywords=marock;privacidad;cifrado;tor;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Firewall y Anti-Chupón
+Comment=Modo de firewall y contadores Anti-Chupón
+Exec=marock-control --page firewall
+Icon=network-workgroup
+Terminal=false
+Categories=System;Security;
+Keywords=marock;privacidad;cifrado;tor;

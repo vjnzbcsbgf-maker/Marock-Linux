@@ -60,7 +60,8 @@ TOTAL_MIB=$((ESP_MIB + LIVE_MIB + 8))
 
 if [ "${DRY_RUN}" = "1" ]; then
     log "would verify input SHA-256 == ${TAILS_ISO_SHA256}: ${INPUT}"
-    log "would build initramfs overlay (wizard + secure-unlock + cryptsetup) and append to initrd"
+    log "would build initramfs overlay (wizard + secure-unlock + cryptsetup + apps rootfs overlay) and append to initrd"
+    log "would embed apps/rootfs as /marock-rootfs in initrd (GNOME apps + ML wallpaper; init-bottom copies it into the live session in Normal and Secure modes, never touching LUKS)"
     log "would create GPT image ${OUTPUT} (${TOTAL_MIB} MiB: ESP ${ESP_MIB} + MAROCKLIVE ${LIVE_MIB})"
     log "grub.cfg default=marock-normal timeout=10 (Mario requirement)"
     exit 0
@@ -99,6 +100,41 @@ chmod -R u+w "${STAGING}"
 log "building initramfs overlay"
 cp -R "${MAROCK_BUILD_DIR}/installer/initramfs-overlay/." "${STAGING}/overlay/"
 mkdir -p "${STAGING}/overlay/usr/sbin" "${STAGING}/overlay/usr/lib/x86_64-linux-gnu"
+# Embed the Marock apps tree (apps/rootfs mirrors the target fs: GNOME
+# menu apps, ML wallpaper + dconf defaults, privacy/encryption tools,
+# systemd units) at /marock-rootfs in the initrd. The init-bottom hook
+# 0060-marock-apps copies it into the live rootfs at boot in BOTH Normal
+# and Secure modes; it never mounts/unlocks LUKS, so Normal Mode stays
+# usable with the encrypted partitions sealed. Missing/empty tree is
+# not fatal: the hook logs and the session boots stock.
+APPS_ROOTFS="${MAROCK_REPO_ROOT}/apps/rootfs"
+APPS_EMBEDDED=false
+if [ -d "${APPS_ROOTFS}" ] \
+    && [ -n "$(find "${APPS_ROOTFS}" -type f -print -quit)" ]; then
+    mkdir -p "${STAGING}/overlay/marock-rootfs"
+    cp -Rd --preserve=mode,timestamps "${APPS_ROOTFS}/." "${STAGING}/overlay/marock-rootfs/"
+    # Wallpaper PNG is binary (snapshot pushes are text-only):
+    # generate it deterministically at build time.
+    mkdir -p "${STAGING}/overlay/marock-rootfs/usr/share/backgrounds"
+    python3 "${MAROCK_REPO_ROOT}/apps/tools/make-wallpaper.py" \
+        "${STAGING}/overlay/marock-rootfs/usr/share/backgrounds/marock-ml.png" >/dev/null
+    # Never ship bytecode caches: nondeterministic and stale-prone.
+    find "${STAGING}/overlay/marock-rootfs" -type d -name __pycache__ \
+        -exec rm -rf {} + 2>/dev/null || true
+    find "${STAGING}/overlay/marock-rootfs" -type f -name '*.pyc' -delete
+    # Snapshot pushes lose exec bits (files land 100644); restore them
+    # for the apps' executables so CI-built images actually run them.
+    for bindir in usr/local/bin usr/local/sbin usr/bin usr/sbin; do
+        if [ -d "${STAGING}/overlay/marock-rootfs/${bindir}" ]; then
+            find "${STAGING}/overlay/marock-rootfs/${bindir}" -type f \
+                -exec chmod 755 {} +
+        fi
+    done
+    APPS_EMBEDDED=true
+    log "embedded apps/rootfs overlay: $(find "${STAGING}/overlay/marock-rootfs" -type f | wc -l) file(s) at /marock-rootfs"
+else
+    log "WARNING: apps/rootfs missing or empty; building without Marock apps overlay"
+fi
 CRYPTSETUP_BIN="$(command -v cryptsetup || true)"
 [ -n "${CRYPTSETUP_BIN}" ] || die "cryptsetup not found on build host (apt install cryptsetup-bin)"
 cp "${CRYPTSETUP_BIN}" "${STAGING}/overlay/usr/sbin/cryptsetup"
@@ -149,6 +185,7 @@ log "dm-crypt modules bundled for kernel ${KVER}"
 chmod 755 "${STAGING}/overlay/usr/bin/marock-wizard" \
           "${STAGING}/overlay/usr/bin/marock-secure-unlock" \
           "${STAGING}/overlay/scripts/init-premount/0050-marock" \
+          "${STAGING}/overlay/scripts/init-bottom/0060-marock-apps" \
           "${STAGING}/overlay/usr/sbin/cryptsetup"
 find "${STAGING}/overlay" -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
 (cd "${STAGING}/overlay" && find . | LC_ALL=C sort \
@@ -171,6 +208,14 @@ KERNEL_PARAMS="$(awk '/^[[:space:]]*linux[[:space:]]/ {sub(/^[[:space:]]*linux[[
 [ -n "${KERNEL_PARAMS}" ] || die "could not clone kernel params from upstream grub.cfg"
 # FSUUID is computed at boot by upstream config; keep the variable form.
 KERNEL_PARAMS="${KERNEL_PARAMS//\$\{rootuuid\}/\$\{rootuuid\}}"
+# Extra kernel hardening for Secure + Setup entries ONLY. Marock Normal
+# keeps the upstream parameter line byte-identical (plus marock.mode
+# marker) so Normal Mode behavior/fingerprint stays upstream Tails.
+# Secure Mode's real kernel line lives in the wizard-generated menu
+# inside encrypted BOOT (already carries lockdown=integrity slab_nomerge
+# vsyscall=none init_on_free=1); the ESP Secure entry below exports this
+# set as a GRUB variable for that menu and documents the full set.
+HARDENING_PARAMS="lockdown=integrity iommu=force init_on_free=1 slab_nomerge pti=on vsyscall=none debugfs=off"
 
 write_grub_cfg() {
     cat <<EOF
@@ -179,6 +224,10 @@ write_grub_cfg() {
 # time to choose Secure Mode or First-Boot Setup. Secure entry works only
 # after the wizard has provisioned encrypted BOOT (UUID placeholder is
 # replaced by the wizard). Secure Boot NOT claimed (MOK not enrolled).
+# Normal entry = upstream params + marock.mode marker only; Secure/Setup
+# add kernel hardening. Marock apps (GNOME menu + ML wallpaper) install
+# into the live session in both modes from the initrd; Normal Mode never
+# unlocks the encrypted partitions.
 insmod part_gpt
 insmod fat
 insmod ext2
@@ -202,6 +251,10 @@ menuentry "Marock Linux (Normal Mode)" --id marock-normal --class marock {
 menuentry "Marock Linux (Secure Mode)" --id marock-secure --class marock {
     echo "Marock Secure Mode: TTY password prompt unlocks encrypted BOOT."
     echo "If setup has not run yet, choose First-Boot Setup instead."
+    # Kernel hardening set for the BOOT menu's Secure entry (the kernel
+    # line itself is generated by the wizard inside encrypted BOOT).
+    set marock_hardening="${HARDENING_PARAMS}"
+    export marock_hardening
     if cryptomount -u MAROCK_BOOT_UUID; then
         set root=(crypto0)
         configfile /grub/grub.cfg
@@ -215,7 +268,7 @@ menuentry "Marock First-Boot Setup (TTY wizard - creates boot password)" --id ma
     echo "encrypted BOOT + SYSTEM in the free space of this USB."
     search --no-floppy --label MAROCKLIVE --set=root
     probe --set rootuuid --fs-uuid (\$root)
-    linux /live/vmlinuz ${KERNEL_PARAMS} marock.mode=setup
+    linux /live/vmlinuz ${KERNEL_PARAMS} ${HARDENING_PARAMS} marock.mode=setup
     initrd /live/initrd.img
 }
 menuentry "Power off" --id marock-off {
@@ -249,8 +302,10 @@ EOF
 jq -n -S --arg version "${VERSION}" --arg tails "${TAILS_VERSION}" \
     --arg source_sha256 "${input_sha256}" \
     --argjson epoch "${SOURCE_DATE_EPOCH}" \
+    --argjson apps_embedded "${APPS_EMBEDDED}" \
     '{marock_version:$version, channel:"experimental", base:{product:"Tails",
       version:$tails, source_sha256:$source_sha256}, source_date_epoch:$epoch,
+      apps_rootfs_embedded:$apps_embedded,
       grub_default:"marock-normal", grub_timeout_seconds:10,
       secure_boot:"not claimed: MOK not enrolled; see boot/uefi/README.md",
       layout:"p1 ESP FAT32, p2 MAROCKLIVE FAT32, free space for wizard-provisioned LUKS2 BOOT+SYSTEM"}' \

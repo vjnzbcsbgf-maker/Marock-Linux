@@ -1,0 +1,29 @@
+[Unit]
+Description=Marock Anti-Stingray guard (rogue Wi-Fi / evil-twin monitor)
+After=NetworkManager.service marock-agentd.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/marock-stingray-guard
+Restart=on-failure
+RestartSec=5
+# Root by design: reads nmcli/ARP state, writes alerts, may disconnect
+# Wi-Fi on a confirmed evil-twin join (configurable, default on).
+NoNewPrivileges=no
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadWritePaths=/etc/marock /run/marock
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

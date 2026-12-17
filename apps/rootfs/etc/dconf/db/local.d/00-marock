@@ -1,0 +1,53 @@
+# Marock Linux — defaults del sistema (dconf system-db:local)
+# Wallpaper ML blanco sobre negro, bloqueo de pantalla, sin automount.
+
+[org/gnome/desktop/background]
+picture-uri='file:///usr/share/backgrounds/marock-ml.png'
+picture-uri-dark='file:///usr/share/backgrounds/marock-ml.png'
+picture-options='zoom'
+primary-color='#000000'
+secondary-color='#000000'
+
+[org/gnome/desktop/screensaver]
+picture-uri='file:///usr/share/backgrounds/marock-ml.png'
+lock-enabled=true
+lock-delay=uint32 0
+idle-activation-enabled=true
+
+[org/gnome/desktop/session]
+idle-delay=uint32 300
+
+[org/gnome/desktop/media-handling]
+automount=false
+automount-open=false
+autorun-never=true
+
+[org/gnome/desktop/interface]
+color-scheme='prefer-dark'
+gtk-theme='Adwaita-dark'
+
+# Carpeta "Marock" en el menú de aplicaciones con las tools de Marock
+[org/gnome/desktop/app-folders]
+folder-children=['Marock']
+
+[org/gnome/desktop/app-folders/folders/Marock]
+name='Marock'
+translate=false
+apps=['marock-control.desktop', 'marock-firewall.desktop', 'marock-appnet.desktop', 'marock-privacy.desktop', 'marock-encryption.desktop', 'marock-persistence.desktop', 'marock-duress.desktop', 'marock-tor.desktop', 'marock-profiles.desktop', 'marock-stingray.desktop', 'marock-killswitch.desktop', 'org.boum.tails.PersistentStorage.desktop']
+
+# Anti-rastreo: ubicación apagada por defecto (el kill switch GPS de
+# Marock además enmascara geoclue/iio-sensor-proxy a nivel sistema).
+[org/gnome/system/location]
+enabled=false
+
+[org/gnome/desktop/privacy]
+send-software-usage-stats=false
+report-technical-problems=false
+remove-old-trash-files=true
+remove-old-temp-files=true
+old-files-age=uint32 7
+remember-recent-files=false
+# NOTA: disable-camera/disable-microphone NO se fuerzan aquí a propósito:
+# la cámara/micrófono se controlan a nivel sistema con los interruptores
+# de Marock (módulo/blacklist/mute), y forzarlos en dconf impediría al
+# usuario reactivarlos desde la GUI.

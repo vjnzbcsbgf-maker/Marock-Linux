@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Marock Duress PIN
+Comment=PIN de emergencia con borrado opcional
+Exec=marock-control --page duress
+Icon=security-high
+Terminal=false
+Categories=System;Security;
+Keywords=marock;privacidad;cifrado;tor;

@@ -1,0 +1,7 @@
+[Unit]
+Description=Marock Tor circuit rotation tick (NEWNYM when due)
+After=tor@default.service tor.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/marock-tor-rotate
