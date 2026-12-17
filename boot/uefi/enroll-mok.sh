@@ -86,7 +86,11 @@ done
 [[ -n $CER ]] || { usage >&2; die "--cer is required"; }
 [[ -f $CER ]] || die "certificate not found: $CER"
 command -v openssl >/dev/null 2>&1 || die "openssl not installed"
-command -v mokutil >/dev/null 2>&1 || die "mokutil not installed (package: mokutil)"
+# mokutil is only needed to queue/status for real; --dry-run verifies the
+# fingerprint and prints the plan without it (CI has no mokutil).
+if [[ $DRY_RUN -eq 0 ]]; then
+    command -v mokutil >/dev/null 2>&1 || die "mokutil not installed (package: mokutil)"
+fi
 
 # --- Certificate inspection -------------------------------------------------
 cert_info=$(openssl x509 -inform DER -in "$CER" -noout \

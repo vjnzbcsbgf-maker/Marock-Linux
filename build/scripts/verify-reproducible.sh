@@ -93,6 +93,10 @@ if [ "${OVERLAY_ONLY}" = "1" ]; then
     die "NOT reproducible: overlay cpio differs under staging perturbation"
 fi
 
+if [ "${DRY_RUN}" = "1" ]; then
+    log "would double-build ISO and compare SHA-256 (SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH})"
+    exit 0
+fi
 require_cmd sha256sum xorriso cmp
 
 ISO_A="${MAROCK_OUT_DIR}/repro-a.iso"

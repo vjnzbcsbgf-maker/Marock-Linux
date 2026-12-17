@@ -20,12 +20,11 @@ source "${SCRIPT_DIR}/common.sh"
 parse_common_flags "$@"
 ISO="${REMAINING_ARGS[0]:-${MAROCK_OUT_DIR}/marock-linux-${MAROCK_VERSION}-amd64.iso}"
 
-require_cmd xorriso sha256sum
-
 if [ "${DRY_RUN}" = "1" ]; then
     log "would inspect ${ISO} (toc, El Torito, /marock listing, sha256)"
     exit 0
 fi
+require_cmd xorriso sha256sum
 
 [ -f "${ISO}" ] || die "ISO not found: ${ISO}"
 log "file: ${ISO} size=$(stat -c %s -- "${ISO}") sha256=$(sha256_of "${ISO}")"
