@@ -1,0 +1,63 @@
+#!/bin/sh
+# initramfs-tools build hook for Marock Secure Mode.
+# Installed as /etc/initramfs-tools/hooks/marock (or the Tails source-overlay
+# equivalent). Runs on the BUILD host inside update-initramfs/live-build.
+#
+# Fails the build if the pinned release public key is absent, unless
+# MAROCK_ALLOW_UNPINNED_BUILD=1 is set explicitly for a throwaway prototype
+# (the resulting image still refuses Secure Mode at runtime without a key).
+
+set -e
+
+case $1 in
+prereqs)
+    echo ""
+    exit 0
+    ;;
+esac
+
+# shellcheck source=/dev/null
+. /usr/share/initramfs-tools/hook-functions
+
+MAROCK_HOST_ETC=${MAROCK_HOST_ETC:-/etc/marock}
+MAROCK_HOST_LIB=${MAROCK_HOST_LIB:-/lib/marock}
+
+for _bin in cryptsetup veritysetup openssl blkid losetup; do
+    _path=$(command -v "$_bin" || true)
+    if [ -z "$_path" ]; then
+        echo "marock hook: required binary missing on build host: $_bin" >&2
+        exit 1
+    fi
+    copy_exec "$_path"
+done
+
+# Kernel modules: device-mapper crypto/verity, squashfs, overlay, loop,
+# ext4 (system volume), AES/XTS + SHA-256 for LUKS2/verity.
+for _mod in dm-mod dm-crypt dm-verity squashfs overlay loop ext4 \
+    aesni-intel xts sha256_generic; do
+    manual_add_modules "$_mod" || true
+done
+
+mkdir -p "$DESTDIR/lib/marock" "$DESTDIR/etc/marock"
+if [ -f "$MAROCK_HOST_LIB/marock-common.sh" ]; then
+    cp "$MAROCK_HOST_LIB/marock-common.sh" "$DESTDIR/lib/marock/"
+else
+    echo "marock hook: $MAROCK_HOST_LIB/marock-common.sh not found" >&2
+    exit 1
+fi
+
+if [ -f "$MAROCK_HOST_ETC/initramfs.conf" ]; then
+    cp "$MAROCK_HOST_ETC/initramfs.conf" "$DESTDIR/etc/marock/"
+fi
+
+if [ -f "$MAROCK_HOST_ETC/marock-release.pubkey.pem" ]; then
+    cp "$MAROCK_HOST_ETC/marock-release.pubkey.pem" "$DESTDIR/etc/marock/"
+elif [ "${MAROCK_ALLOW_UNPINNED_BUILD:-0}" = 1 ]; then
+    echo "marock hook: WARNING building without pinned release key;" >&2
+    echo "marock hook: Secure Mode will refuse to boot in this image." >&2
+else
+    echo "marock hook: pinned release public key missing:" >&2
+    echo "  $MAROCK_HOST_ETC/marock-release.pubkey.pem" >&2
+    echo "  (set MAROCK_ALLOW_UNPINNED_BUILD=1 only for throwaway prototypes)" >&2
+    exit 1
+fi

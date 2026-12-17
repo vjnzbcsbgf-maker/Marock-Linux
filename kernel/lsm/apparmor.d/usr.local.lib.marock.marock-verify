@@ -1,0 +1,46 @@
+# Marock Linux — post-boot manifest/verity re-verification tool (Agent 21)
+# Read-only, no network, writes only its status file under /run/marock/.
+# NOTE: initramfs-time verification runs before AppArmor policy loads and is
+# NOT covered by this profile (Agents 07/08 own early boot).
+# Rollout: aa-complain first, soak, then enforce (security/lsm.md section 4).
+
+#include <tunables/global>
+
+profile marock-verify /usr/local/lib/marock/marock-verify flags=(enforce) {
+  #include <abstractions/base>
+
+  /usr/local/lib/marock/marock-verify mr,
+  /usr/local/lib/marock/** r,
+
+  # Signed manifest + pinned public key + verity metadata (read-only)
+  /etc/marock/ r,
+  /etc/marock/** r,
+  /run/marock/manifest* r,
+
+  # Status output only
+  /run/marock/ rw,
+  /run/marock/status* rw,
+  /run/marock/verify* rw,
+
+  # Block-device metadata for verity root hash comparison (read-only).
+  # No write access to any block device, ever.
+  /sys/block/*/dm/name r,
+  /sys/block/*/dm/uuid r,
+
+  deny network inet,
+  deny network inet6,
+  deny network packet,
+  deny @{HOME}/** rwlkx,
+  deny /home/** rwlkx,
+  deny /lib/live/mount/overlay/rw/home/** rwlkx,
+  deny /media/**/Persistent/** rwlkx,
+  deny /var/lib/tor/** rwlkx,
+  deny /etc/shadow r,
+  deny /dev/mem rw,
+  deny /dev/kmem rw,
+  deny /dev/sd* rw,
+  deny /dev/nvme* rw,
+  deny /dev/mapper/** rw,
+  deny mount,
+  deny ptrace,
+}

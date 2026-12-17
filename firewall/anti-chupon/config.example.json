@@ -1,0 +1,5 @@
+{
+  "tor_processes": ["tor"],
+  "background_bytes_threshold": 1000000,
+  "blocked_packets_threshold": 1
+}

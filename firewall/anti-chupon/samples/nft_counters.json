@@ -1,0 +1,4 @@
+{"nftables": [{"metainfo": {"version": "1.0.9"}},
+ {"counter": {"family": "inet", "table": "marock_anti_chupon", "name": "ac_out_tor", "packets": 9000, "bytes": 3000000}},
+ {"counter": {"family": "inet", "table": "marock_anti_chupon", "name": "ac_blocked_dns", "packets": 12, "bytes": 840}},
+ {"counter": {"family": "inet", "table": "marock_anti_chupon", "name": "ac_blocked_ipv6", "packets": 0, "bytes": 0}}]}

@@ -1,0 +1,87 @@
+# Marock Linux — GRUB configuration template.
+# Render with generate-grub-cfg.sh; do not edit the rendered grub.cfg by hand.
+#
+# SECURITY CONTRACT (see README.md in this directory):
+#   * No secret ever appears here or on any kernel command line: no passphrase,
+#     no keyfile path, no LUKS key material, no password hash. The ESP is
+#     plaintext and /proc/cmdline is world-readable after boot.
+#   * GRUB never unlocks the LUKS2 system partition (it cannot do Argon2id).
+#     Unlocking happens in the initramfs via cryptsetup, after the user types
+#     the passphrase there. GRUB only loads signed code from the ESP.
+#   * A partition UUID below is an identifier, not a secret.
+
+insmod part_gpt
+insmod fat
+insmod probe
+insmod chain
+
+set default=@DEFAULT_ENTRY@
+set timeout=@TIMEOUT@
+set timeout_style=menu
+
+# Preserve the upstream Tails mechanism: FSUUID tells live-boot which
+# filesystem it booted from. It is probed at runtime, never hardcoded.
+probe --fs-uuid --set=rootuuid $root
+
+# --- Marock Secure Mode (installed USB only) ---------------------------------
+# Primary path: a signed Unified Kernel Image (kernel + initramfs + embedded
+# command line in one PE binary). Under Secure Boot, shim verifies GRUB and
+# GRUB/shim verify this UKI, so the initramfs and its command line are
+# authenticated too — unlike the separate kernel+initrd fallback below.
+# The UKI's embedded command line must carry the same marock.* parameters as
+# the fallback entry; the passphrase is still asked by the initramfs.
+# If the UKI is absent (e.g. booting the transport ISO), chainloader fails
+# and GRUB returns to this menu: Secure Mode fails closed, never silently
+# downgrades to Normal Mode.
+menuentry "Marock Linux — Secure Mode (installed USB, LUKS2 + dm-verity)" --class marock --class gnu-linux {
+	echo "Loading Marock Secure Mode (signed UKI)..."
+	echo "The initramfs will ask for the system passphrase. GRUB never sees it."
+	chainloader /EFI/marock/marock.efi
+}
+
+# --- Normal Mode (upstream-compatible Tails behavior) ------------------------
+# Kernel, initrd paths and parameters mirror upstream Tails 7.x grub.cfg so
+# upstream security mechanisms (live-boot, module=Tails, hardening flags,
+# FSUUID) are preserved untouched. Integrity here comes from the published
+# ISO SHA-256 + signed release metadata and, where enrolled, Secure Boot
+# verification of GRUB and the kernel. Note honestly: in this classic
+# kernel+initrd layout the initrd itself is NOT signature-verified by
+# shim/GRUB — that is an upstream property too, and the reason Secure Mode
+# prefers a UKI. Remastering the ISO breaks upstream Secure Boot signatures
+# unless a Marock MOK key is enrolled (see docs/BASELINE.md).
+menuentry "Marock Linux — Normal Mode (Tails-compatible live system)" --class marock --class gnu-linux {
+	echo "Loading Marock Normal Mode (Tails-compatible)..."
+	linux /live/vmlinuz initrd=/live/initrd.img boot=live config live-media=removable nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no FSUUID=${rootuuid} quiet
+	initrd /live/initrd.img
+}
+
+submenu "Advanced / troubleshooting" {
+	# Fallback for hardware where the UKI chainload fails. Same marock.*
+	# contract for the initramfs (Agent 07): unlock LUKS2 system partition
+	# @SYSTEM_UUID@ with Argon2id after prompting, require dm-verity and a
+	# valid signed manifest, fail closed otherwise. Weaker than the UKI
+	# entry: the separate initrd is not Secure-Boot-verified.
+	menuentry "Marock Secure Mode — kernel+initrd fallback (initrd NOT signature-verified)" --class marock {
+		echo "Loading Marock Secure Mode (fallback, no UKI)..."
+		echo "WARNING: initrd is not signature-verified in this entry."
+		linux /EFI/marock/vmlinuz initrd=/EFI/marock/initrd.img boot=live config nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no marock.mode=secure marock.system_uuid=@SYSTEM_UUID@ marock.require_verity=1 marock.require_manifest=1 FSUUID=${rootuuid} quiet
+		initrd /EFI/marock/initrd.img
+	}
+
+	# Upstream Tails troubleshooting parameters, Normal Mode only.
+	menuentry "Marock Normal Mode — troubleshooting (noapic nomodeset nosmp)" --class marock {
+		echo "Loading Marock Normal Mode (troubleshooting)..."
+		linux /live/vmlinuz initrd=/live/initrd.img boot=live config live-media=removable nopersistence noprompt timezone=Etc/UTC noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no FSUUID=${rootuuid} noapic noapm nodma nomce nolapic nomodeset nosmp vga=normal
+		initrd /live/initrd.img
+	}
+
+	menuentry "UEFI firmware setup" {
+		fwsetup
+	}
+	menuentry "Reboot" {
+		reboot
+	}
+	menuentry "Power off" {
+		halt
+	}
+}

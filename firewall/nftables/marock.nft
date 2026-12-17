@@ -1,0 +1,133 @@
+#!/usr/sbin/nft -f
+# Marock Linux — additive default-deny firewall layer (Agent 18).
+#
+# TEMPLATE: __TOR_UID__ is replaced by marock-firewall.sh with the numeric
+# UID of the Tor daemon user (debian-tor on Tails/Debian) before loading.
+# Never load this file directly; use marock-firewall.sh --check/--apply.
+#
+# Design contract (see README.md in this directory):
+#   * Additive only. This file NEVER flushes the ruleset and never touches
+#     upstream Tails chains. A drop in any base chain is final, so this
+#     table can only further restrict upstream policy, never widen it.
+#   * No clearnet egress is opened. The only non-loopback egress accepted
+#     is: the Tor daemon UID (IPv4, non-private destinations), DHCP /
+#     DHCPv6 client traffic from root, and IPv6 neighbor discovery.
+#   * Application traffic reaches Tor exactly as upstream intends: via
+#     loopback (SOCKS / TransPort redirect / DNSPort), which is accepted.
+#   * Every blocked category has a named counter for Anti-Chupon
+#     accounting: nft -j list counters table inet marock
+
+define TOR_UID = __TOR_UID__
+
+# Destinations the Tor daemon itself must never contact directly in
+# Secure Mode: RFC1918, CGNAT, link-local, loopback (non-lo), multicast,
+# documentation/benchmark ranges and broadcast. A LAN bridge therefore
+# does not work in Secure Mode by design; see README.md.
+define PRIVATE_V4 = {
+    0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+    169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24,
+    192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24,
+    203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4, 255.255.255.255/32
+}
+
+table inet marock {
+
+    # ---- Anti-Chupon named counters (read-only accounting) ----
+    counter ac_loopback            { }
+    counter ac_established         { }
+    counter ac_invalid             { }
+    counter ac_spoof_blocked       { }
+    counter ac_tor_egress          { }
+    counter ac_dhcp                { }
+    counter ac_nd                  { }
+    counter ac_dns_blocked         { }
+    counter ac_lan_blocked         { }
+    counter ac_ipv6_blocked        { }
+    counter ac_clearnet_blocked    { }
+    counter ac_input_blocked       { }
+    counter ac_forward_blocked     { }
+
+    chain input {
+        # Priority 10: runs after upstream filter chains (priority 0).
+        type filter hook input priority 10; policy drop;
+
+        iifname "lo" counter name ac_loopback accept
+
+        ct state invalid counter name ac_invalid drop
+
+        # Replies to connections whose initiation was gated on output.
+        ct state { established, related } counter name ac_established accept
+
+        # Anti-spoofing: loopback / unspecified sources off-loopback.
+        iifname != "lo" ip saddr 127.0.0.0/8 counter name ac_spoof_blocked drop
+        iifname != "lo" ip6 saddr ::1/128 counter name ac_spoof_blocked drop
+
+        # IPv6 neighbor discovery / MLD needed for link bring-up only.
+        meta nfproto ipv6 icmpv6 type {
+            nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert,
+            mld-listener-query
+        } counter name ac_nd accept
+
+        # DHCP / DHCPv6 replies to the local client.
+        udp sport 67 udp dport 68 counter name ac_dhcp accept
+        udp sport 547 udp dport 546 counter name ac_dhcp accept
+
+        limit rate 5/minute log prefix "marock-input-drop: "
+        counter name ac_input_blocked drop
+    }
+
+    chain output {
+        type filter hook output priority 10; policy drop;
+
+        # Tor SOCKS / TransPort / DNSPort / control all live on loopback.
+        oifname "lo" counter name ac_loopback accept
+
+        ct state invalid counter name ac_invalid drop
+        ct state { established, related } counter name ac_established accept
+
+        # DHCP client (NetworkManager internal client runs as root).
+        # Port-pair restricted; this is link provisioning, not clearnet.
+        meta skuid 0 udp sport 68 udp dport 67 counter name ac_dhcp accept
+        meta skuid 0 udp sport 546 udp dport 547 counter name ac_dhcp accept
+
+        # IPv6 neighbor discovery / MLD (link-local by protocol design).
+        meta nfproto ipv6 icmpv6 type {
+            nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert,
+            mld-listener-report, mld2-listener-report
+        } counter name ac_nd accept
+
+        # DNS must go through Tor (loopback, accepted above). Any DNS,
+        # DNS-over-TLS, mDNS or LLMNR leaving the host is a leak: drop
+        # and count it before the generic categories below.
+        udp dport { 53, 853, 5353, 5355 } counter name ac_dns_blocked drop
+        tcp dport { 53, 853 } counter name ac_dns_blocked drop
+
+        # No direct LAN / private / multicast egress for anyone,
+        # including the Tor daemon (no LAN bridges in Secure Mode).
+        ip daddr $PRIVATE_V4 counter name ac_lan_blocked drop
+
+        # IPv6 policy: no IPv6 egress at all in Secure Mode, including
+        # for Tor. Tails' Tor enforcement is IPv4-based; an IPv6 path
+        # would be an unmonitored leak channel. ND/DHCPv6 above are
+        # the only exceptions and cannot carry application data.
+        meta nfproto ipv6 counter name ac_ipv6_blocked drop
+
+        # The single clearnet-capable egress: the Tor daemon, IPv4,
+        # public destinations only (private already dropped above).
+        # This mirrors upstream Tails policy; it opens nothing new.
+        meta skuid $TOR_UID counter name ac_tor_egress accept
+
+        # Everything else is attempted clearnet egress (includes the
+        # unsafe-browser / captive-portal user): blocked and counted.
+        limit rate 5/minute log prefix "marock-clearnet-drop: "
+        counter name ac_clearnet_blocked drop
+    }
+
+    chain forward {
+        type filter hook forward priority 10; policy drop;
+
+        # Marock is never a router. No forwarding, no NAT helpers here;
+        # upstream NAT (TransPort redirect) is untouched.
+        counter name ac_forward_blocked drop
+    }
+}

@@ -1,0 +1,25 @@
+#!/usr/sbin/nft -f
+# Marock Anti-Chupon -- OPTIONAL default-deny additions. NOT loaded by
+# default. Load only after Agent 17 (Tor) + Agent 18 (Firewall) review on a
+# real Tails boot, because a wrong TOR_UID would break Tor itself.
+# Substitute TOR_UID at install time from the live system, never guess:
+#   TOR_UID=$(id -u debian-tor)   # verify the account name on Tails first
+#   sed "s/__TOR_UID__/$TOR_UID/" anti-chupon-enforce.nft | nft -c -f - && ...
+# Every drop increments an ac_blocked_* counter that anti_chupon.py turns
+# into the visible [BLOCKED] indicator. No rule here permits anything:
+# additions only narrow what Tails already allows, never bypass Tor.
+define TOR_UID = __TOR_UID__
+
+table inet marock_anti_chupon_enforce {
+	counter ac_blocked_dns { }
+	counter ac_blocked_ipv6 { }
+
+	chain ac_enforce_output {
+		type filter hook output priority -5; policy accept;
+		# Cleartext DNS/DoT from anyone but Tor: drop + count.
+		meta skuid != $TOR_UID udp dport { 53, 853 } counter name ac_blocked_dns drop
+		meta skuid != $TOR_UID tcp dport { 53, 853 } counter name ac_blocked_dns drop
+		# IPv6 egress except loopback/link-local (Tails model is Tor/IPv4).
+		meta nfproto ipv6 oifname != "lo" ip6 daddr != fe80::/10 counter name ac_blocked_ipv6 drop
+	}
+}

@@ -1,0 +1,517 @@
+# shellcheck shell=sh
+# marock-common.sh - Marock Linux Secure Mode early-boot core (Agent 07).
+# POSIX sh (dash in the Debian/Tails initramfs). Sourced, never executed.
+# Installed in the initramfs as /lib/marock/marock-common.sh.
+#
+# Security contract:
+#  * The passphrase is read ONLY by cryptsetup from the tty. It never enters
+#    a shell variable, the kernel cmdline, a file, or a log.
+#  * Encryption (LUKS2) and authentication (signed manifest + dm-verity root
+#    hash) are separate, both mandatory. Any failure is fail-closed:
+#    cleanup, then power off. Secure Mode never drops to a rescue shell and
+#    never falls back to Normal/live-boot behaviour.
+#  * Config and manifest files are parsed with strict allowlists. They are
+#    never sourced/eval'd.
+#  * Test-only overrides (MAROCK_CMD_*, MAROCK_FAIL_ACTION=return,
+#    MAROCK_ALLOW_NONBLOCK) exist so unit tests can source this file with
+#    mocks. The production boot script (scripts/marock) forcibly resets all
+#    of them, so kernel-cmdline environment injection cannot reach them.
+
+# --- defaults (production values; boot script re-pins the test-only ones) ---
+MAROCK_CMDLINE_FILE=${MAROCK_CMDLINE_FILE:-/proc/cmdline}
+MAROCK_CONFIG_FILE=${MAROCK_CONFIG_FILE:-/etc/marock/initramfs.conf}
+MAROCK_PUBKEY_PATH=${MAROCK_PUBKEY_PATH:-/etc/marock/marock-release.pubkey.pem}
+MAROCK_DEV_BY_UUID_DIR=${MAROCK_DEV_BY_UUID_DIR:-/dev/disk/by-uuid}
+MAROCK_DEV_BY_PARTLABEL_DIR=${MAROCK_DEV_BY_PARTLABEL_DIR:-/dev/disk/by-partlabel}
+MAROCK_SYSTEM_MOUNT=${MAROCK_SYSTEM_MOUNT:-/lib/live/mount/medium}
+MAROCK_LOWER_MOUNT=${MAROCK_LOWER_MOUNT:-/lib/live/mount/rootfs/filesystem.squashfs}
+MAROCK_OVERLAY_MOUNT=${MAROCK_OVERLAY_MOUNT:-/run/marock/overlay}
+MAROCK_STATE_DIR=${MAROCK_STATE_DIR:-/run/marock}
+MAROCK_ROOTMNT=${MAROCK_ROOTMNT:-/root}
+MAROCK_MAPPER_DIR=${MAROCK_MAPPER_DIR:-/dev/mapper}
+MAROCK_FAIL_ACTION=${MAROCK_FAIL_ACTION:-poweroff}
+MAROCK_ALLOW_NONBLOCK=${MAROCK_ALLOW_NONBLOCK:-0}
+
+MAROCK_CMD_CRYPTSETUP=${MAROCK_CMD_CRYPTSETUP:-cryptsetup}
+MAROCK_CMD_VERITYSETUP=${MAROCK_CMD_VERITYSETUP:-veritysetup}
+MAROCK_CMD_OPENSSL=${MAROCK_CMD_OPENSSL:-openssl}
+MAROCK_CMD_BLKID=${MAROCK_CMD_BLKID:-blkid}
+MAROCK_CMD_LOSETUP=${MAROCK_CMD_LOSETUP:-losetup}
+MAROCK_CMD_MOUNT=${MAROCK_CMD_MOUNT:-mount}
+MAROCK_CMD_UMOUNT=${MAROCK_CMD_UMOUNT:-umount}
+MAROCK_CMD_POWEROFF=${MAROCK_CMD_POWEROFF:-poweroff}
+MAROCK_CMD_SLEEP=${MAROCK_CMD_SLEEP:-sleep}
+MAROCK_CMD_SYNC=${MAROCK_CMD_SYNC:-sync}
+
+# config-file values (pinned at install/build time inside the initramfs/UKI)
+MAROCK_PINNED_UUID=
+MAROCK_PARTLABEL=MAROCK_SYSTEM
+MAROCK_MANIFEST_NAME=manifest
+MAROCK_SYSTEM_FSTYPE=ext4
+MAROCK_VERITY_ON_CORRUPTION=panic
+MAROCK_OVERLAY_TMPFS_SIZE=50%
+MAROCK_UNLOCK_TRIES=3
+MAROCK_UNLOCK_TIMEOUT=120
+MAROCK_DISCOVERY_TIMEOUT=30
+
+# runtime state
+MAROCK_SECURE=0
+MAROCK_CMDLINE_UUID=
+MAROCK_DEVICE=
+MAROCK_LOOP_DATA=
+MAROCK_LOOP_HASH=
+MAROCK_MANIFEST_VERSION=
+MAROCK_RELEASE=
+MAROCK_SQUASHFS_PATH=
+MAROCK_VERITY_PATH=
+MAROCK_VERITY_ROOT_HASH=
+MAROCK_SQUASHFS_SIZE=
+MAROCK_VERITY_SIZE=
+_m_mounted_system=0
+_m_luks_open=0
+_m_verity_open=0
+_m_mounted_lower=0
+_m_mounted_tmpfs=0
+_m_mounted_overlay=0
+
+marock_log() {
+    printf 'marock: %s\n' "$*"
+    if [ -d "$MAROCK_STATE_DIR" ]; then
+        printf 'marock: %s\n' "$*" >>"$MAROCK_STATE_DIR/initramfs.log" 2>/dev/null || true
+    fi
+}
+
+marock_is_uuid() {
+    case $1 in
+        [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+marock_is_uint() {
+    case $1 in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+# Reverse-order teardown of everything opened so far. Best effort, never
+# masks the original error, never prints secrets (there are none to print).
+marock_cleanup() {
+    if [ "$_m_mounted_overlay" = 1 ]; then
+        "$MAROCK_CMD_UMOUNT" "$MAROCK_ROOTMNT" 2>/dev/null || true
+        _m_mounted_overlay=0
+    fi
+    if [ "$_m_mounted_tmpfs" = 1 ]; then
+        "$MAROCK_CMD_UMOUNT" "$MAROCK_OVERLAY_MOUNT" 2>/dev/null || true
+        _m_mounted_tmpfs=0
+    fi
+    if [ "$_m_mounted_lower" = 1 ]; then
+        "$MAROCK_CMD_UMOUNT" "$MAROCK_LOWER_MOUNT" 2>/dev/null || true
+        _m_mounted_lower=0
+    fi
+    if [ "$_m_verity_open" = 1 ]; then
+        "$MAROCK_CMD_VERITYSETUP" close marock-root 2>/dev/null || true
+        _m_verity_open=0
+    fi
+    if [ -n "$MAROCK_LOOP_DATA" ]; then
+        "$MAROCK_CMD_LOSETUP" -d "$MAROCK_LOOP_DATA" 2>/dev/null || true
+        MAROCK_LOOP_DATA=
+    fi
+    if [ -n "$MAROCK_LOOP_HASH" ]; then
+        "$MAROCK_CMD_LOSETUP" -d "$MAROCK_LOOP_HASH" 2>/dev/null || true
+        MAROCK_LOOP_HASH=
+    fi
+    if [ "$_m_mounted_system" = 1 ]; then
+        "$MAROCK_CMD_UMOUNT" "$MAROCK_SYSTEM_MOUNT" 2>/dev/null || true
+        _m_mounted_system=0
+    fi
+    if [ "$_m_luks_open" = 1 ]; then
+        "$MAROCK_CMD_CRYPTSETUP" close marock-system 2>/dev/null || true
+        _m_luks_open=0
+    fi
+}
+
+# Fail closed. In production this never returns: cleanup, sync, power off,
+# then wait forever (no shell, no fallback boot). Tests set
+# MAROCK_FAIL_ACTION=return to assert on the exit code instead.
+marock_fail() {
+    _msg=$1
+    _code=${2:-1}
+    marock_log "ERROR: $_msg"
+    marock_log "Secure Mode aborted. The system will power off; no rescue shell is available in Secure Mode."
+    marock_cleanup
+    "$MAROCK_CMD_SYNC" 2>/dev/null || true
+    if [ "$MAROCK_FAIL_ACTION" = return ]; then
+        return "$_code"
+    fi
+    "$MAROCK_CMD_SLEEP" 5 2>/dev/null || true
+    "$MAROCK_CMD_POWEROFF" -f 2>/dev/null || true
+    # poweroff unavailable/failed: halt via sysrq if present, else spin.
+    if [ -w /proc/sysrq-trigger ]; then
+        printf 'o\n' >/proc/sysrq-trigger 2>/dev/null || true
+    fi
+    while :; do "$MAROCK_CMD_SLEEP" 3600 2>/dev/null || true; done
+}
+
+# Parse /proc/cmdline. Only non-secret identifiers are accepted. A secret on
+# the cmdline, or a rescue-shell request (break=), aborts Secure Mode.
+marock_parse_cmdline() {
+    _cmdline=$(cat "$MAROCK_CMDLINE_FILE" 2>/dev/null) || _cmdline=
+    _break_requested=0
+    # shellcheck disable=SC2086 # deliberate word splitting of cmdline
+    for _tok in $_cmdline; do
+        case $_tok in
+            marock.secure=1) MAROCK_SECURE=1 ;;
+            marock.secure=0) MAROCK_SECURE=0 ;;
+            marock.uuid=*) MAROCK_CMDLINE_UUID=${_tok#marock.uuid=} ;;
+            marock.passphrase=* | marock.password=* | marock.keyfile=* | \
+            cryptkey=* | passphrase=* | password=*)
+                marock_fail "secret material on kernel cmdline is forbidden" 2
+                return 2
+                ;;
+            break=* | break) _break_requested=1 ;;
+        esac
+    done
+    if [ "$_break_requested" = 1 ] && [ "$MAROCK_SECURE" = 1 ]; then
+        marock_fail "break= (rescue shell) is forbidden in Secure Mode" 2
+        return 2
+    fi
+    if [ -n "$MAROCK_CMDLINE_UUID" ] && ! marock_is_uuid "$MAROCK_CMDLINE_UUID"; then
+        marock_fail "marock.uuid is not a valid UUID" 2
+        return 2
+    fi
+    return 0
+}
+
+# Strict KEY=VALUE config parser (allowlist). Missing file = defaults, but a
+# missing pinned pubkey later still fails closed.
+marock_load_config() {
+    [ -f "$MAROCK_CONFIG_FILE" ] || return 0
+    while IFS='=' read -r _key _val || [ -n "$_key" ]; do
+        case $_key in '' | '#'*) continue ;; esac
+        case $_val in *[!A-Za-z0-9._%/-]*)
+            marock_fail "invalid characters in config value for $_key" 2
+            return 2
+            ;;
+        esac
+        case $_key in
+            PINNED_UUID) MAROCK_PINNED_UUID=$_val ;;
+            PARTLABEL) MAROCK_PARTLABEL=$_val ;;
+            MANIFEST_NAME) MAROCK_MANIFEST_NAME=$_val ;;
+            PUBKEY_PATH) MAROCK_PUBKEY_PATH=$_val ;;
+            SYSTEM_FSTYPE) MAROCK_SYSTEM_FSTYPE=$_val ;;
+            VERITY_ON_CORRUPTION) MAROCK_VERITY_ON_CORRUPTION=$_val ;;
+            OVERLAY_TMPFS_SIZE) MAROCK_OVERLAY_TMPFS_SIZE=$_val ;;
+            UNLOCK_TRIES) MAROCK_UNLOCK_TRIES=$_val ;;
+            UNLOCK_TIMEOUT) MAROCK_UNLOCK_TIMEOUT=$_val ;;
+            DISCOVERY_TIMEOUT) MAROCK_DISCOVERY_TIMEOUT=$_val ;;
+            *)
+                marock_fail "unknown config key: $_key" 2
+                return 2
+                ;;
+        esac
+    done <"$MAROCK_CONFIG_FILE"
+    if [ -n "$MAROCK_PINNED_UUID" ] && ! marock_is_uuid "$MAROCK_PINNED_UUID"; then
+        marock_fail "PINNED_UUID in config is not a valid UUID" 2
+        return 2
+    fi
+    case $MAROCK_SYSTEM_FSTYPE in ext4) ;; *)
+        marock_fail "SYSTEM_FSTYPE must be ext4" 2
+        return 2
+        ;;
+    esac
+    case $MAROCK_VERITY_ON_CORRUPTION in panic | restart | ioerror) ;; *)
+        marock_fail "VERITY_ON_CORRUPTION must be panic|restart|ioerror" 2
+        return 2
+        ;;
+    esac
+    for _n in "$MAROCK_UNLOCK_TRIES" "$MAROCK_UNLOCK_TIMEOUT" "$MAROCK_DISCOVERY_TIMEOUT"; do
+        if ! marock_is_uint "$_n"; then
+            marock_fail "numeric config value expected, got: $_n" 2
+            return 2
+        fi
+    done
+    case $MAROCK_MANIFEST_NAME in '' | */* | *..*)
+        marock_fail "MANIFEST_NAME must be a plain file name" 2
+        return 2
+        ;;
+    esac
+    return 0
+}
+
+marock_device_ok() {
+    if [ "$MAROCK_ALLOW_NONBLOCK" = 1 ]; then
+        [ -e "$1" ]
+    else
+        [ -b "$1" ]
+    fi
+}
+
+# Discovery order: pinned UUID (authenticated via initramfs/UKI) >
+# GPT PARTLABEL > cmdline UUID (must match pinned UUID when one is set, so a
+# tampered cmdline cannot redirect the passphrase prompt to a foreign LUKS
+# header) > exactly one crypto_LUKS device. Ambiguity fails closed.
+marock_discover_device() {
+    if [ -n "$MAROCK_PINNED_UUID" ] && [ -n "$MAROCK_CMDLINE_UUID" ] &&
+        [ "$MAROCK_PINNED_UUID" != "$MAROCK_CMDLINE_UUID" ]; then
+        marock_fail "marock.uuid does not match the pinned UUID" 3
+        return 3
+    fi
+    _uuid=${MAROCK_PINNED_UUID:-$MAROCK_CMDLINE_UUID}
+    _waited=0
+    while :; do
+        if [ -n "$_uuid" ] && marock_device_ok "$MAROCK_DEV_BY_UUID_DIR/$_uuid"; then
+            MAROCK_DEVICE=$MAROCK_DEV_BY_UUID_DIR/$_uuid
+            break
+        fi
+        if [ -z "$_uuid" ] && marock_device_ok "$MAROCK_DEV_BY_PARTLABEL_DIR/$MAROCK_PARTLABEL"; then
+            MAROCK_DEVICE=$MAROCK_DEV_BY_PARTLABEL_DIR/$MAROCK_PARTLABEL
+            break
+        fi
+        if [ -z "$_uuid" ]; then
+            _candidates=$("$MAROCK_CMD_BLKID" -t TYPE=crypto_LUKS -o device 2>/dev/null) || _candidates=
+            _count=0
+            _only=
+            # shellcheck disable=SC2086 # one device path per line/word
+            for _dev in $_candidates; do
+                _count=$((_count + 1))
+                _only=$_dev
+            done
+            if [ "$_count" -gt 1 ]; then
+                marock_fail "multiple LUKS devices found and none is pinned; refusing to guess" 3
+                return 3
+            fi
+            if [ "$_count" -eq 1 ] && marock_device_ok "$_only"; then
+                MAROCK_DEVICE=$_only
+                break
+            fi
+        fi
+        if [ "$_waited" -ge "$MAROCK_DISCOVERY_TIMEOUT" ]; then
+            marock_fail "Marock LUKS2 system volume not found" 3
+            return 3
+        fi
+        "$MAROCK_CMD_SLEEP" 1
+        _waited=$((_waited + 1))
+    done
+    marock_log "found Marock system volume: $MAROCK_DEVICE"
+    return 0
+}
+
+# Unlock. cryptsetup prompts on the tty itself (echo off); the passphrase is
+# never visible to this script. No keyfile, no cmdline secret, LUKS2 only.
+marock_unlock() {
+    if ! "$MAROCK_CMD_CRYPTSETUP" isLuks --type luks2 "$MAROCK_DEVICE" 2>/dev/null; then
+        marock_fail "system volume is not a LUKS2 device" 4
+        return 4
+    fi
+    marock_log "unlocking encrypted Marock system volume (passphrase required)"
+    if ! "$MAROCK_CMD_CRYPTSETUP" open --type luks2 \
+        --tries "$MAROCK_UNLOCK_TRIES" --timeout "$MAROCK_UNLOCK_TIMEOUT" \
+        "$MAROCK_DEVICE" marock-system; then
+        marock_fail "LUKS2 unlock failed (wrong passphrase or timeout)" 4
+        return 4
+    fi
+    _m_luks_open=1
+    if ! marock_device_ok "$MAROCK_MAPPER_DIR/marock-system"; then
+        marock_fail "LUKS2 mapper device did not appear" 4
+        return 4
+    fi
+    return 0
+}
+
+marock_mount_system() {
+    mkdir -p "$MAROCK_SYSTEM_MOUNT" || {
+        marock_fail "cannot create system mount point" 5
+        return 5
+    }
+    if ! "$MAROCK_CMD_MOUNT" -t "$MAROCK_SYSTEM_FSTYPE" \
+        -o ro,nosuid,nodev,noexec \
+        "$MAROCK_MAPPER_DIR/marock-system" "$MAROCK_SYSTEM_MOUNT"; then
+        marock_fail "cannot mount decrypted system volume read-only" 5
+        return 5
+    fi
+    _m_mounted_system=1
+    return 0
+}
+
+# Verify the detached Ed25519 signature over the manifest with the pinned
+# public key BEFORE trusting any field, then parse with a strict allowlist.
+marock_verify_manifest() {
+    _manifest=$MAROCK_SYSTEM_MOUNT/$MAROCK_MANIFEST_NAME
+    _sig=$_manifest.sig
+    if [ ! -f "$MAROCK_PUBKEY_PATH" ]; then
+        marock_fail "pinned Marock release public key missing from initramfs" 6
+        return 6
+    fi
+    if [ ! -f "$_manifest" ] || [ ! -f "$_sig" ]; then
+        marock_fail "signed manifest not found on system volume" 6
+        return 6
+    fi
+    if ! "$MAROCK_CMD_OPENSSL" pkeyutl -verify -pubin \
+        -inkey "$MAROCK_PUBKEY_PATH" -rawin \
+        -in "$_manifest" -sigfile "$_sig" >/dev/null 2>&1; then
+        marock_fail "manifest signature verification failed" 6
+        return 6
+    fi
+    marock_log "manifest signature verified against pinned key"
+    while IFS='=' read -r _key _val || [ -n "$_key" ]; do
+        case $_key in '' | '#'*) continue ;; esac
+        case $_key in
+            MAROCK_MANIFEST_VERSION) MAROCK_MANIFEST_VERSION=$_val ;;
+            RELEASE) MAROCK_RELEASE=$_val ;;
+            SQUASHFS_PATH) MAROCK_SQUASHFS_PATH=$_val ;;
+            VERITY_PATH) MAROCK_VERITY_PATH=$_val ;;
+            VERITY_ROOT_HASH) MAROCK_VERITY_ROOT_HASH=$_val ;;
+            SQUASHFS_SIZE) MAROCK_SQUASHFS_SIZE=$_val ;;
+            VERITY_SIZE) MAROCK_VERITY_SIZE=$_val ;;
+            *)
+                marock_fail "unknown manifest key: $_key" 6
+                return 6
+                ;;
+        esac
+    done <"$_manifest"
+    if [ "$MAROCK_MANIFEST_VERSION" != 1 ]; then
+        marock_fail "unsupported manifest version" 6
+        return 6
+    fi
+    case $MAROCK_RELEASE in '' | *[!A-Za-z0-9._-]*)
+        marock_fail "invalid RELEASE in manifest" 6
+        return 6
+        ;;
+    esac
+    for _p in "$MAROCK_SQUASHFS_PATH" "$MAROCK_VERITY_PATH"; do
+        case $_p in '' | /* | *..* | *[!A-Za-z0-9._/-]*)
+            marock_fail "unsafe path in manifest: $_p" 6
+            return 6
+            ;;
+        esac
+    done
+    case $MAROCK_VERITY_ROOT_HASH in *[!0-9a-f]* | '')
+        marock_fail "VERITY_ROOT_HASH is not lowercase hex" 6
+        return 6
+        ;;
+    esac
+    if [ "${#MAROCK_VERITY_ROOT_HASH}" -ne 64 ]; then
+        marock_fail "VERITY_ROOT_HASH must be 64 hex chars (SHA-256)" 6
+        return 6
+    fi
+    for _pair in "SQUASHFS_SIZE:$MAROCK_SQUASHFS_SIZE:$MAROCK_SQUASHFS_PATH" \
+        "VERITY_SIZE:$MAROCK_VERITY_SIZE:$MAROCK_VERITY_PATH"; do
+        _name=${_pair%%:*}
+        _rest=${_pair#*:}
+        _size=${_rest%%:*}
+        _path=${_rest#*:}
+        if ! marock_is_uint "$_size"; then
+            marock_fail "$_name is not a number" 6
+            return 6
+        fi
+        if [ ! -f "$MAROCK_SYSTEM_MOUNT/$_path" ]; then
+            marock_fail "manifest file missing on system volume: $_path" 6
+            return 6
+        fi
+        _actual=$(stat -c %s "$MAROCK_SYSTEM_MOUNT/$_path" 2>/dev/null) || _actual=
+        if [ "$_actual" != "$_size" ]; then
+            marock_fail "size mismatch for $_path (manifest $_size, actual $_actual)" 6
+            return 6
+        fi
+    done
+    return 0
+}
+
+# dm-verity over loop devices (read-only). Root hash comes only from the
+# signature-verified manifest. Corruption policy defaults to kernel panic:
+# a tampered root filesystem must not keep running.
+marock_open_verity() {
+    MAROCK_LOOP_DATA=$("$MAROCK_CMD_LOSETUP" -r --find --show \
+        "$MAROCK_SYSTEM_MOUNT/$MAROCK_SQUASHFS_PATH" 2>/dev/null) || MAROCK_LOOP_DATA=
+    if [ -z "$MAROCK_LOOP_DATA" ]; then
+        marock_fail "cannot set up read-only loop device for squashfs" 7
+        return 7
+    fi
+    MAROCK_LOOP_HASH=$("$MAROCK_CMD_LOSETUP" -r --find --show \
+        "$MAROCK_SYSTEM_MOUNT/$MAROCK_VERITY_PATH" 2>/dev/null) || MAROCK_LOOP_HASH=
+    if [ -z "$MAROCK_LOOP_HASH" ]; then
+        marock_fail "cannot set up read-only loop device for verity tree" 7
+        return 7
+    fi
+    case $MAROCK_VERITY_ON_CORRUPTION in
+        panic) _corr=--panic-on-corruption ;;
+        restart) _corr=--restart-on-corruption ;;
+        *) _corr= ;;
+    esac
+    # shellcheck disable=SC2086 # $_corr is empty or one fixed flag
+    if ! "$MAROCK_CMD_VERITYSETUP" open --hash=sha256 $_corr \
+        "$MAROCK_LOOP_DATA" marock-root "$MAROCK_LOOP_HASH" \
+        "$MAROCK_VERITY_ROOT_HASH"; then
+        marock_fail "dm-verity open failed (root hash mismatch or corrupt tree)" 7
+        return 7
+    fi
+    _m_verity_open=1
+    marock_log "dm-verity root verified (release $MAROCK_RELEASE)"
+    return 0
+}
+
+# Verified squashfs read-only as overlay lowerdir (at the same path live-boot
+# uses, for live-config compatibility) + volatile tmpfs upper/work. Nothing
+# writable ever touches the base system; the overlay dies with RAM.
+marock_mount_root() {
+    mkdir -p "$MAROCK_LOWER_MOUNT" "$MAROCK_OVERLAY_MOUNT" "$MAROCK_ROOTMNT" || {
+        marock_fail "cannot create root mount points" 8
+        return 8
+    }
+    if ! "$MAROCK_CMD_MOUNT" -t squashfs -o ro,nodev \
+        "$MAROCK_MAPPER_DIR/marock-root" "$MAROCK_LOWER_MOUNT"; then
+        marock_fail "cannot mount verified squashfs read-only" 8
+        return 8
+    fi
+    _m_mounted_lower=1
+    if ! "$MAROCK_CMD_MOUNT" -t tmpfs \
+        -o "size=$MAROCK_OVERLAY_TMPFS_SIZE,mode=755,nosuid,nodev" \
+        tmpfs "$MAROCK_OVERLAY_MOUNT"; then
+        marock_fail "cannot mount tmpfs overlay" 8
+        return 8
+    fi
+    _m_mounted_tmpfs=1
+    mkdir -p "$MAROCK_OVERLAY_MOUNT/upper" "$MAROCK_OVERLAY_MOUNT/work" || {
+        marock_fail "cannot create overlay upper/work dirs" 8
+        return 8
+    }
+    if ! "$MAROCK_CMD_MOUNT" -t overlay overlay \
+        -o "lowerdir=$MAROCK_LOWER_MOUNT,upperdir=$MAROCK_OVERLAY_MOUNT/upper,workdir=$MAROCK_OVERLAY_MOUNT/work" \
+        "$MAROCK_ROOTMNT"; then
+        marock_fail "cannot mount overlay root filesystem" 8
+        return 8
+    fi
+    _m_mounted_overlay=1
+    return 0
+}
+
+marock_write_state() {
+    mkdir -p "$MAROCK_STATE_DIR" 2>/dev/null || return 0
+    {
+        printf 'mode=secure\n'
+        printf 'release=%s\n' "$MAROCK_RELEASE"
+        printf 'verity_root_hash=%s\n' "$MAROCK_VERITY_ROOT_HASH"
+        printf 'system_device=%s\n' "$MAROCK_DEVICE"
+    } >"$MAROCK_STATE_DIR/state" 2>/dev/null || true
+}
+
+# Full Secure Mode sequence. Returns non-zero only in test mode; in
+# production every failure powers off inside marock_fail.
+marock_mountroot() {
+    mkdir -p "$MAROCK_STATE_DIR" 2>/dev/null || true
+    marock_parse_cmdline || return $?
+    if [ "$MAROCK_SECURE" != 1 ]; then
+        marock_fail "boot=marock without marock.secure=1 (misconfiguration; use Normal Mode entry for upstream live-boot)" 2
+        return 2
+    fi
+    marock_load_config || return $?
+    marock_log "Marock Secure Mode: encrypted + verified boot"
+    marock_discover_device || return $?
+    marock_unlock || return $?
+    marock_mount_system || return $?
+    marock_verify_manifest || return $?
+    marock_open_verity || return $?
+    marock_mount_root || return $?
+    marock_write_state
+    marock_log "verified root filesystem mounted; continuing boot"
+    return 0
+}

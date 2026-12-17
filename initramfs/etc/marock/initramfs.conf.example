@@ -1,0 +1,19 @@
+# Marock Secure Mode initramfs config. Copy to initramfs.conf and install as
+# /etc/marock/initramfs.conf on the build host; the hook embeds it in the
+# initramfs (inside the signed UKI). Strict KEY=VALUE allowlist, never sourced.
+#
+# PINNED_UUID: LUKS2 UUID of THIS installation's system partition, written by
+# the installer. Pinning prevents a tampered cmdline from redirecting the
+# passphrase prompt to a foreign LUKS header. Leave empty only on generic
+# prototype images (discovery then uses PARTLABEL / single-LUKS scan).
+PINNED_UUID=
+PARTLABEL=MAROCK_SYSTEM
+MANIFEST_NAME=manifest
+PUBKEY_PATH=/etc/marock/marock-release.pubkey.pem
+SYSTEM_FSTYPE=ext4
+# panic | restart | ioerror  (dm-verity corruption policy; panic is default)
+VERITY_ON_CORRUPTION=panic
+OVERLAY_TMPFS_SIZE=50%
+UNLOCK_TRIES=3
+UNLOCK_TIMEOUT=120
+DISCOVERY_TIMEOUT=30

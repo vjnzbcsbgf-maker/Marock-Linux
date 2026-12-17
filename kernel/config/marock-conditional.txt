@@ -1,0 +1,46 @@
+# Marock Linux — CONDITIONAL kernel options. DO NOT merge wholesale.
+# Each block needs its stated precondition and a boot test on the Lenovo
+# IdeaPad L340-15API (Ryzen 7 3700U / Vega 10) before adoption.
+# Rename to .config only for the specific block being adopted.
+
+# [C1] Signed-modules-only. Precondition: Marock source build signs EVERY
+# shipped module with the Marock key and the signing pipeline is tested.
+# Effect: out-of-tree/DKMS modules stop loading (intended), but a single
+# unsigned in-tree module breaks that device. Never enable on the remaster
+# path, where modules carry Debian's signature, not Marock's.
+CONFIG_MODULE_SIG=y
+CONFIG_MODULE_SIG_ALL=y
+CONFIG_MODULE_SIG_SHA256=y
+CONFIG_MODULE_SIG_FORCE=y
+
+# [C2] Kernel lockdown LSM, early. Precondition: signed UKI + enrolled
+# MOK (Secure Boot path) or explicit decision to boot lockdown=confidentiality
+# via cmdline. Breaks: hibernation (already off), kexec (already off),
+# unsigned modules, /dev/mem, MSR writes, ACPI table overrides, debugfs
+# writes. Firmware loading for amdgpu/Wi-Fi is unaffected. LSM policy itself
+# is Agent 21's area; this is only the compile-time switch.
+CONFIG_SECURITY_LOCKDOWN_LSM=y
+CONFIG_LOCKDOWN_LSM_EARLY=y
+
+# [C3] Panic instead of warn on hardened-usercopy violations.
+# Precondition: full hardware test (amdgpu, Wi-Fi, USB, suspend) with no
+# usercopy warnings in dmesg; a buggy driver path becomes a panic (DoS)
+# instead of a logged warning.
+# CONFIG_HARDENED_USERCOPY_FALLBACK is not set
+
+# [C4] Remove debug/tracing surface. Precondition: confirm no shipped tool
+# needs debugfs (powertop, some amdgpu diagnostics) and no tracing-based
+# support procedure is documented. Safer first step on the remaster path:
+# boot with debugfs=off and check nothing breaks.
+# CONFIG_DEBUG_FS is not set
+# CONFIG_KPROBES is not set
+
+# [C5] Remove GPU compute (/dev/kfd) and VFIO. Precondition: confirm no
+# ROCm/OpenCL or device-passthrough use case is supported. Vega 10 graphics
+# (amdgpu/DC) do not need HSA_AMD. Reduces DMA-capable attack surface.
+# CONFIG_HSA_AMD is not set
+# CONFIG_VFIO is not set
+
+# [C6] Remove legacy LDT syscall. Breaks Wine and very old binaries;
+# Tails' shipped set does not need it. Adopt only with that stated.
+# CONFIG_MODIFY_LDT_SYSCALL is not set

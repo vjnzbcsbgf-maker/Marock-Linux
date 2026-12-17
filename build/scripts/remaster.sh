@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# Remaster the verified official Tails ISO into the Marock prototype ISO.
+#
+# What changes vs upstream (and nothing else):
+#   * /marock/ tree injected: build manifest, README, early-hook payload,
+#     plus a verbatim copy of initramfs/ (Agent 07) when present.
+#   * Marock Normal/Secure menuentries appended to every grub.cfg in the
+#     ISO (upstream entries untouched; see make-grub-entries.py), plus any
+#     boot/grub/*.fragment.cfg fragments (Agent 06) appended verbatim.
+#     Agent 06's full rendered boot/grub/grub.cfg is deliberately NOT
+#     appended (it is a complete config with its own defaults and a
+#     placeholder system UUID in the fallback entry) and NOT substituted
+#     for upstream until the Chief Architect resolves that integration;
+#     appending it would duplicate entries and override upstream defaults.
+#   * Volume modification date + injected-file timestamps pinned to
+#     SOURCE_DATE_EPOCH for reproducibility.
+# Boot structure is replayed from the upstream ISO by xorriso. Note the
+# upstream Tails ISO is NOT isohybrid: no MBR/GPT system area, El Torito
+# BIOS (isolinux) plus EFI binaries in the ISO9660 tree. Replay preserves
+# exactly that; converting to isohybrid+GPT ESP is a separate, boot-tested
+# change (see build/README.md), not silently bundled into the remaster.
+# BIOS entries therefore go into isolinux live64.cfg, UEFI entries into
+# every grub.cfg.
+#
+# Honesty notes (docs/BASELINE.md):
+#   * Remastering breaks upstream Secure Boot signatures. Secure Boot needs
+#     a signed UKI + enrolled Marock MOK key; this prototype does not claim it.
+#   * The ISO itself is not (and cannot be) LUKS-encrypted and still boot.
+#     Secure Mode lives on the installed USB layout, not on this ISO.
+#   * The volume ID is deliberately left as upstream: live-boot may locate
+#     the medium by label, and renaming it is an untested boot risk.
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: remaster.sh [--dry-run] [--force] [--input ISO] [--output ISO]
+                   [--append-initramfs-overlay] [--allow-unverified-input]
+
+  --input ISO                  upstream ISO (default: .cache/tails-amd64-7.19.iso)
+  --output ISO                 output (default: build/out/marock-linux-<ver>-amd64.iso)
+  --force                      overwrite an existing output
+  --append-initramfs-overlay   EXPERIMENTAL: append a deterministic cpio.gz
+                               with the /marock payload to the upstream
+                               initrd (payload present early, not yet wired
+                               into live-boot execution; see Agent 07)
+  --allow-unverified-input     remaster even if input SHA-256 != pin
+                               (recorded in the manifest; never for release)
+EOF
+}
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=common.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/common.sh"
+
+INPUT="${MAROCK_CACHE_DIR}/${TAILS_ISO_FILENAME}"
+OUTPUT=""
+FORCE=0
+APPEND_OVERLAY=0
+ALLOW_UNVERIFIED=0
+parse_common_flags "$@"
+args=("${REMAINING_ARGS[@]}")
+i=0
+while [ "${i}" -lt "${#args[@]}" ]; do
+    case "${args[${i}]}" in
+        --force) FORCE=1 ;;
+        --append-initramfs-overlay) APPEND_OVERLAY=1 ;;
+        --allow-unverified-input) ALLOW_UNVERIFIED=1 ;;
+        --input) i=$((i + 1)); INPUT="${args[${i}]:?--input needs a path}" ;;
+        --output) i=$((i + 1)); OUTPUT="${args[${i}]:?--output needs a path}" ;;
+        *) die "unknown argument: ${args[${i}]} (see --help)" ;;
+    esac
+    i=$((i + 1))
+done
+[ -n "${OUTPUT}" ] || OUTPUT="${MAROCK_OUT_DIR}/marock-linux-${MAROCK_VERSION}-amd64.iso"
+
+require_cmd xorriso jq sha256sum python3 date find sort
+
+if [ "${DRY_RUN}" = "1" ]; then
+    log "would verify input SHA-256 == ${TAILS_ISO_SHA256}: ${INPUT}"
+    log "would stage /marock payload (manifest, README, hooks, initramfs/ copy if present)"
+    log "would append Marock entries to each grub.cfg found in the ISO"
+    [ "${APPEND_OVERLAY}" = "1" ] \
+        && log "would append deterministic initramfs overlay cpio.gz to upstream initrd"
+    log "would run xorriso -boot_image any replay with SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+    log "would write ${OUTPUT} (+ .sha256 + .build.json)"
+    exit 0
+fi
+
+[ -f "${INPUT}" ] || die "input ISO not found: ${INPUT} (run fetch-verify.sh first)"
+if [ -e "${OUTPUT}" ] && [ "${FORCE}" = "0" ]; then
+    die "output exists: ${OUTPUT} (use --force to overwrite)"
+fi
+
+input_sha256="$(sha256_of "${INPUT}")"
+input_verified=true
+if [ "${input_sha256}" != "${TAILS_ISO_SHA256}" ]; then
+    input_verified=false
+    if [ "${ALLOW_UNVERIFIED}" = "1" ]; then
+        warn "input SHA-256 ${input_sha256} != pin; proceeding only because of --allow-unverified-input"
+    else
+        die "input SHA-256 ${input_sha256} != pinned ${TAILS_ISO_SHA256}; refusing to remaster unverified input"
+    fi
+fi
+log "input verified: ${INPUT} sha256=${input_sha256}"
+
+mkdir -p "${MAROCK_OUT_DIR}"
+STAGING="${MAROCK_OUT_DIR}/.staging"
+case "${STAGING}" in
+    "${MAROCK_OUT_DIR}"/.staging) rm -rf -- "${STAGING}" ;;
+    *) die "refusing to clean unexpected staging path: ${STAGING}" ;;
+esac
+mkdir -p "${STAGING}/marock/hooks"
+trap 'rm -rf -- "${STAGING}"' EXIT
+
+# --- Stage /marock payload -------------------------------------------------
+cat >"${STAGING}/marock/README.marock" <<EOF
+MAROCK LINUX ${MAROCK_VERSION} (prototype remaster of Tails ${TAILS_VERSION})
+========================================================================
+Normal Mode preserves upstream Tails behavior and boot parameters.
+Secure Mode on this ISO is an EXPERIMENTAL prototype entry only: real
+Secure Mode boots from the installed Marock USB layout (ESP + LUKS2 system
+partition + dm-verity + signed manifest). An ISO cannot itself be
+LUKS-encrypted and still boot.
+
+Remastering breaks upstream Secure Boot signatures; Secure Boot requires a
+signed UKI and an enrolled Marock MOK key. This image does not claim it.
+
+Source ISO: ${TAILS_ISO_FILENAME} sha256=${TAILS_ISO_SHA256}
+Build manifest: /marock/manifest.json
+EOF
+
+cat >"${STAGING}/marock/hooks/marock-early-hook.sh" <<'EOF'
+#!/bin/sh
+# Marock early-boot hook payload (prototype stub, Agent 04 build staging).
+# Inert by design: it only reports the requested mode. Real initramfs
+# integration (LUKS2 unlock, dm-verity check, signed manifest) is Agent 07 /
+# source-path work and must not be simulated here. No secrets, no network.
+set -eu
+mode="normal"
+for param in $(cat /proc/cmdline 2>/dev/null || echo ""); do
+    case "${param}" in
+        marock.mode=*) mode="${param#marock.mode=}" ;;
+    esac
+done
+echo "marock: early hook payload present, requested mode=${mode}" >&2
+exit 0
+EOF
+chmod 755 "${STAGING}/marock/hooks/marock-early-hook.sh"
+
+# Ship the first-boot wizard + installed-USB provisioning (v3-v5) in the
+# ISO payload so the installer medium carries its own setup tooling.
+if [ -d "${MAROCK_BUILD_DIR}/installer" ]; then
+    mkdir -p "${STAGING}/marock/installer"
+    cp -R --preserve=mode "${MAROCK_BUILD_DIR}/installer/." \
+        "${STAGING}/marock/installer/"
+    log "copied build/installer/ into /marock/installer/"
+fi
+
+# Copy Agent 07 initramfs work verbatim when present (read-only consumption).
+if [ -d "${MAROCK_REPO_ROOT}/initramfs" ] \
+    && [ -n "$(find "${MAROCK_REPO_ROOT}/initramfs" -type f ! -name '.gitkeep' -print -quit)" ]; then
+    mkdir -p "${STAGING}/marock/initramfs-hooks"
+    # --preserve=mode only: ownership/timestamps are normalized below, and
+    # cp -a fails for non-root builders when sources are root-owned.
+    cp -R --preserve=mode "${MAROCK_REPO_ROOT}/initramfs/." \
+        "${STAGING}/marock/initramfs-hooks/"
+    find "${STAGING}/marock/initramfs-hooks" -name '.gitkeep' -delete
+    log "copied initramfs/ into /marock/initramfs-hooks/"
+else
+    log "no initramfs/ payload yet; shipping stub hook only"
+fi
+
+# --- Patch grub.cfg copies --------------------------------------------------
+mapfile -t grub_paths < <(xorriso_find_paths "${INPUT}" / -name 'grub.cfg')
+[ "${#grub_paths[@]}" -gt 0 ] || die "no grub.cfg found in input ISO; layout changed upstream?"
+
+fragment_args=()
+if [ -d "${MAROCK_REPO_ROOT}/boot/grub" ]; then
+    while IFS= read -r frag; do
+        fragment_args+=(--fragment "${frag}")
+    done < <(find "${MAROCK_REPO_ROOT}/boot/grub" -maxdepth 1 -name '*.fragment.cfg' -type f | sort)
+fi
+[ "${#fragment_args[@]}" -gt 0 ] \
+    && log "appending ${#fragment_args[@]} boot/grub fragment argument(s) (Agent 06)"
+
+declare -a map_args=()
+initrd_iso_path=""
+for grub_path in "${grub_paths[@]}"; do
+    safe_name="$(printf '%s' "${grub_path}" | tr '/' '_')"
+    orig="${STAGING}/orig${safe_name}"
+    patched="${STAGING}/patched${safe_name}"
+    xorriso -osirrox on -indev "${INPUT}" -extract "${grub_path}" "${orig}" \
+        >/dev/null 2>&1
+    chmod u+w "${orig}"
+    python3 "${SCRIPT_DIR}/make-grub-entries.py" "${orig}" "${patched}" \
+        "${fragment_args[@]}"
+    map_args+=(-map "${patched}" "${grub_path}")
+    if [ -z "${initrd_iso_path}" ]; then
+        initrd_iso_path="$(awk '$1 == "initrd" || $1 == "initrdefi" {print $2; exit}' "${orig}")"
+    fi
+    log "patched boot entries: ${grub_path}"
+done
+
+# --- Patch isolinux BIOS menu (when present) --------------------------------
+if xorriso_find_paths "${INPUT}" /isolinux/live64.cfg \
+        | grep -qx '/isolinux/live64.cfg'; then
+    xorriso -osirrox on -indev "${INPUT}" -extract /isolinux/live64.cfg \
+        "${STAGING}/orig_live64.cfg" >/dev/null 2>&1
+    chmod u+w "${STAGING}/orig_live64.cfg"
+    python3 "${SCRIPT_DIR}/make-isolinux-entries.py" \
+        "${STAGING}/orig_live64.cfg" "${STAGING}/patched_live64.cfg"
+    map_args+=(-map "${STAGING}/patched_live64.cfg" /isolinux/live64.cfg)
+    log "patched boot entries: /isolinux/live64.cfg"
+else
+    warn "no /isolinux/live64.cfg in input; BIOS menu left upstream-only"
+fi
+
+# --- Optional initramfs overlay ---------------------------------------------
+if [ "${APPEND_OVERLAY}" = "1" ]; then
+    [ -n "${initrd_iso_path}" ] || die "could not determine initrd path from grub.cfg"
+    log "EXPERIMENTAL: appending overlay cpio.gz to ${initrd_iso_path}"
+    xorriso -osirrox on -indev "${INPUT}" -extract "${initrd_iso_path}" \
+        "${STAGING}/initrd.orig" >/dev/null 2>&1
+    chmod u+w "${STAGING}/initrd.orig"
+    python3 "${SCRIPT_DIR}/make-overlay-cpio.py" \
+        "${STAGING}/marock" "${STAGING}/overlay.cpio.gz" \
+        --prefix marock --epoch "${SOURCE_DATE_EPOCH}"
+    cat "${STAGING}/initrd.orig" "${STAGING}/overlay.cpio.gz" \
+        >"${STAGING}/initrd.patched"
+    map_args+=(-map "${STAGING}/initrd.patched" "${initrd_iso_path}")
+fi
+
+# --- Manifest (inside ISO; cannot contain the output ISO hash) --------------
+payload_json="$(
+    cd "${STAGING}" && find marock -type f | sort | while IFS= read -r f; do
+        jq -n --arg path "/${f}" --arg sha256 "$(sha256_of "${f}")" \
+            '{path:$path, sha256:$sha256}'
+    done | jq -s '.'
+)"
+jq -n -S \
+    --arg marock_version "${MAROCK_VERSION}" \
+    --arg channel "${MAROCK_CHANNEL:-experimental}" \
+    --arg tails_version "${TAILS_VERSION}" \
+    --arg source_iso "${TAILS_ISO_FILENAME}" \
+    --arg source_sha256 "${input_sha256}" \
+    --argjson source_verified "${input_verified}" \
+    --argjson source_date_epoch "${SOURCE_DATE_EPOCH}" \
+    --argjson initramfs_overlay_appended "$([ "${APPEND_OVERLAY}" = "1" ] && echo true || echo false)" \
+    --argjson payload_files "${payload_json}" \
+    '{marock_version:$marock_version, channel:$channel, base:{product:"Tails", version:$tails_version,
+       source_iso:$source_iso, source_sha256:$source_sha256,
+       source_verified_against_pin:$source_verified},
+      source_date_epoch:$source_date_epoch,
+      initramfs_overlay_appended:$initramfs_overlay_appended,
+      secure_boot:"not claimed: remaster breaks upstream signatures; needs signed UKI + enrolled MOK",
+      payload_files:$payload_files}' \
+    >"${STAGING}/marock/manifest.json"
+
+# Normalize staging metadata for determinism.
+find "${STAGING}/marock" -type d -exec chmod 755 {} +
+# Normalize to 644/755 while preserving executability (initramfs hooks may
+# have no .sh suffix and must stay executable).
+find "${STAGING}/marock" -type f -perm /111 -exec chmod 755 {} +
+find "${STAGING}/marock" -type f ! -perm /111 -exec chmod 644 {} +
+find "${STAGING}" -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
+
+# --- Build ISO ---------------------------------------------------------------
+date_fmt="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y%m%d%H%M%S00)"
+tmp_output="${OUTPUT}.tmp"
+rm -f -- "${tmp_output}"
+log "running xorriso (boot image replay, SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH})"
+xorriso -indev "${INPUT}" -outdev "${tmp_output}" \
+    -boot_image any replay \
+    -map "${STAGING}/marock" /marock \
+    "${map_args[@]}" \
+    -find /marock -exec alter_date b "${date_fmt}" -- \
+    -volume_date c "${date_fmt}" \
+    -volume_date m "${date_fmt}" \
+    2>"${MAROCK_OUT_DIR}/xorriso.log" \
+    || { tail -30 "${MAROCK_OUT_DIR}/xorriso.log" >&2; die "xorriso failed"; }
+mv -- "${tmp_output}" "${OUTPUT}"
+
+output_sha256="$(sha256_of "${OUTPUT}")"
+printf '%s  %s\n' "${output_sha256}" "$(basename -- "${OUTPUT}")" >"${OUTPUT}.sha256"
+jq -n -S \
+    --arg output "$(basename -- "${OUTPUT}")" \
+    --arg output_sha256 "${output_sha256}" \
+    --argjson output_size "$(stat -c %s -- "${OUTPUT}")" \
+    --arg source_sha256 "${input_sha256}" \
+    --argjson source_date_epoch "${SOURCE_DATE_EPOCH}" \
+    '{output:$output, output_sha256:$output_sha256, output_size:$output_size,
+      source_sha256:$source_sha256, source_date_epoch:$source_date_epoch}' \
+    >"${OUTPUT}.build.json"
+log "built ${OUTPUT}"
+log "sha256=${output_sha256} size=$(stat -c %s -- "${OUTPUT}")"

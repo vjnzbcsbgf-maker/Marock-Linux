@@ -1,0 +1,49 @@
+# Marock Linux — Anti-Chupon accounting daemon (Agent 21)
+# Default-deny: reads network counters, writes only Marock runtime/log dirs.
+# No inet/inet6, no home, no persistence, no Tor data, no capabilities.
+# If nftables counters are needed later, use a separate privileged helper
+# with its own profile; never add "capability net_admin" here.
+# Rollout: aa-complain first, soak, then enforce (security/lsm.md section 4).
+
+#include <tunables/global>
+
+profile marock-anti-chupon /usr/local/lib/marock/marock-anti-chupon flags=(enforce) {
+  #include <abstractions/base>
+
+  # Own binary and libraries (read/execute via abstractions/base + ld cache)
+  /usr/local/lib/marock/marock-anti-chupon mr,
+  /usr/local/lib/marock/** r,
+
+  # Network accounting inputs (read-only)
+  /proc/net/dev r,
+  /proc/net/snmp r,
+  /proc/net/netstat r,
+  /sys/class/net/ r,
+  /sys/class/net/*/statistics/* r,
+  /sys/class/net/*/operstate r,
+  /sys/class/net/*/address r,
+
+  # Runtime state + alert socket + logs (tmpfs only)
+  /run/marock/ rw,
+  /run/marock/** rw,
+  /var/log/marock/ rw,
+  /var/log/marock/** rw,
+
+  # Explicit denies (belt-and-braces over default-deny)
+  deny network inet,
+  deny network inet6,
+  deny network packet,
+  deny @{HOME}/** rwlkx,
+  deny /home/** rwlkx,
+  deny /lib/live/mount/overlay/rw/home/** rwlkx,
+  deny /media/**/Persistent/** rwlkx,
+  deny /var/lib/tor/** rwlkx,
+  deny /etc/shadow r,
+  deny /dev/mem rw,
+  deny /dev/kmem rw,
+  deny mount,
+  deny ptrace,
+
+  # No D-Bus session-bus abstraction on purpose: unmediated D-Bus is a
+  # documented sandbox-escape route on Tails 7.x (security/lsm.md section 1).
+}

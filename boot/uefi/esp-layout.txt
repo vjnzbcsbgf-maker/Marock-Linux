@@ -1,0 +1,15 @@
+Installed Marock USB — ESP layout (FAT32, unencrypted; integrity by signature)
+See docs/boot-security.md §3. Secure Mode exists only in this installed layout.
+
+EFI/
+  BOOT/BOOTX64.EFI          shim copy (removable-media fallback)
+  marock/
+    shimx64.efi             Microsoft-signed shim (vendor cert / MOK aware)
+    mmx64.efi               MokManager, if shipped with shim
+    grubx64.efi             Marock-signed GRUB, embedded config, no external grub.cfg trust
+    marock-secure.efi       Marock-signed UKI: stub+.linux+.initrd+.cmdline+.osrel
+    marock-mok.cer          public cert ONLY (convenience; verify fingerprint out-of-band)
+
+Sibling partitions (not on ESP):
+  LUKS2 system partition    squashfs + dm-verity tree + signed manifest (user passphrase)
+  LUKS2 persistence         optional, separate passphrase

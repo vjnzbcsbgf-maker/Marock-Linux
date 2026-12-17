@@ -1,0 +1,28 @@
+#!/usr/sbin/nft -f
+# Marock Anti-Chupon -- accounting counters ONLY (safe to load).
+# Separate table, policy accept, priority -10 (runs before Tails' filter
+# chain so even packets Tails later drops are counted). This file drops
+# NOTHING: enforcement remains Tails' Tor default-deny firewall, untouched.
+# Read with: nft -j list counters table inet marock_anti_chupon
+table inet marock_anti_chupon {
+	counter ac_out_total { }
+	counter ac_out_dns { }
+	counter ac_out_ipv6 { }
+	counter ac_out_icmp { }
+	counter ac_in_total { }
+
+	chain ac_output {
+		type filter hook output priority -10; policy accept;
+		counter name ac_out_total
+		udp dport { 53, 853 } counter name ac_out_dns
+		tcp dport { 53, 853 } counter name ac_out_dns
+		meta nfproto ipv6 counter name ac_out_ipv6
+		ip protocol icmp counter name ac_out_icmp
+		ip6 nexthdr icmpv6 counter name ac_out_icmp
+	}
+
+	chain ac_input {
+		type filter hook input priority -10; policy accept;
+		counter name ac_in_total
+	}
+}

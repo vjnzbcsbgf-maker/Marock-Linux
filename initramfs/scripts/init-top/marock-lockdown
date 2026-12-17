@@ -1,0 +1,30 @@
+#!/bin/sh
+# Defense in depth for Marock Secure Mode: if an earlier initramfs stage
+# fails, panic() must not offer an unauthenticated rescue shell.
+# Installed as scripts/init-top/marock-lockdown.
+#
+# Caveat (documented in initramfs/README.md): whether this redefinition of
+# panic() survives depends on how the initramfs-tools version in the image
+# sources init-top scripts. It is NOT the primary control. The primary
+# controls are: (1) mountroot() never returns failure (it powers off),
+# (2) the signed UKI cmdline contains no break=, (3) Secure Boot + enrolled
+# MOK so the cmdline/initramfs cannot be edited by an attacker.
+
+case $1 in
+prereqs)
+    echo "udev"
+    exit 0
+    ;;
+esac
+
+case " $(cat /proc/cmdline 2>/dev/null) " in
+*" marock.secure=1 "*)
+    panic() {
+        echo "marock: fatal early-boot error in Secure Mode; powering off (no rescue shell)." >&2
+        sync 2>/dev/null || true
+        sleep 5 2>/dev/null || true
+        poweroff -f 2>/dev/null || true
+        while :; do sleep 3600; done
+    }
+    ;;
+esac

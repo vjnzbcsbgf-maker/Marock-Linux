@@ -1,0 +1,13 @@
+# Example signed manifest, stored at the root of the decrypted LUKS2 system
+# volume as "manifest" with detached Ed25519 signature "manifest.sig"
+# (openssl pkeyutl -sign -inkey release-key.pem -rawin -in manifest
+#  -out manifest.sig). The initramfs verifies the signature against the
+# pinned public key BEFORE trusting any field. Strict allowlist; the real
+# file has no comments requirement either way (comments are skipped).
+MAROCK_MANIFEST_VERSION=1
+RELEASE=0.1.0-experimental
+SQUASHFS_PATH=live/filesystem.squashfs
+VERITY_PATH=live/filesystem.verity
+VERITY_ROOT_HASH=0000000000000000000000000000000000000000000000000000000000000000
+SQUASHFS_SIZE=0
+VERITY_SIZE=0

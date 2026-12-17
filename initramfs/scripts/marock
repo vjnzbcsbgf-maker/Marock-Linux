@@ -1,0 +1,50 @@
+#!/bin/sh
+# Marock Secure Mode boot script for initramfs-tools.
+# Installed as /usr/share/initramfs-tools/scripts/marock (or
+# /etc/initramfs-tools/scripts/marock) and selected with boot=marock on the
+# kernel cmdline of the Secure Mode GRUB/UKI entry ONLY. Normal Mode keeps
+# boot=live and the untouched upstream live-boot path.
+#
+# initramfs-tools /init sources this file and calls mountroot(). mountroot
+# must never return failure in production: /init would call panic() and drop
+# to a rescue shell. marock_fail() therefore powers off instead of returning.
+
+case $1 in
+prereqs)
+    echo ""
+    exit 0
+    ;;
+esac
+
+# Fixed PATH and forced production values. Unknown kernel-cmdline parameters
+# become environment variables for init, so every test-only override is
+# reset here before the library is sourced.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+MAROCK_FAIL_ACTION=poweroff
+MAROCK_ALLOW_NONBLOCK=0
+MAROCK_CMDLINE_FILE=/proc/cmdline
+MAROCK_CONFIG_FILE=/etc/marock/initramfs.conf
+MAROCK_CMD_CRYPTSETUP=cryptsetup
+MAROCK_CMD_VERITYSETUP=veritysetup
+MAROCK_CMD_OPENSSL=openssl
+MAROCK_CMD_BLKID=blkid
+MAROCK_CMD_LOSETUP=losetup
+MAROCK_CMD_MOUNT=mount
+MAROCK_CMD_UMOUNT=umount
+MAROCK_CMD_POWEROFF=poweroff
+MAROCK_CMD_SLEEP='sleep'
+MAROCK_CMD_SYNC='sync'
+MAROCK_ROOTMNT=${rootmnt:-/root}
+export MAROCK_FAIL_ACTION MAROCK_ALLOW_NONBLOCK MAROCK_CMDLINE_FILE \
+    MAROCK_CONFIG_FILE MAROCK_ROOTMNT MAROCK_CMD_CRYPTSETUP \
+    MAROCK_CMD_VERITYSETUP MAROCK_CMD_OPENSSL MAROCK_CMD_BLKID \
+    MAROCK_CMD_LOSETUP MAROCK_CMD_MOUNT MAROCK_CMD_UMOUNT \
+    MAROCK_CMD_POWEROFF MAROCK_CMD_SLEEP MAROCK_CMD_SYNC
+
+# shellcheck source=/dev/null
+. /lib/marock/marock-common.sh
+
+mountroot() {
+    marock_mountroot
+}

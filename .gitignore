@@ -1,0 +1,10 @@
+*.iso
+*.img
+.cache/
+build/out/
+releases/artifacts/
+*.key
+*.pem
+*passphrase*
+__pycache__/
+*.pyc

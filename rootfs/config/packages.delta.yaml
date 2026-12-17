@@ -1,0 +1,57 @@
+# Marock Linux package delta over Tails 7.19 (baseline 2026-12-16).
+# Rule: default is "keep upstream". Every entry needs justification,
+# a source pin and a verification step. Validated by check_delta.py.
+base:
+  distribution: "Tails"
+  version: "7.19"
+  released: "2026-12-08"
+  # Fill from the signature-verified official ISO at build time (Agent 04/29).
+  # Never invent this value; an empty pin must fail the release checklist.
+  iso_sha256: ""
+  kernel: "6.12.121"
+  tor_client: "0.4.9.18"
+  tor_browser: "16.0.4"
+
+add:
+  - package: "cryptsetup-bin"
+    condition: "only-if-absent-from-upstream-squashfs"
+    justification: >-
+      Provides veritysetup (dm-verity tree for Secure Mode rootfs, Agents
+      08/11) and cryptsetup (LUKS2 system/persistence partitions, Agent 10).
+      Expected already present because Tails Persistent Storage uses LUKS;
+      add nothing if dpkg-query on the extracted upstream image finds it.
+    source: "same Debian snapshot as Tails 7.19 build; record .deb sha256"
+    verify: "dpkg-query -W -f='${Package} ${Version} ${Architecture}\\n' cryptsetup-bin"
+  - package: "nftables"
+    condition: "only-if-absent-from-upstream-squashfs"
+    justification: >-
+      Anti-Chupon accounting and default-deny additions (Agents 16/18) are
+      nftables rules layered over, never replacing, Tails Tor enforcement.
+      If upstream already provides nft or iptables-nft, add nothing.
+    source: "same Debian snapshot as Tails 7.19 build; record .deb sha256"
+    verify: "dpkg-query -W -f='${Package} ${Version} ${Architecture}\\n' nftables"
+
+remove: []
+# Removal policy: none in phase 1-3. A removal requires evidence of concrete
+# risk (Agents 24/25), a dependency-impact note and a fingerprinting note
+# (Agent 19), because Normal Mode must preserve upstream behavior and the
+# uniform Tails fingerprint.
+
+change_versions: []
+# No package is upgraded, downgraded or recompiled vs upstream. Security
+# updates arrive by rebasing onto a newer verified Tails release, not by
+# patching individual packages in the remaster.
+
+explicitly_not_added:
+  - item: "VPN clients"
+    reason: "Would confuse/weaken Tor anonymity model; baseline forbids unnecessary VPN layers."
+  - item: "alternative browsers or browser modifications"
+    reason: "Fingerprinting: Tor Browser must stay stock (Agent 19)."
+  - item: "telemetry, analytics or crash-reporting agents"
+    reason: "No undocumented network connections; no telemetry (baseline principles)."
+  - item: "remote-access servers (sshd, VNC, RDP)"
+    reason: "Unnecessary listening services expand attack surface."
+  - item: "extra desktop applications"
+    reason: "Attack/fingerprint surface without a mission need; users keep upstream app set."
+  - item: "third-party apt repositories"
+    reason: "Breaks provenance and reproducibility; snapshot-pinned Debian only."
