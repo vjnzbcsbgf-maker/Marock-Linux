@@ -56,13 +56,16 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl git gnupg jq python3 shellcheck \
             xorriso squashfs-tools cryptsetup-bin file xz-utils \
-            nftables mtools openssl gh
+            nftables mtools openssl gh cpio gzip
 
       - name: Check out Marock Linux
         uses: actions/checkout@v4
 
       - name: Restore executable bits (snapshot upload drops file modes)
-        run: find . -name '*.sh' -exec chmod +x {} +
+        run: |
+          find . -name '*.sh' -exec chmod +x {} +
+          chmod +x build/installer/initramfs-overlay/usr/bin/* \
+            build/installer/initramfs-overlay/scripts/init-premount/*
 
       - name: Shellcheck + dry-run harness
         run: |
@@ -75,6 +78,8 @@ jobs:
           python3 -m pytest firewall/anti-chupon/tests/ -q || \
             python3 -m unittest discover -s firewall/anti-chupon/tests -v
           python3 tests/red-team/redteam.py
+          python3 tests/test-grub-default.py
+          python3 -m unittest discover -s tests/installer -v
 
       - name: Fetch and verify official Tails ISO
         run: |
@@ -89,10 +94,15 @@ jobs:
             --channel "${{ inputs.channel || 'experimental' }}" \
             --out build/out/
 
+      - name: Build installer USB image (v0.2.0-experimental, UEFI)
+        run: |
+          build/scripts/make-installer-image.sh \
+            --input ".cache/tails-amd64-${TAILS_VERSION}.iso" --force
+
       - name: Checksums and release metadata
         run: |
           cd build/out
-          sha256sum ./*.iso > SHA256SUMS
+          sha256sum ./*.iso ./*.img > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload build artifacts
@@ -103,6 +113,7 @@ jobs:
             build/out/SHA256SUMS
             build/out/*.json
             build/out/*.iso
+            build/out/*.img
           if-no-files-found: error
           retention-days: 30
 
@@ -111,11 +122,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v0.1.0-experimental"
-          notes="Marock Linux 0.1.0 EXPERIMENTAL prototype ISO, remastered from signature-verified Tails 7.19. NOT stable, NOT audited, Secure Mode is an experimental marker; installed-USB UEFI boot needs the signed stage-0/UKI + enrolled MOK (not yet). Verify SHA256SUMS before use. See THREAT_MODEL.md and audits/final-audit.md (NO-GO for release claims)."
+          tag="v0.2.0-experimental"
+          notes="Marock Linux 0.2.0 EXPERIMENTAL installer USB image (.img, flash with Rufus DD/balenaEtcher to 16+ GiB stick) + 0.1.0 ISO, from signature-verified Tails 7.19. First-Boot Setup TTY wizard provisions encrypted BOOT+SYSTEM LUKS2 in free space; default GRUB entry is Marock Normal, timeout 10s. NOT stable, NOT audited, Secure Boot NOT claimed (MOK not enrolled). Verify SHA256SUMS. See THREAT_MODEL.md and audits/final-audit.md (NO-GO for release claims)."
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" build/out/*.iso build/out/SHA256SUMS --clobber
+            gh release upload "$tag" build/out/*.img build/out/*.iso build/out/SHA256SUMS --clobber
           else
-            gh release create "$tag" build/out/*.iso build/out/SHA256SUMS \
-              --prerelease --title "Marock Linux 0.1.0 experimental" --notes "$notes"
+            gh release create "$tag" build/out/*.img build/out/*.iso build/out/SHA256SUMS \
+              --prerelease --title "Marock Linux 0.2.0 experimental (installer USB image)" --notes "$notes"
           fi
