@@ -55,10 +55,14 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl git gnupg jq python3 shellcheck \
-            xorriso squashfs-tools cryptsetup-bin file xz-utils
+            xorriso squashfs-tools cryptsetup-bin file xz-utils \
+            nftables mtools openssl
 
       - name: Check out Marock Linux
         uses: actions/checkout@v4
+
+      - name: Restore executable bits (snapshot upload drops file modes)
+        run: find . -name '*.sh' -exec chmod +x {} +
 
       - name: Shellcheck + dry-run harness
         run: |
