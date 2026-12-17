@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+[Desktop Entry]
+Type=Application
+Name=Marock Verify
+Name[en]=Marock Verify
+GenericName=Verificador de imagen
+GenericName[en]=Image verifier
+Comment=Verifica SHA-256, SBOM y manifiesto de una imagen Marock descargada antes de flashearla
+Comment[en]=Verify SHA-256, SBOM and manifest of a downloaded Marock image before flashing
+Exec=marock-verify
+Icon=marock-verify
+Terminal=false
+StartupNotify=true
+StartupWMClass=marock-verify
+Categories=System;Security;
+Keywords=marock;verificar;sha256;sbom;manifiesto;iso;hash;firma;

@@ -1,4 +1,6 @@
 #!/usr/sbin/nft -f
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Anti-Chupon -- OPTIONAL default-deny additions. NOT loaded by
 # default. Load only after Agent 17 (Tor) + Agent 18 (Firewall) review on a
 # real Tails boot, because a wrong TOR_UID would break Tor itself.

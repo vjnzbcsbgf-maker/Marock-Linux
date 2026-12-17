@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Real dm-verity tamper test on plain files (Agent 09). No root needed:
 # `veritysetup format/verify` operate on files; only opening the device
 # (kernel dm-verity) needs privileges and is out of scope here.

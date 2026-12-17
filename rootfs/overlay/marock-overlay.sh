@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — volatile tmpfs OverlayFS helper (Agent 12).
 # Secure Mode only. Normal Mode keeps upstream Tails/live-boot untouched.
 # Subcommands: plan | mount | teardown | check. See README.md in this dir.

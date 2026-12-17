@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Build a dm-verity hash tree for a (padded copy of a) squashfs image.
 # The input image is never modified. Outputs in OUTDIR:
 #   filesystem.squashfs.padded  data image, zero-padded to 4096-byte blocks

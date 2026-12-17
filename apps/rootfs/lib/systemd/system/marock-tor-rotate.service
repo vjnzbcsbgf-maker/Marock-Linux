@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Unit]
 Description=Marock Tor circuit rotation tick (NEWNYM when due)
 After=tor@default.service tor.service
@@ -5,3 +7,37 @@ After=tor@default.service tor.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/marock-tor-rotate
+# Marock hardening: reads cookie, writes stamp in /run/marock.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/run/marock
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# Seccomp + device/IP confinement: shell tick + Tor control port
+# on localhost only; no devices, no namespaces, EPERM not kill.
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0077
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateMounts=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @privileged @clock @cpu-emulation @debug @obsolete @raw-io @reboot @swap io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM

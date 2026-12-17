@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Round-trip + tamper-detection tests for the authenticated-boot manifest.
 # Uses a DISPOSABLE Ed25519 key generated in a temp dir and deleted on exit.
 # No real key material ever touches the repository.
@@ -61,6 +63,67 @@ expect_fail "$here/verify-manifest.sh" --min-security-version 3 \
 chmod 644 "$tmp/key.pem"
 expect_fail "$here/sign-manifest.sh" "$tmp/manifest.json" "$tmp/key.pem" "$tmp/x.sig"
 chmod 600 "$tmp/key.pem"
+
+# 8. Real dm-verity tree via make-verity.py (if veritysetup present):
+#    deterministic root hash, env fragment, tamper breaks verify.
+if command -v veritysetup >/dev/null; then
+  head -c 100000 /dev/urandom > "$tmp/raw.squashfs"
+  expect_ok python3 "$here/make-verity.py" --squashfs "$tmp/raw.squashfs" \
+    --data-out "$tmp/padded.squashfs" --verity-out "$tmp/fs.verity" \
+    --params-out "$tmp/params.json" --manifest-env-out "$tmp/manifest" \
+    --release 0.3.0-test --security-version 2
+  expect_ok python3 "$here/make-verity.py" --squashfs "$tmp/raw.squashfs" \
+    --data-out "$tmp/padded2.squashfs" --verity-out "$tmp/fs2.verity" \
+    --params-out "$tmp/params2.json"
+  if cmp -s "$tmp/fs.verity" "$tmp/fs2.verity" && \
+     cmp -s "$tmp/params.json" "$tmp/params2.json"; then
+    echo "PASS: verity tree deterministic"; pass=$((pass+1))
+  else echo "FAIL: verity tree not deterministic"; fail=$((fail+1)); fi
+  # padded to whole 4096 blocks: ceil(100000/4096)=25 blocks
+  if [[ "$(stat -c %s "$tmp/padded.squashfs")" == 102400 ]]; then
+    echo "PASS: squashfs padded to block multiple"; pass=$((pass+1))
+  else echo "FAIL: padding"; fail=$((fail+1)); fi
+  if grep -q '^MAROCK_MANIFEST_VERSION=2$' "$tmp/manifest" \
+    && grep -q '^VERITY_SUPERBLOCK=0$' "$tmp/manifest" \
+    && grep -q '^VERITY_DATA_BLOCKS=25$' "$tmp/manifest"; then
+    echo "PASS: env manifest v2 fragment"; pass=$((pass+1))
+  else echo "FAIL: env manifest fragment"; fail=$((fail+1)); fi
+  root2="$(python3 -c 'import json;print(json.load(open("'"$tmp"'/params.json"))["root_hash"])')"
+  printf 'X' | dd of="$tmp/padded.squashfs" bs=1 seek=5000 conv=notrunc 2>/dev/null
+  expect_fail veritysetup verify --hash=sha256 --data-block-size=4096 \
+    --hash-block-size=4096 --data-blocks=25 \
+    --salt="$(printf '0%.0s' {1..64})" --no-superblock \
+    "$tmp/padded.squashfs" "$tmp/fs.verity" "$root2"
+  # 9. JSON manifest binding salt + tree; strict verifier rejects
+  #    signed-but-unknown keys and inconsistent block counts.
+  python3 "$here/make-manifest.py" --marock-version 0.3.0-test \
+    --security-version 2 --kernel-version 6.12.122 \
+    --verity-root-hash "$root2" --verity-data-blocks 25 \
+    --verity-salt "$(printf '0%.0s' {1..64})" \
+    --squashfs "$tmp/padded2.squashfs" --verity-tree "$tmp/fs.verity" \
+    --key-id test-disposable --created-utc 2026-12-17T00:00:00Z \
+    --out "$tmp/manifest2.json" >/dev/null
+  "$here/sign-manifest.sh" "$tmp/manifest2.json" "$tmp/key.pem" \
+    "$tmp/manifest2.sig" >/dev/null
+  expect_ok "$here/verify-manifest.sh" --squashfs "$tmp/padded2.squashfs" \
+    --verity-tree "$tmp/fs.verity" --expect-root-hash "$root2" \
+    "$tmp/manifest2.json" "$tmp/manifest2.sig" "$tmp/key.pub"
+  python3 - "$tmp/manifest2.json" "$tmp/evil.json" <<'PYEOF'
+import json,sys
+m=json.load(open(sys.argv[1])); m["backdoor"]=True
+open(sys.argv[2],"w").write(json.dumps(m,sort_keys=True,separators=(",",":"))+"\n")
+PYEOF
+  "$here/sign-manifest.sh" "$tmp/evil.json" "$tmp/key.pem" "$tmp/evil.sig" >/dev/null
+  expect_fail "$here/verify-manifest.sh" \
+    "$tmp/evil.json" "$tmp/evil.sig" "$tmp/key.pub"
+  expect_fail python3 "$here/make-manifest.py" --marock-version 0.3.0 \
+    --security-version 2 --kernel-version 6.12.122 \
+    --verity-root-hash "$root2" --verity-data-blocks 24 \
+    --squashfs "$tmp/padded2.squashfs" --key-id test \
+    --out "$tmp/badblocks.json"
+else
+  echo "SKIP: veritysetup not available"
+fi
 
 echo "----"
 echo "passed=$pass failed=$fail"

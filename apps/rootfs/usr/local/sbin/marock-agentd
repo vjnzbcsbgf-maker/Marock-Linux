@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock agent daemon (root): the single privileged backend for Marock GUI tools.
 
 Protocol: JSON-lines over a unix socket (/run/marock/agent.sock, mode 0660,
@@ -34,7 +36,8 @@ imported defensively from /usr/local/lib/marock/:
                     set_exit_relay(fp), set_entry_relay(fp),
                     random_relay(role), location(), isp_status(),
                     set_bridges(mode)
-    duress.py       setup(pin, erase_persistence), trigger(pin), status()
+    duress.py       setup(pin, erase_persistence, current_pin=None),
+                    trigger(pin), status()
     persistence.py  status(), create(passphrase, size_gib), unlock(passphrase),
                     lock(), change_passphrase(old, new), erase()
     profiles.py     list_profiles(), apply(name, ctx), save(), delete(),
@@ -44,6 +47,9 @@ imported defensively from /usr/local/lib/marock/:
                     handle(action, params) for killswitch_log_* /
                     killswitch_apply_boot_decision
     privacy.py      also network_kill_set(killed), network_kill_state()
+    updates.py      status(), check(channel), set_channel(channel),
+                    verify_artifact(path, sha256) -- signed-manifest
+                    update check only; never installs/flashes/reboots
 A module may alternatively expose handle(action, params). If a module is
 missing the daemon still runs and the action returns
 {"ok": false, "error": "module not installed: <name>"}.
@@ -67,13 +73,18 @@ from __future__ import annotations
 
 import argparse
 import grp
+import hashlib
 import importlib
+import importlib.machinery
 import inspect
 import json
+import math
 import os
 import pwd
 import re
+import secrets
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -82,23 +93,53 @@ import time
 
 VERSION = "0.3.0-experimental"
 
-SOCKET_PATH = os.environ.get("MAROCK_AGENT_SOCKET", "/run/marock/agent.sock")
-LIB_DIR = os.environ.get("MAROCK_LIB_DIR", "/usr/local/lib/marock")
-ETC_DIR = os.environ.get("MAROCK_ETC_DIR", "/etc/marock")
-NFT_DIR = os.environ.get("MAROCK_NFT_DIR", "/etc/nftables")
+def _env_path(name: str, default: str) -> str:
+    # Path overrides are a test/dev convenience only. A root daemon must
+    # never let its environment redirect the socket, the code it imports
+    # or the state it writes (env injection via a unit drop-in / wrapper
+    # would otherwise be a straight privilege-escalation primitive):
+    # honored only for a non-root process that explicitly opts in.
+    if os.geteuid() == 0 \
+            or os.environ.get("MAROCK_AGENTD_ALLOW_ENV") != "1":
+        return default
+    return os.environ.get(name, default)
+
+
+SOCKET_PATH = _env_path("MAROCK_AGENT_SOCKET", "/run/marock/agent.sock")
+LIB_DIR = _env_path("MAROCK_LIB_DIR", "/usr/local/lib/marock")
+ETC_DIR = _env_path("MAROCK_ETC_DIR", "/etc/marock")
+NFT_DIR = _env_path("MAROCK_NFT_DIR", "/etc/nftables")
 FIREWALL_NFT = os.path.join(NFT_DIR, "marock-firewall.nft")
 FIREWALL_MODE_FILE = os.path.join(ETC_DIR, "firewall.mode")
 
 ALLOWED_UIDS = frozenset({0, 1000})
 MAX_LINE = 64 * 1024
 FIREWALL_MODES = ("normal", "secure", "lockdown")
-APPNET_MODES = ("tor", "nonet", "direct")
+# Deliberately no "direct"/clearnet mode: it would deanonymize the user
+# (appnet.py refuses it too; keep both layers in agreement).
+APPNET_MODES = ("tor", "nonet")
 APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 PIN_RE = re.compile(r"^[0-9]{4,12}$")
 CC_RE = re.compile(r"^[A-Z]{2}$")
 FP_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
 RELAY_ROLES = ("exit", "entry", "both")
 BRIDGE_MODES = ("off", "obfs4", "snowflake", "meek")
+# Absolute paths + a fixed minimal environment for every subprocess:
+# a root daemon must never resolve helpers through a caller-influenced
+# PATH or inherit loader variables (LD_PRELOAD & friends).
+NFT_BIN = "/usr/sbin/nft"
+SYSTEMCTL_BIN = "/usr/bin/systemctl"
+SUBPROCESS_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                  "LC_ALL": "C", "LANG": "C"}
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+UPDATE_CHANNELS = ("stable", "experimental")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# update_verify_artifact hashes as root: without a prefix allowlist a
+# uid-1000 caller could get the SHA-256 of any root-readable file
+# (e.g. /etc/shadow) for offline cracking. Only user download areas.
+ARTIFACT_PREFIXES = ("/home/amnesia/", "/media/", "/run/media/",
+                     "/live/persistence/")
+ARTIFACT_MAX_BYTES = 16 * 1024 ** 3
 
 # Verdict-map keys used by marock-firewall.nft: 100 = accept in the Marock
 # chain (Tails' own firewall still applies afterwards), 101 = drop+count.
@@ -113,8 +154,41 @@ MODE_DEFINES = {
 DEFINE_NAMES = ("MODE_DNS", "MODE_IPV6", "MODE_LAN", "MODE_ICMP", "MODE_FINAL")
 
 
+SECRET_KEYS = frozenset(
+    {"pin", "current_pin", "passphrase", "old", "new", "current",
+     "recovery"})
+_SECRET_KEY_HINTS = ("pin", "passphrase", "password", "secret",
+                     "token", "credential")
+
+
+def _clean_text(text, limit: int = 512) -> str:
+    """One-line, control-char-free text for logs and error replies.
+
+    Module errors and caller-controlled strings (SSIDs, profile names)
+    must not be able to forge journal lines or smuggle terminal escapes.
+    """
+    cleaned = "".join(
+        ch if (ch >= " " and ch != "\x7f") else "?"
+        for ch in str(text))
+    return cleaned[:limit]
+
+
+def _redact(text, params, limit: int = 512) -> str:
+    """Strip secret parameter values out of a message before it is
+    logged or returned (a module error must never echo a passphrase)."""
+    out = _clean_text(text, limit)
+    if isinstance(params, dict):
+        for key, value in params.items():
+            key_l = str(key).lower()
+            if (key in SECRET_KEYS
+                    or any(h in key_l for h in _SECRET_KEY_HINTS)) \
+                    and isinstance(value, str) and len(value) >= 4:
+                out = out.replace(value, "[redacted]")
+    return out
+
+
 def log(msg: str) -> None:
-    print(f"[marock-agentd] {msg}", flush=True)
+    print(f"[marock-agentd] {_clean_text(msg, 1024)}", flush=True)
 
 
 class ActionError(Exception):
@@ -149,6 +223,10 @@ def v_str(params: dict, name: str, min_len: int = 1, max_len: int = 1024) -> str
             f"parameter {name} length must be {min_len}..{max_len} characters")
     if "\x00" in value:
         raise ActionError(f"parameter {name} contains NUL")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # lone surrogates from \udXXX JSON escapes
+        raise ActionError(f"parameter {name} is not valid UTF-8") from None
     return value
 
 
@@ -238,21 +316,82 @@ _module_lock = threading.Lock()
 
 
 def load_module(name: str):
-    """Import /usr/local/lib/marock/<name>.py; return None when absent."""
+    """Load /usr/local/lib/marock/<name>.py; return None when absent.
+
+    Red-team hardening: the file is opened O_NOFOLLOW, must be a regular
+    file, and (as root) root-owned and not group/world-writable; the
+    source is compiled directly instead of going through the import
+    system, so a planted __pycache__/*.pyc or a stdlib-shadowing file
+    in LIB_DIR can never become root code, and LIB_DIR is never put on
+    sys.path. Module names are fixed strings from the action table.
+    """
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", name or ""):
+        return None
     with _module_lock:
         if name in _module_cache:
             return _module_cache[name]
         module = None
-        if os.path.isdir(LIB_DIR):
-            if LIB_DIR not in sys.path:
-                sys.path.insert(0, LIB_DIR)
+        lib_ok = os.path.isdir(LIB_DIR) and not os.path.islink(LIB_DIR)
+        if lib_ok and os.geteuid() == 0:
             try:
-                module = importlib.import_module(name)
-            except ImportError:
-                module = None
-            except Exception as exc:  # broken module must not kill the daemon
-                log(f"module {name} failed to import: {exc!r}")
-                module = None
+                st = os.lstat(LIB_DIR)
+                lib_ok = st.st_uid == 0 and not (st.st_mode & 0o022)
+            except OSError:
+                lib_ok = False
+            if not lib_ok:
+                log(f"refusing modules from unsafe {LIB_DIR}")
+        if lib_ok:
+            path = os.path.join(LIB_DIR, name + ".py")
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                fd = None
+            if fd is not None:
+                try:
+                    st = os.fstat(fd)
+                    safe = stat.S_ISREG(st.st_mode) \
+                        and st.st_size <= 4 * 1024 * 1024
+                    if safe and os.geteuid() == 0:
+                        safe = st.st_uid == 0 \
+                            and not (st.st_mode & 0o022)
+                    if not safe:
+                        log(f"refusing unsafe module file {path}")
+                    else:
+                        with os.fdopen(fd, "rb") as fh:
+                            fd = None
+                            source = fh.read()
+                        # Loader whose get_code compiles exactly the
+                        # bytes read from the validated fd: the import
+                        # system never consults __pycache__ and LIB_DIR
+                        # never reaches sys.path.
+                        class _ValidatedLoader(
+                                importlib.machinery.SourceFileLoader):
+                            def get_code(self, fullname):
+                                return compile(source, path, "exec")
+
+                            def get_source(self, fullname):
+                                return source.decode("utf-8")
+
+                        loader = _ValidatedLoader(name, path)
+                        spec = importlib.util.spec_from_loader(
+                            name, loader)
+                        mod = importlib.util.module_from_spec(spec)
+                        sys.modules[name] = mod
+                        try:
+                            loader.exec_module(mod)
+                        except Exception as exc:
+                            sys.modules.pop(name, None)
+                            log(f"module {name} failed to load: "
+                                f"{type(exc).__name__}")
+                        else:
+                            module = mod
+                except Exception as exc:  # broken module != dead daemon
+                    log(f"module {name} failed to load: "
+                        f"{type(exc).__name__}")
+                    module = None
+                finally:
+                    if fd is not None:
+                        os.close(fd)
         _module_cache[name] = module
         return module
 
@@ -272,6 +411,23 @@ def _call_module_fn(fn, args, kwargs):
     return fn(*args)
 
 
+def _secret_budget(action: str) -> None:
+    """Atomically spend one secret-attempt token, or refuse.
+
+    Called after parameter validation, immediately before the module
+    executes: validation typos stay free, but every real guessing
+    attempt (success or failure, whatever error text the module
+    returns) counts, and parallel connections cannot multiply the
+    budget by queueing past a check-then-record split.
+    duress_trigger keeps its own limiter so burning this budget can
+    never block Duress."""
+    if action in SECRET_ACTIONS and action != "duress_trigger" \
+            and not SECRET_LIMITER.allow():
+        log(f"{action}: rate limited")
+        raise ActionError(
+            "too many secret attempts; try again later")
+
+
 def delegate(module_name: str, action: str, fn_names, args=(), kwargs=None):
     """Call a sibling module function, normalizing its result.
 
@@ -280,6 +436,7 @@ def delegate(module_name: str, action: str, fn_names, args=(), kwargs=None):
     wrapped as data. ActionError propagates; other exceptions are reported
     generically (details to journal, never secrets).
     """
+    _secret_budget(action)
     module = load_module(module_name)
     if module is None:
         raise ActionError(f"module not installed: {module_name}")
@@ -289,18 +446,18 @@ def delegate(module_name: str, action: str, fn_names, args=(), kwargs=None):
         if callable(fn):
             break
         fn = None
+    if fn is None and not callable(getattr(module, "handle", None)):
+        raise ActionError(
+            f"module {module_name} does not implement {action}")
     try:
         if fn is not None:
             result = _call_module_fn(fn, args, kwargs or {})
-        elif callable(getattr(module, "handle", None)):
-            result = module.handle(action, dict(kwargs or {}))
         else:
-            raise ActionError(
-                f"module {module_name} does not implement {action}")
+            result = module.handle(action, dict(kwargs or {}))
     except ActionError:
         raise
     except Exception as exc:
-        log(f"{action}: module {module_name} raised {exc!r}")
+        log(f"{action}: module {module_name} raised {type(exc).__name__}")
         raise ActionError(f"{action} failed in module {module_name}") from None
     if isinstance(result, dict) and "ok" in result:
         if result["ok"]:
@@ -315,8 +472,10 @@ def delegate(module_name: str, action: str, fn_names, args=(), kwargs=None):
             return data
         errors = result.get("errors")
         if isinstance(errors, list) and errors:
-            raise ActionError("; ".join(str(e) for e in errors)[:512])
-        raise ActionError(str(result.get("error", f"{action} failed"))[:512])
+            raise ActionError(_redact(
+                "; ".join(str(e) for e in errors), kwargs or {}))
+        raise ActionError(_redact(
+            result.get("error", f"{action} failed"), kwargs or {}))
     return result if isinstance(result, dict) else {"result": result}
 
 
@@ -342,8 +501,54 @@ class RateLimiter:
             self._events.append(now)
             return True
 
+    def would_allow(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            self._events = [t for t in self._events if now - t < self.window]
+            return len(self._events) < self.max_events
+
+    def record(self, now: float | None = None) -> None:
+        with self._lock:
+            self._events.append(time.monotonic() if now is None else now)
+
 
 DURESS_LIMITER = RateLimiter(max_events=5, window_seconds=300.0)
+# Guessing a passphrase/PIN through the socket must be slow even though
+# the caller is the live user: a compromised app process is in scope.
+SECRET_LIMITER = RateLimiter(max_events=10, window_seconds=300.0)
+SECRET_ACTIONS = frozenset({
+    "boot_password_change", "recovery_add", "duress_setup",
+    "duress_trigger", "persistence_create", "persistence_unlock",
+    "persistence_change_passphrase", "killswitch_log_setup",
+    "killswitch_log_unlock"})
+# Mutating actions are serialized: parallel create/erase/panic races
+# must not interleave privileged state changes.
+MUTATION_LOCK = threading.Lock()
+# Emergency actions must never queue behind a long mutation (LUKS
+# create/erase can hold MUTATION_LOCK for minutes while the user needs
+# Duress / killswitch panic / network-kill NOW). They serialize only
+# against each other.
+EMERGENCY_LOCK = threading.Lock()
+EMERGENCY_ACTIONS = frozenset({"duress_trigger", "killswitch_panic"})
+# Bound pipelined mutation floods from one compromised uid-1000 process.
+MUTATION_LIMITER = RateLimiter(max_events=90, window_seconds=60.0)
+# One root-side artifact hash at a time (16 GiB hashing is a DoS lever).
+VERIFY_SEMAPHORE = threading.BoundedSemaphore(1)
+READONLY_ACTIONS = frozenset({
+    "status", "antichupon_stats", "appnet_list", "tracking_status",
+    "encryption_status", "duress_status", "persistence_status",
+    "tor_status", "tor_circuits", "tor_relays", "tor_location",
+    "tor_isp_status", "profile_list", "stingray_scan",
+    "stingray_status", "cellular_status",
+    "killswitch_status", "killswitch_log_status",
+    "killswitch_test", "network_kill_status",
+    # update_check fetches via Tor (up to ~2 min): it must NOT hold
+    # MUTATION_LOCK or it would block killswitch_panic/duress. Its only
+    # write is the update-state file, serialized by UPDATE_LOCK below.
+    "update_status", "update_check", "update_verify_artifact"})
+# Serializes update-state read/modify/write (check vs set_channel) so a
+# racing set_channel cannot drop highest_security_version (anti-rollback).
+UPDATE_LOCK = threading.Lock()
 
 
 # --------------------------------------------------------------------------
@@ -370,9 +575,10 @@ def tor_active() -> bool | None:
     """True/False from systemd, None when it cannot be determined."""
     try:
         proc = subprocess.run(
-            ["systemctl", "is-active", "--quiet", "tor"],
-            timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=False)
+            [SYSTEMCTL_BIN, "is-active", "--quiet", "tor"],
+            timeout=5, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=SUBPROCESS_ENV, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.returncode == 0
@@ -380,8 +586,9 @@ def tor_active() -> bool | None:
 
 def firewall_mode() -> str:
     try:
-        with open(FIREWALL_MODE_FILE, "r", encoding="utf-8") as fh:
-            mode = fh.read().strip()
+        fd = os.open(FIREWALL_MODE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            mode = fh.read(64).strip()
         if mode in FIREWALL_MODES:
             return mode
     except OSError:
@@ -415,24 +622,68 @@ def render_firewall(mode: str, uid: int, template: str) -> str:
     return rendered
 
 
+def _secure_tmp(directory: str, prefix: str, mode: int = 0o600):
+    """O_EXCL|O_NOFOLLOW temp file in a non-symlink directory.
+
+    A fixed temp name opened with "w" would follow a planted symlink
+    and let the root daemon overwrite (then chmod) an arbitrary file.
+    Returns (fd, path)."""
+    os.makedirs(directory, exist_ok=True)
+    st = os.lstat(directory)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ActionError(f"unsafe state directory: {directory}")
+    if os.geteuid() == 0 and (st.st_uid != 0 or st.st_mode & 0o022):
+        raise ActionError(f"state directory not root-owned: {directory}")
+    for _ in range(16):
+        path = os.path.join(
+            directory, "%s%s" % (prefix, secrets.token_hex(8)))
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | os.O_NOFOLLOW, mode)
+        except FileExistsError:
+            continue
+        os.fchmod(fd, mode)
+        return fd, path
+    raise ActionError("cannot create secure temp file")
+
+
+def _write_all(fd: int, text: str) -> None:
+    view = memoryview(text.encode("utf-8"))
+    while view:
+        view = view[os.write(fd, view):]
+
+
 def apply_firewall(mode: str) -> dict:
     uid = tor_uid()
     try:
-        with open(FIREWALL_NFT, "r", encoding="utf-8") as fh:
-            template = fh.read()
+        fd = os.open(FIREWALL_NFT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024 \
+                    or (os.geteuid() == 0 and (st.st_uid != 0
+                        or st.st_mode & 0o022)):
+                raise ActionError(f"unsafe firewall template {FIREWALL_NFT}")
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = None
+                template = fh.read()
+        finally:
+            if fd is not None:
+                os.close(fd)
     except OSError as exc:
         raise ActionError(f"cannot read {FIREWALL_NFT}: {exc.strerror}") from None
     rendered = render_firewall(mode, uid, template)
-    os.makedirs(ETC_DIR, exist_ok=True)
-    tmp_path = os.path.join(ETC_DIR, ".marock-firewall.rendered.nft")
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        fh.write(rendered)
-    os.chmod(tmp_path, 0o600)
+    fd, tmp_path = _secure_tmp(ETC_DIR, ".marock-firewall-")
     try:
-        for argv in (["nft", "-c", "-f", tmp_path], ["nft", "-f", tmp_path]):
+        _write_all(fd, rendered)
+    finally:
+        os.close(fd)
+    try:
+        for argv in ([NFT_BIN, "-c", "-f", tmp_path],
+                     [NFT_BIN, "-f", tmp_path]):
             try:
                 proc = subprocess.run(argv, timeout=15, capture_output=True,
-                                      text=True, check=False)
+                                      text=True, stdin=subprocess.DEVNULL,
+                                      env=SUBPROCESS_ENV, check=False)
             except FileNotFoundError:
                 raise ActionError("nft binary not found") from None
             except subprocess.TimeoutExpired:
@@ -445,9 +696,21 @@ def apply_firewall(mode: str) -> dict:
             os.unlink(tmp_path)
         except OSError:
             pass
-    with open(FIREWALL_MODE_FILE, "w", encoding="utf-8") as fh:
-        fh.write(mode + "\n")
-    os.chmod(FIREWALL_MODE_FILE, 0o644)
+    # Atomic replace: a planted symlink at firewall.mode is replaced,
+    # never followed to an arbitrary target.
+    fd, mode_tmp = _secure_tmp(ETC_DIR, ".firewall-mode-", 0o644)
+    try:
+        _write_all(fd, mode + "\n")
+    finally:
+        os.close(fd)
+    try:
+        os.replace(mode_tmp, FIREWALL_MODE_FILE)
+    except OSError:
+        try:
+            os.unlink(mode_tmp)
+        except OSError:
+            pass
+        raise
     return {"firewall_mode": mode, "tor_uid": uid}
 
 
@@ -492,8 +755,10 @@ def antichupon_stats() -> dict:
     except OSError:
         pass
     try:
-        proc = subprocess.run(["nft", "-j", "list", "counters"], timeout=10,
-                              capture_output=True, text=True, check=False)
+        proc = subprocess.run([NFT_BIN, "-j", "list", "counters"],
+                              timeout=10, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL,
+                              env=SUBPROCESS_ENV, check=False)
     except (FileNotFoundError, subprocess.TimeoutExpired):
         _enrich_stats(stats)
         return stats
@@ -518,15 +783,24 @@ def _enrich_stats(stats: dict) -> None:
     def cbytes(name):
         return counters.get(name, {}).get("bytes", 0)
 
-    blocked_names = ("fw_dns", "fw_ipv6", "fw_lan", "fw_icmp",
-                     "fw_final", "fw_in_final")
-    seen_blocked = sum(cbytes(n) for n in blocked_names)
+    # fw_blocked is incremented only on actual drop rules, so it is
+    # the exact blocked total. Category counters (fw_dns, fw_lan...)
+    # count matches in every mode and overlap each other; summing
+    # them would double-count and include allowed traffic.
+    if "fw_blocked" in counters:
+        seen_blocked = cbytes("fw_blocked")
+        seen_blocked_packets = counters["fw_blocked"].get("packets", 0)
+    else:  # ruleset from before fw_blocked existed
+        blocked_names = ("fw_dns", "fw_ipv6", "fw_lan", "fw_icmp",
+                         "fw_final", "fw_in_final")
+        seen_blocked = sum(cbytes(n) for n in blocked_names)
+        seen_blocked_packets = sum(
+            counters.get(n, {}).get("packets", 0) for n in blocked_names)
     # In normal mode those counters only observe (Tails enforces); the
     # honest "blocked by Marock" number is zero there.
     stats["blocked_bytes"] = seen_blocked if stats["firewall_mode"] != "normal" else 0
     stats["blocked_packets"] = (
-        sum(counters.get(n, {}).get("packets", 0) for n in blocked_names)
-        if stats["firewall_mode"] != "normal" else 0)
+        seen_blocked_packets if stats["firewall_mode"] != "normal" else 0)
     stats["apps"] = [
         {"app_id": "amnesia (uid 1000)", "tx_bytes": cbytes("ac_out_amnesia"),
          "rx_bytes": 0, "blocked_bytes": 0},
@@ -549,7 +823,7 @@ def privacy_state() -> dict:
             try:
                 result = fn()
             except Exception as exc:
-                log(f"privacy.{candidate} raised {exc!r}")
+                log(f"privacy.{candidate} raised {type(exc).__name__}")
                 break
             if isinstance(result, dict):
                 data = result.get("data", result) if "ok" in result else result
@@ -571,12 +845,13 @@ def privacy_state() -> dict:
 
 def act_status(params: dict) -> dict:
     state = privacy_state()
+    tor = tor_active()
     return {
         "version": VERSION,
         "boot_mode": boot_mode(),
         "firewall_mode": firewall_mode(),
-        "tor_active": tor_active(),
-        "tor": tor_active(),
+        "tor_active": tor,
+        "tor": tor,
         "camera_enabled": state["camera_enabled"],
         "camera": state["camera_enabled"],
         "mic_enabled": state["mic_enabled"],
@@ -666,8 +941,15 @@ def act_recovery_add(params: dict) -> dict:
         raise ActionError(
             "recovery_add also needs the current boot passphrase "
             "(parameter current) to open a new LUKS slot")
+    if passphrase == current:
+        raise ActionError(
+            "recovery passphrase must differ from the current one")
     if len(current) > 1024 or "\x00" in current:
         raise ActionError("parameter current is invalid")
+    try:
+        current.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ActionError("parameter current is invalid") from None
     return delegate("encryption", "recovery_add",
                     ("add_recovery", "recovery_add"),
                     args=(current, passphrase),
@@ -677,9 +959,22 @@ def act_recovery_add(params: dict) -> dict:
 def act_duress_setup(params: dict) -> dict:
     pin = v_pin(params)
     erase = v_bool(params, "erase_persistence", default=False)
+    # current_pin is only needed to REPLACE an existing PIN (the module
+    # refuses replacement without it, so socket access alone cannot
+    # silently swap the PIN / enable crypto-erase). Absent/null/empty
+    # means first-time setup; anything present must be a valid PIN.
+    current_pin = params.get("current_pin")
+    if current_pin in (None, ""):
+        current_pin = None
+    else:
+        current_pin = v_pin(params, "current_pin")
+    # args stays (pin, erase): setup()'s positional order is
+    # (pin, erase_persistence, config_path, persistence_dir,
+    # current_pin), so current_pin must travel by keyword only.
     return delegate("duress", "duress_setup", ("setup", "duress_setup"),
                     args=(pin, erase),
-                    kwargs={"pin": pin, "erase_persistence": erase})
+                    kwargs={"pin": pin, "erase_persistence": erase,
+                            "current_pin": current_pin})
 
 
 def act_duress_trigger(params: dict) -> dict:
@@ -819,7 +1114,7 @@ def act_tor_set_entry_relay(params: dict) -> dict:
 
 def act_tor_random_relay(params: dict) -> dict:
     role = params.get("role", "exit")
-    if role not in RELAY_ROLES:
+    if not isinstance(role, str) or role not in RELAY_ROLES:
         raise ActionError(
             f"parameter role must be one of: {', '.join(RELAY_ROLES)}")
     return delegate("torctl", "tor_random_relay",
@@ -866,7 +1161,7 @@ def _module_or_error(name: str):
     return module
 
 
-def _normalize_module_result(action: str, result) -> dict:
+def _normalize_module_result(action: str, result, params=None) -> dict:
     """Same normalization as delegate(), for direct module calls."""
     if isinstance(result, dict) and "ok" in result:
         if result["ok"]:
@@ -875,8 +1170,10 @@ def _normalize_module_result(action: str, result) -> dict:
             return {k: v for k, v in result.items() if k != "ok"}
         errors = result.get("errors")
         if isinstance(errors, list) and errors:
-            raise ActionError("; ".join(str(e) for e in errors)[:512])
-        raise ActionError(str(result.get("error", f"{action} failed"))[:512])
+            raise ActionError(_redact(
+                "; ".join(str(e) for e in errors), params or {}))
+        raise ActionError(_redact(
+            result.get("error", f"{action} failed"), params or {}))
     return result if isinstance(result, dict) else {"result": result}
 
 
@@ -899,7 +1196,7 @@ def act_profile_list(params: dict) -> dict:
         return _normalize_module_result("profile_list",
                                         module.list_profiles())
     except ValueError as exc:
-        raise ActionError(str(exc)[:512]) from None
+        raise ActionError(_clean_text(exc)) from None
 
 
 def act_profile_apply(params: dict) -> dict:
@@ -908,7 +1205,7 @@ def act_profile_apply(params: dict) -> dict:
     try:
         result = module.apply(name, _profile_ctx())
     except ValueError as exc:
-        raise ActionError(str(exc)[:512]) from None
+        raise ActionError(_clean_text(exc)) from None
     # Partial application is reported in data.errors for the GUI,
     # not hidden behind a generic failure.
     if isinstance(result, dict):
@@ -916,23 +1213,60 @@ def act_profile_apply(params: dict) -> dict:
     return {"result": result}
 
 
+def _validate_json_value(value, depth: int) -> None:
+    """Reject non-JSON-safe nested values (NaN/Infinity, lone
+    surrogates, control chars, absurd nesting) before a module stores
+    them into a state file other parsers must read back."""
+    if depth > 8:
+        raise ActionError("parameter settings nested too deep")
+    if isinstance(value, dict):
+        if len(value) > 64:
+            raise ActionError("parameter settings has too many keys")
+        for key, item in value.items():
+            if not isinstance(key, str) or len(key) > 64 \
+                    or any(ord(c) < 0x20 or ord(c) == 0x7f
+                           for c in key):
+                raise ActionError("parameter settings has an invalid key")
+            _validate_json_value(item, depth + 1)
+    elif isinstance(value, list):
+        if len(value) > 128:
+            raise ActionError("parameter settings list too long")
+        for item in value:
+            _validate_json_value(item, depth + 1)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ActionError("parameter settings has a non-finite number")
+    elif isinstance(value, str):
+        if len(value) > 512:
+            raise ActionError("parameter settings string too long")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ActionError(
+                "parameter settings is not valid UTF-8") from None
+    elif value is not None and not isinstance(value, (bool, int)):
+        raise ActionError("parameter settings has an invalid value type")
+
+
 def act_profile_save(params: dict) -> dict:
     name = v_profile_name(params)
     settings = _require(params, "settings")
     if not isinstance(settings, dict):
         raise ActionError("parameter settings must be a JSON object")
+    _validate_json_value(settings, depth=0)
     if len(json.dumps(settings)) > 8192:
         raise ActionError("parameter settings too large")
     description = params.get("description", "")
     if not isinstance(description, str) or len(description) > 200 \
-            or "\x00" in description:
+            or any(ord(c) < 0x20 or ord(c) == 0x7f
+                   for c in description):
         raise ActionError("parameter description is invalid")
     module = _module_or_error("profiles")
     try:
         return _normalize_module_result(
             "profile_save", module.save(name, settings, description))
     except ValueError as exc:
-        raise ActionError(str(exc)[:512]) from None
+        raise ActionError(_clean_text(exc)) from None
 
 
 def act_profile_delete(params: dict) -> dict:
@@ -942,7 +1276,7 @@ def act_profile_delete(params: dict) -> dict:
         return _normalize_module_result("profile_delete",
                                         module.delete(name))
     except ValueError as exc:
-        raise ActionError(str(exc)[:512]) from None
+        raise ActionError(_clean_text(exc)) from None
 
 
 def act_profile_save_current(params: dict) -> dict:
@@ -957,14 +1291,15 @@ def act_profile_save_current(params: dict) -> dict:
         return _normalize_module_result(
             "profile_save_current", module.save(name, settings))
     except ValueError as exc:
-        raise ActionError(str(exc)[:512]) from None
+        raise ActionError(_clean_text(exc)) from None
 
 
 def _stingray_action(action: str, params: dict) -> dict:
     module = _module_or_error("stingray")
     if not callable(getattr(module, "handle", None)):
         raise ActionError(f"module stingray does not implement {action}")
-    return _normalize_module_result(action, module.handle(action, params))
+    return _normalize_module_result(
+        action, module.handle(action, params), params)
 
 
 def act_stingray_scan(params: dict) -> dict:
@@ -981,7 +1316,7 @@ def act_stingray_guard_check(params: dict) -> dict:
 
 def _v_ssid(params: dict) -> str:
     value = v_str(params, "ssid", min_len=1, max_len=64)
-    if any(ord(c) < 0x20 for c in value):
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
         raise ActionError("parameter ssid contains control characters")
     return value
 
@@ -1032,7 +1367,7 @@ def _killswitch_direct(action: str, fn_name: str) -> dict:
     try:
         result = fn()
     except (ValueError, OSError) as exc:
-        raise ActionError(str(exc)[:512]) from None
+        raise ActionError(_clean_text(exc)) from None
     if isinstance(result, dict):
         return {k: v for k, v in result.items() if k != "ok"}
     return {"result": result}
@@ -1053,10 +1388,12 @@ def act_killswitch_test(params: dict) -> dict:
 
 
 def _killswitch_log_action(action: str, params: dict) -> dict:
+    _secret_budget(action)
     module = _module_or_error("killswitch")
     if not callable(getattr(module, "handle", None)):
         raise ActionError(f"module killswitch does not implement {action}")
-    return _normalize_module_result(action, module.handle(action, params))
+    return _normalize_module_result(
+        action, module.handle(action, params), params)
 
 
 def act_killswitch_log_setup(params: dict) -> dict:
@@ -1090,6 +1427,95 @@ def act_network_kill_status(params: dict) -> dict:
     return delegate("privacy", "network_kill_status",
                     ("network_kill_state", "network_kill_status"))
 
+
+# --------------------------------------------------------------------------
+# Signed updates (updates.py): check + verify only, never auto-install.
+# Module {"ok": false, "error": ...} results become ActionError via
+# delegate(), so verification failures reach the GUI verbatim -- the GUI
+# must never render them as "up to date".
+# --------------------------------------------------------------------------
+
+def _update_channel_param(params: dict, required: bool):
+    if "channel" not in params or params["channel"] is None:
+        if required:
+            raise ActionError("missing parameter: channel")
+        return None
+    return v_enum(params, "channel", UPDATE_CHANNELS)
+
+
+def act_update_status(params: dict) -> dict:
+    with UPDATE_LOCK:
+        return delegate("updates", "update_status", ("status",))
+
+
+def act_update_check(params: dict) -> dict:
+    channel = _update_channel_param(params, required=False)
+    with UPDATE_LOCK:
+        return delegate("updates", "update_check", ("check",),
+                        args=(channel,), kwargs={"channel": channel})
+
+
+def act_update_set_channel(params: dict) -> dict:
+    channel = _update_channel_param(params, required=True)
+    with UPDATE_LOCK:
+        return delegate("updates", "update_set_channel",
+                        ("set_channel",),
+                        args=(channel,), kwargs={"channel": channel})
+
+
+def act_update_verify_artifact(params: dict) -> dict:
+    path = v_str(params, "path", min_len=1, max_len=4096)
+    expected = v_str(params, "sha256", min_len=64, max_len=64)
+    if not SHA256_RE.match(expected):
+        raise ActionError(
+            "parameter sha256 must be 64 lowercase hex characters")
+    real = os.path.realpath(path)
+    if not real.startswith(ARTIFACT_PREFIXES):
+        raise ActionError(
+            "artifact path must be under /home/amnesia, /media, "
+            "/run/media or /live/persistence")
+    if not VERIFY_SEMAPHORE.acquire(blocking=False):
+        raise ActionError("another artifact verification is running")
+    try:
+        # Open once, O_NOFOLLOW, and hash that exact fd: checking the
+        # path and then letting another opener re-resolve it would let
+        # a symlink swap turn this into a root hash oracle for files
+        # outside the allowlist (computed hash was even returned).
+        try:
+            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            raise ActionError(f"file not found: {real}") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ActionError("artifact path is not a regular file")
+            if st.st_size > ARTIFACT_MAX_BYTES:
+                raise ActionError("artifact file too large to verify")
+            digest = hashlib.sha256()
+            total = 0
+            with os.fdopen(fd, "rb") as fh:
+                fd = None
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > ARTIFACT_MAX_BYTES:
+                        raise ActionError(
+                            "artifact file too large to verify")
+                    digest.update(chunk)
+        finally:
+            if fd is not None:
+                os.close(fd)
+    finally:
+        VERIFY_SEMAPHORE.release()
+    computed = digest.hexdigest()
+    if computed != expected:
+        raise ActionError(
+            "SHA-256 verification failed "
+            f"computed={computed} expected={expected}")
+    return {"verified": True, "path": real,
+            "sha256": computed, "size": total}
 
 ACTIONS = {
     "status": act_status,
@@ -1154,13 +1580,97 @@ ACTIONS = {
     "killswitch_apply_boot_decision": act_killswitch_apply_boot_decision,
     "network_kill_set": act_network_kill_set,
     "network_kill_status": act_network_kill_status,
+    "update_status": act_update_status,
+    "update_check": act_update_check,
+    "update_set_channel": act_update_set_channel,
+    "update_verify_artifact": act_update_verify_artifact,
 }
+
+
+# Strict per-action parameter allowlist: unknown keys are rejected, so
+# a caller can never smuggle extra fields (paths, flags, nested config)
+# toward a module that happens to read them.
+_NO_PARAMS = frozenset()
+PARAM_ALLOWLIST = {
+    "firewall_set": frozenset({"mode"}),
+    "appnet_set": frozenset({"app_id", "mode"}),
+    "camera_set": frozenset({"enabled"}),
+    "mic_set": frozenset({"enabled"}),
+    "gps_set": frozenset({"enabled"}),
+    "bluetooth_set": frozenset({"enabled"}),
+    "boot_password_change": frozenset({"old", "new"}),
+    "recovery_add": frozenset({"passphrase", "current", "old"}),
+    "duress_setup": frozenset({"pin", "erase_persistence",
+                               "current_pin"}),
+    "duress_trigger": frozenset({"pin"}),
+    "persistence_create": frozenset({"passphrase", "size_gib"}),
+    "persistence_unlock": frozenset({"passphrase"}),
+    "persistence_change_passphrase": frozenset({"old", "new"}),
+    "persistence_erase": frozenset({"confirm"}),
+    "tor_relays": frozenset({"limit", "country"}),
+    "tor_set_rotation": frozenset({"minutes"}),
+    "tor_set_exit_country": frozenset({"country", "cc"}),
+    "tor_set_entry_country": frozenset({"country", "cc"}),
+    "tor_exclude_country": frozenset({"country", "cc"}),
+    "tor_set_exit_relay": frozenset({"fingerprint"}),
+    "tor_set_entry_relay": frozenset({"fingerprint"}),
+    "tor_random_relay": frozenset({"role"}),
+    "tor_set_bridges": frozenset({"mode"}),
+    "profile_apply": frozenset({"name"}),
+    "profile_save": frozenset({"name", "settings", "description"}),
+    "profile_delete": frozenset({"name"}),
+    "profile_save_current": frozenset({"name"}),
+    "stingray_pin": frozenset({"ssid"}),
+    "stingray_unpin": frozenset({"ssid"}),
+    "stingray_guard_set": frozenset({"enabled", "autodisconnect"}),
+    "killswitch_set": frozenset({"enabled"}),
+    "killswitch_log_setup": frozenset({"passphrase"}),
+    "killswitch_log_unlock": frozenset({"passphrase"}),
+    "network_kill_set": frozenset({"killed"}),
+    "update_check": frozenset({"channel"}),
+    "update_set_channel": frozenset({"channel"}),
+    "update_verify_artifact": frozenset({"path", "sha256"}),
+}
+
+
+def _sanitize_data(value, params, depth=0):
+    """Make module output safe to return: JSON-safe types only, finite
+    numbers, control-char-free strings, secret param values redacted,
+    bounded depth/width. A buggy or compromised module must not echo a
+    passphrase back, forge GUI/journal lines, or blow up the reply."""
+    if depth > 12:
+        return None
+    if isinstance(value, dict):
+        out = {}
+        for key, item in list(value.items())[:512]:
+            out[_clean_text(key, 128)] = _sanitize_data(
+                item, params, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_data(v, params, depth + 1)
+                for v in list(value)[:2048]]
+    if isinstance(value, str):
+        return _redact(value[:8192], params, limit=8192)
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return value if abs(value) < 2 ** 63 else str(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return _clean_text(value, 512)
+
+
+def _is_emergency(action: str, params: dict) -> bool:
+    return action in EMERGENCY_ACTIONS or (
+        action == "network_kill_set" and params.get("killed") is True)
 
 
 def handle_request(request) -> dict:
     """Validate and dispatch one decoded JSON request. Pure; unit-tested."""
     if not isinstance(request, dict):
         return {"ok": False, "error": "request must be a JSON object"}
+    if set(request) - {"action", "params"}:
+        return {"ok": False, "error": "unknown request field"}
     action = request.get("action")
     if not isinstance(action, str) or action not in ACTIONS:
         return {"ok": False, "error": "unknown action"}
@@ -1169,16 +1679,49 @@ def handle_request(request) -> dict:
         params = {}
     if not isinstance(params, dict):
         return {"ok": False, "error": "params must be a JSON object"}
+    unknown = set(params) - PARAM_ALLOWLIST.get(action, _NO_PARAMS)
+    if unknown:
+        return {"ok": False,
+                "error": "unknown parameter: "
+                         + _clean_text(sorted(map(str, unknown))[0], 64)}
+    emergency = _is_emergency(action, params)
+    # Secret-attempt budget is spent atomically in _secret_budget()
+    # at delegation time (after validation, before execution).
+    if not emergency and action not in READONLY_ACTIONS \
+            and not MUTATION_LIMITER.allow():
+        log(f"{action}: mutation rate limited")
+        return {"ok": False,
+                "error": "too many requests; try again later"}
     try:
-        data = ACTIONS[action](params)
+        if emergency:
+            with EMERGENCY_LOCK:
+                data = ACTIONS[action](params)
+        elif action in READONLY_ACTIONS:
+            data = ACTIONS[action](params)
+        elif action == "killswitch_restore":
+            # Serialize against panic as well as other mutations.
+            with MUTATION_LOCK, EMERGENCY_LOCK:
+                data = ACTIONS[action](params)
+        else:
+            with MUTATION_LOCK:
+                data = ACTIONS[action](params)
     except ActionError as exc:
-        log(f"{action}: rejected: {exc}")
-        return {"ok": False, "error": str(exc)}
+        log(f"{action}: rejected: {_redact(exc, params)}")
+        return {"ok": False, "error": _redact(exc, params)}
     except Exception as exc:  # never leak internals to the caller
-        log(f"{action}: internal error {exc!r}")
+        log(f"{action}: internal error {type(exc).__name__}")
+        return {"ok": False, "error": "internal error"}
+    data = _sanitize_data(
+        data if isinstance(data, dict) else {"result": data}, params)
+    try:
+        if len(json.dumps(data, allow_nan=False).encode("utf-8")) \
+                > MAX_RESPONSE_BYTES:
+            log(f"{action}: response too large")
+            return {"ok": False, "error": "response too large"}
+    except (TypeError, ValueError, RecursionError):
         return {"ok": False, "error": "internal error"}
     log(f"{action}: ok")
-    return {"ok": True, "data": data if isinstance(data, dict) else {"result": data}}
+    return {"ok": True, "data": data}
 
 
 # --------------------------------------------------------------------------
@@ -1195,34 +1738,72 @@ def peer_uid(conn: socket.socket) -> int | None:
         return None
 
 
+def _loads_strict(text: str):
+    """JSON with no NaN/Infinity, no non-finite floats (1e999), and no
+    duplicate object keys (last-wins smuggling)."""
+    def _pairs(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate key")
+            obj[key] = value
+        return obj
+
+    def _float(raw):
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("non-finite number")
+        return value
+
+    def _constant(raw):
+        raise ValueError("non-JSON constant")
+
+    return json.loads(text, object_pairs_hook=_pairs,
+                      parse_float=_float, parse_constant=_constant)
+
+
 def serve_client(conn: socket.socket, allowed_uids) -> None:
     try:
+        conn.settimeout(30)
         uid = peer_uid(conn)
         if uid is None or uid not in allowed_uids:
             log(f"rejected connection from uid={uid}")
             conn.sendall(b'{"ok": false, "error": "forbidden"}\n')
             return
-        conn.settimeout(120)
+        deadline = time.monotonic() + 300
+        requests = 0
         buf = b""
-        while True:
+        while time.monotonic() < deadline and requests < 256:
             chunk = conn.recv(65536)
             if not chunk:
                 return
             buf += chunk
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
+                requests += 1  # empty/oversize lines count too
+                if requests > 256:
+                    return
                 if len(line) > MAX_LINE:
                     response = {"ok": False, "error": "request too large"}
                 elif not line.strip():
                     continue
                 else:
                     try:
-                        request = json.loads(line.decode("utf-8"))
-                    except (ValueError, UnicodeDecodeError):
+                        request = _loads_strict(line.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError,
+                            RecursionError):
                         response = {"ok": False, "error": "invalid JSON"}
                     else:
                         response = handle_request(request)
-                conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
+                try:
+                    payload = (json.dumps(response, allow_nan=False)
+                               + "\n").encode("utf-8")
+                    if len(payload) > MAX_RESPONSE_BYTES + 1024:
+                        payload = (b'{"ok": false, "error": '
+                                   b'"response too large"}\n')
+                except (TypeError, ValueError, RecursionError):
+                    payload = b'{"ok": false, "error": "internal error"}\n'
+                conn.sendall(payload)
             if len(buf) > MAX_LINE:
                 conn.sendall(b'{"ok": false, "error": "request too large"}\n')
                 return
@@ -1235,16 +1816,54 @@ def serve_client(conn: socket.socket, allowed_uids) -> None:
             pass
 
 
+_UNSAFE_SOCKET_DIRS = frozenset({
+    "/", "/tmp", "/var/tmp", "/etc", "/usr", "/var", "/home", "/run",
+    "/dev", "/proc", "/sys", "/root"})
+
+
 def make_server(socket_path: str) -> socket.socket:
+    if not os.path.isabs(socket_path):
+        raise OSError(f"socket path must be absolute: {socket_path}")
+    socket_path = os.path.normpath(socket_path)
     directory = os.path.dirname(socket_path)
+    if directory in _UNSAFE_SOCKET_DIRS:
+        # make_server chowns/chmods the directory 0710: pointing it at
+        # a shared system dir would break the whole machine.
+        raise OSError(f"refusing socket in system directory: {directory}")
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        if os.path.islink(directory):
+            raise OSError(f"socket directory is a symlink: {directory}")
+        os.makedirs(directory, mode=0o710, exist_ok=True)
+        st = os.lstat(directory)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"unsafe socket directory: {directory}")
+        if os.geteuid() == 0 and st.st_uid != 0:
+            raise OSError(
+                f"socket directory not root-owned: {directory}")
+        # Only root + the amnesia group may traverse to the socket.
+        try:
+            gid = grp.getgrnam("amnesia").gr_gid
+        except KeyError:
+            gid = 0
+        try:
+            os.chown(directory, os.geteuid(), gid)
+        except OSError:
+            pass  # non-root test runs; mode below still applies
+        os.chmod(directory, 0o710)
     try:
+        st = os.lstat(socket_path)
+        if not stat.S_ISSOCK(st.st_mode) \
+                or st.st_uid != os.geteuid():
+            raise OSError(f"refusing to unlink non-socket: {socket_path}")
         os.unlink(socket_path)
     except FileNotFoundError:
         pass
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(socket_path)
+    old_umask = os.umask(0o117)  # socket is 0660 from birth, no race
+    try:
+        server.bind(socket_path)
+    finally:
+        os.umask(old_umask)
     try:
         gid = grp.getgrnam("amnesia").gr_gid
     except KeyError:
@@ -1261,11 +1880,21 @@ def make_server(socket_path: str) -> socket.socket:
 def serve(socket_path: str = SOCKET_PATH, allowed_uids=ALLOWED_UIDS) -> None:
     server = make_server(socket_path)
     log(f"listening on {socket_path} (version {VERSION})")
+    slots = threading.BoundedSemaphore(32)
     while True:
         conn, _ = server.accept()
-        thread = threading.Thread(target=serve_client,
-                                  args=(conn, allowed_uids), daemon=True)
-        thread.start()
+        if not slots.acquire(blocking=False):
+            log("rejected connection: too many clients")
+            conn.close()
+            continue
+
+        def _serve(c=conn):
+            try:
+                serve_client(c, allowed_uids)
+            finally:
+                slots.release()
+
+        threading.Thread(target=_serve, daemon=True).start()
 
 
 def main(argv=None) -> int:

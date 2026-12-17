@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux firewall loader / validator (Agent 18).
 #
 #   marock-firewall.sh --check     render + structural lint + nft -c

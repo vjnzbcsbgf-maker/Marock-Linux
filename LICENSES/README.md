@@ -8,7 +8,7 @@ license texts and per-file notices govern.
 | Component | License | Notes |
 |---|---|---|
 | Marock Linux own code (this repository: scripts, configs, docs, boot/initramfs/firewall additions) | **GPL-3.0-or-later** | Chosen for compatibility with the Tails codebase it derives from. See `MAROCK-LICENSE.md`. |
-| Tails source code (upstream base, 7.19) | **GPL-3.0-or-later** ("GNU/GPL version 3 or above"), © Tails developers | Exceptions are documented upstream per file. Source: https://gitlab.tails.net/tails/tails.git |
+| Tails source code (upstream base, 7.19.1) | **GPL-3.0-or-later** ("GNU/GPL version 3 or above"), © Tails developers | Exceptions are documented upstream per file. Source: https://gitlab.tails.net/tails/tails.git |
 | Debian packages included in the image | Each package's own license (mostly GPL/LGPL/MIT/BSD/Apache variants) | Most are taken unmodified from Debian; the authoritative notices are `/usr/share/doc/<pkg>/copyright` inside the image and must be preserved. |
 | Non-free firmware blobs | Vendor licenses, redistributed as-is | Inherited from Tails/Debian to support hardware (incl. target Lenovo). Not Marock code; no source available; listed in `THIRD-PARTY.md`. |
 | Tor Browser / Tor client | Their upstream licenses (MPL-2.0 / BSD-style) | Shipped unmodified; notices preserved in-image. |
@@ -24,7 +24,7 @@ closed-source firmware is included, and "Tails" is a Tor Project trademark.
 1. **Corresponding source for everything Marock modifies or adds**: this
    repository at the exact commit used for the image, including build
    scripts (`build/`), so recipients can rebuild the transformation.
-2. **Upstream source pointers, pinned**: Tails 7.19 git tag/commit and the
+2. **Upstream source pointers, pinned**: Tails 7.19.1 git tag/commit and the
    Debian snapshot timestamp for the included packages (the same mechanism
    Tails itself uses: Tails-specific source in its git repos, Debian package
    source in its APT snapshot). Pin values live in the release manifest
@@ -49,10 +49,14 @@ closed-source firmware is included, and "Tails" is a Tor Project trademark.
 7. **Attribution without endorsement**: credit Tails/Debian/Tor as in
    `ATTRIBUTION.md`; do not use their logos/names as Marock branding.
 
+Selling Marock as a product: see `docs/product/licensing.md`
+(compliance checklist, firmware commercial-redistribution risk,
+trademark rules, draft source offer).
+
 ## Files here
 
 - `MAROCK-LICENSE.md` — license grant for Marock's own code.
 - `ATTRIBUTION.md` — required credits and trademark rules.
 - `THIRD-PARTY.md` — inventory of inherited components and where their
-  notices live; to be completed from the extracted 7.19 image manifest.
+  notices live; to be completed from the extracted 7.19.1 image manifest.
 - `SOURCE-OFFER.md` — template written offer shipped with binaries.

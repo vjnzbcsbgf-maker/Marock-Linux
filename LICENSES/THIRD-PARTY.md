@@ -1,17 +1,223 @@
 # Third-party components (inherited, unmodified unless noted)
 
-Status: inventory skeleton. Before any release, complete it from the
-extracted Tails 7.19 image: `packages.manifest.tsv`
-(rootfs/config/reproducibility.md) + `/usr/share/doc/*/copyright` scan,
-and record firmware packages explicitly. Do not ship with this note
-unresolved.
+Status: **completed from the real image** on 2026-12-17 (agent 64/80).
+This replaces the previous inventory skeleton. It is project
+documentation, not legal advice; the per-package copyright files inside
+the image govern.
 
-| Component | Origin | License | Modified by Marock? |
+## How this inventory was produced (reproducible)
+
+Source image: the signature-verified upstream ISO pinned in
+`build/config.env`:
+
+- `tails-amd64-7.19.1.iso`, SHA-256
+  `26722e1b1505997e10a661834f3c7d9c26b9da2970abae4fc27f6b97f2b29c0e`
+  (recomputed locally, matches the pin).
+- `/live/filesystem.packages` extracted from the ISO: **1,868 packages**
+  (`name<TAB>version`), file SHA-256
+  `ce24ee3250ee6818e97353615bcbb0c0d6cd7b96ad805686e1bb47162eba385b`.
+  This is the authoritative package manifest; publish it (or its hash)
+  with every Marock release as `packages.manifest.tsv`.
+- `/live/filesystem.squashfs` extracted; from it:
+  `usr/share/doc/*/copyright` (**1,842 copyright files**),
+  `var/lib/dpkg/status` (1,868 `Package:` stanzas — agrees with the
+  manifest), and `etc/os-release`.
+- Upstream pins from that `os-release`: Tails **7.19.1**,
+  `TAILS_GIT_TAG=7.19.1`,
+  `TAILS_GIT_COMMIT=3bbd4d2c0b80354c1022caaabf7d7a096eb5438c`,
+  `TAILS_SOURCE_DATE_EPOCH=1797504559`.
+
+Regeneration on any future base bump: repeat the extraction above,
+diff `filesystem.packages` against the previous release, and update
+§2–§4. Never copy versions from memory or from the previous base.
+
+Known inventory gaps (honest, do not paper over):
+
+- 26 manifest packages have no `usr/share/doc/<pkg>/copyright` of their
+  own (e.g. `libgcc-s1`, `libstdc++6`, `cpp-14`, `parted`,
+  `grub-efi-amd64-unsigned`, `linux-image-amd64` metapackage): their
+  notices live in a sibling/source package's copyright file. A release
+  build assertion must confirm each resolves to an in-image notice.
+- 166 copyright files have no DEP-5 `License:` field (old-style free
+  text, e.g. `tor`, `amd64-microcode`, `intel-microcode`); they were
+  read manually for the components in §2/§4 but not machine-classified.
+- Non-dpkg components (§3) are not in `filesystem.packages` at all.
+
+## 1. Marock delta over upstream: empty at package level
+
+`rootfs/config/packages.delta.yaml` allows two conditional additions
+(`cryptsetup-bin`, `nftables`, only if absent upstream). The 7.19.1
+manifest proves both are **already present upstream**
+(`cryptsetup-bin 2:2.7.5-2`, `nftables 1.1.3-1`), so the resolved
+delta is: **0 additions, 0 removals, 0 version changes**. Marock adds
+its own files (apps overlay, wizard, configs — GPL-3.0-or-later, see
+`MAROCK-LICENSE.md`) and copies some upstream binaries unmodified into
+the initrd (cryptsetup + linked libraries, dm-crypt/kernel modules);
+those copies are redistributions of the packages below and their
+corresponding source is owed via the Debian snapshot/source offer.
+
+## 2. Key inherited components (exact versions from the manifest)
+
+| Component | Package / version in Tails 7.19.1 | License (from in-image copyright) | Modified by Marock? |
 |---|---|---|---|
-| Tails system (Greeter, persistence, Tor enforcement, live config) | Tails 7.19 | GPL-3.0-or-later | Config/boot additions only, recorded in this repo |
-| Debian userland packages | Debian snapshot pinned per release | Per-package (see in-image copyright files) | No (delta: rootfs/config/packages.delta.yaml) |
-| Linux kernel 6.12.121 | Via Tails/Debian | GPL-2.0-only (with syscall exception) | No |
-| Tor client 0.4.9.18 | Via Tails | BSD-3-Clause | No |
-| Tor Browser 16.0.4 | Via Tails | MPL-2.0 and components | No |
-| Non-free firmware blobs (Wi-Fi/GPU/etc., incl. Lenovo target) | Via Tails/Debian non-free-firmware | Vendor licenses, binary-only | No; redistributed as-is, no source |
-| Conditional additions (cryptsetup-bin, nftables) | Same Debian snapshot | GPL-2.0 / GPL-2.0-or-later respectively (verify from copyright file at build) | No, only if absent upstream |
+| Tails system (Greeter, persistence, Tor enforcement, live config) | Tails 7.19.1, git `3bbd4d2c…` | GPL-3.0-or-later | Config/boot additions + one desktop-entry override only, recorded in this repo |
+| Debian userland | 1,868 packages total, Debian 13 (trixie) snapshot via Tails | Per-package; see §5 | No |
+| Linux kernel | `linux-image-6.12.122+deb13-amd64 6.12.122-1` | GPL-2.0-only with syscall exception (copyright also lists BSD-2-clause/LGPL-2.1/Unicode-data/Xen-interface parts) | No (modules extracted unmodified into initrd) |
+| Tor client | `tor 0.4.9.18-1~d13.trixie+1` (+ `tor-geoipdb` same) | BSD-3-Clause (old-style copyright, read manually) | Config snippet only |
+| Tor Browser | Non-dpkg, `/usr/local/lib/tor-browser` (§3) | MPL-2.0 and components | No |
+| cryptsetup | `cryptsetup-bin 2:2.7.5-2` | GPL-2.0-or-later family (copyright lists GPL-2+, GPL-3+, LGPL-2.1+ ± OpenSSL exception, Apache-2.0, CC0…) | No; binary+libs also bundled into initrd |
+| nftables | `nftables 1.1.3-1` | GPL-2.0 / GPL-2.0-or-later (CC-BY-SA-4.0 docs) | No; Marock rules layered on top |
+| GRUB (signed) | `grub-efi-amd64-signed 1+2.12+9+deb13u4` | GPL-2 / GPL-2+ | Config generated by Marock scripts |
+| shim (signed) | `shim-signed:amd64 1.51~1+deb13u1+16.1-2~deb13u1` | BSD-2-Clause | No |
+| systemd | `systemd 257.13-1~deb13u1` | LGPL-2.1+ / GPL-2+ / Expat / CC0 parts | Units added, upstream unmodified |
+| GNOME Shell | `gnome-shell 48.7-0+deb13u2` | GPL-2+ / LGPL-2+ / LGPL-2.1 | dconf defaults + Marock folder/apps |
+| AppArmor | `apparmor 4.1.0-1tails2` (Tails-patched build) | GPL-2.0 / LGPL-2.1+ / BSD-3-clause parts | Profile added for marock-agentd |
+| USBGuard | `usbguard 1.1.3+ds-3` | GPL-2.0-or-later (GPL-3+ parts) | Example rules only, upstream policy kept |
+| NetworkManager | `network-manager 1.52.1-1` | GPL-2+ / LGPL-2.1+ (GFDL docs) | Config additions (MAC randomization/PMF) |
+| OpenSSL | `openssl 3.5.10-1~deb13u1` | Apache-2.0 (Artistic/GPL-1+ legacy parts) | No (also used to verify update manifests) |
+| GnuPG | `gnupg 2.4.7-21+deb13u1` | GPL-3+ / LGPL-3+ / GPL-2+ parts | No |
+| Python | `python3 3.13.5-1` | PSF license (old-style copyright) | No (Marock daemon/apps run on it) |
+| LibreOffice | `libreoffice-core 4:26.8.3.1-0+deb13u1` | MPL-2.0 / LGPL family | No |
+| Electrum | `electrum 4.8.4+dfsg-1~bpo13+1` | GPL-3.0-or-later / LGPL family (BSD/Expat/PSF parts) | No |
+| OnionShare | `onionshare 2.6.3-1+deb13u2` | GPL-3.0 / GPL-3.0+ (Expat/CC0 parts) | No |
+
+Tails-patched package builds present in the manifest (source is the
+Tails git tree / Tails APT repo, not stock Debian — the source offer
+must cover these): `apparmor`, `apparmor-profiles`, `libapparmor1`
+(`4.1.0-1tails2`); `flatpak`, `libflatpak0`
+(`1.16.6-1~deb13u4tails1`); `gnome-software`,
+`gnome-software-common`, `gnome-software-plugin-flatpak`
+(`51.1-1~bpo13+0tails1`).
+
+## 3. Non-dpkg components (not in `filesystem.packages`)
+
+- **Tor Browser** at `/usr/local/lib/tor-browser`, shipped by Tails
+  outside dpkg. Its `application.ini` reports the Firefox base
+  `Version=153.9.0`, `BuildID=20261207140000`,
+  `SourceStamp=a2bc39eae8c51682d01c390fee3991c097e76e17`
+  (https://gitlab.torproject.org/tpo/applications/tor-browser).
+  153.9.0 is the Gecko/Firefox version, **not** a Tor Browser marketing
+  version — do not quote it as one. License: MPL-2.0 and components;
+  notices inside the Tor Browser tree must be preserved.
+- **Tails' own scripts/config** throughout the squashfs (live-config
+  hooks, Greeter, persistence backend): GPL-3.0-or-later, source =
+  Tails git commit above.
+- Marock's overlay files are Marock code, not third-party; they are
+  inventoried by the SBOM (`build/scripts/make-sbom.py`), not here.
+
+## 4. Firmware & microcode — enumerated, with license flags
+
+25 firmware/microcode packages are in the manifest. All are inherited
+unmodified; Marock adds none. **This is the commercial-redistribution
+risk area** (`docs/product/licensing.md` §5): most blobs permit binary
+redistribution with notices, several add conditions, and none of the
+vendor texts sampled contains an explicit non-commercial clause — but
+that is a sampled reading, not a legal clearance. Flags:
+
+- ⚠️ **Use-only-with-vendor-hardware clauses** exist in the shared
+  linux-firmware license set (11 occurrences of "only/solely in
+  conjunction with …" in the copyright file), e.g.
+  `binary-redist-Qualcomm-Atheros`: redistribution "for use solely in
+  conjunction with a Qualcomm Atheros, Inc. chipset";
+  `binary-redist-EULA-Intel-Pro-Wireless`: "licensed for use only in
+  conjunction with Intel component products", with separate OEM/IHV/ISV
+  vs end-user terms. Selling a preloaded USB for use on arbitrary
+  hardware needs a lawyer's reading of these before first sale.
+- ⚠️ **Restrictive/EULA-named licenses** in the set:
+  `binary-redist-AMD-restrictive`, `binary-redist-AMD-restrictive-2`,
+  `binary-redist-Realtek-restrictive`,
+  `binary-redist-EULA-Hauppuage`,
+  `binary-redist-EULA-Intel-Pro-Wireless`. Sampled terms: binary-only,
+  unmodified, reproduce notices, no reverse engineering, no vendor
+  endorsement. The Lenovo target's likely blobs fall here or in the
+  permissive set: Realtek RTL8821CE (`firmware-realtek`),
+  Qualcomm QCA9377 (`firmware-atheros`), AMD Vega 10/Picasso
+  (`firmware-amd-graphics`, `amd64-microcode`).
+- ⚠️ **Shared copyright file**: 17 of the packages below ship the
+  identical 458,444-byte linux-firmware copyright (SHA-256 prefix
+  `cf4b1337f9a3`) listing **102 license names, 77 of them
+  `binary-redist-*` vendor licenses** for the whole linux-firmware
+  tree — not only the blobs each package actually installs. The
+  copyright file does not map every shipped blob to its license in a
+  machine-readable `Files:` stanza, so a per-blob clearance requires
+  the linux-firmware `WHENCE` file matched against the installed
+  `/usr/lib/firmware` listing. **Open gate before selling.**
+- ✅ **Free-license firmware** (no vendor restriction):
+  `firmware-ath9k-htc` (BSD/GPL), `firmware-carl9170` (GPL/ISC/BSD),
+  `firmware-zd1211` (GPL-2+), `firmware-linux-free`
+  (GPL/MPL/CC0), `wireless-regdb` (ISC).
+- Microcode: `amd64-microcode` — AMD license: free binary
+  redistribution with notices, no reverse engineering, no AMD
+  endorsement, third-party-tech caveat. `intel-microcode` — BSD-style
+  binary redistribution without modification, no Intel endorsement, no
+  reverse engineering. `firmware-sof-signed` — Intel/NXP SOF Firmware
+  Release Licence (signed DSP firmware, binary-only).
+
+| Package | Version | License class / flag |
+|---|---|---|
+| amd64-microcode | 3.20250311.1 | ⚠️ AMD binary-redist, no-RE, no endorsement |
+| firmware-amd-graphics | 20261019-1 | ⚠️ linux-firmware shared set (102 licenses) |
+| firmware-ath9k-htc | 1.4.0-110-ge888634+dfsg1-0.4 | ✅ BSD/GPL free firmware |
+| firmware-atheros | 20261019-1 | ⚠️ shared set; Qualcomm use-with-chipset clause |
+| firmware-brcm80211 | 20261019-1 | ⚠️ shared set (Broadcom/Cypress terms) |
+| firmware-carl9170 | 1.9.9-690-gc6e7ab0-0.3 | ✅ GPL/ISC/BSD free firmware |
+| firmware-cirrus | 20261019-1 | ⚠️ shared set |
+| firmware-intel-graphics | 20261019-1 | ⚠️ shared set |
+| firmware-intel-misc | 20261019-1 | ⚠️ shared set |
+| firmware-intel-sound | 20261019-1 | ⚠️ shared set |
+| firmware-ipw2x00 | 20261019-1 | ⚠️ shared set; Intel Pro/Wireless EULA |
+| firmware-iwlwifi | 20261019-1 | ⚠️ shared set (Intel terms) |
+| firmware-libertas | 20261019-1 | ⚠️ shared set (Marvell terms) |
+| firmware-linux | 20261019-1 | ⚠️ metapackage over shared set |
+| firmware-linux-free | 20241210-3 | ✅ GPL/MPL/CC0 |
+| firmware-linux-nonfree | 20261019-1 | ⚠️ metapackage over shared set |
+| firmware-mediatek | 20261019-1 | ⚠️ shared set (MediaTek/Ralink terms) |
+| firmware-misc-nonfree | 20261019-1 | ⚠️ shared set |
+| firmware-nvidia-graphics | 20261019-1 | ⚠️ shared set (NVIDIA terms) |
+| firmware-realtek | 20261019-1 | ⚠️ shared set; Realtek restrictive+permissive |
+| firmware-sof-signed | 2026.09.2-1 | ⚠️ Intel/NXP SOF release licence, signed |
+| firmware-ti-connectivity | 20261019-1 | ⚠️ shared set (TI terms) |
+| firmware-zd1211 | 1:1.5-13 | ✅ GPL-2+ |
+| intel-microcode | 3.20260925.1~deb13u1 | ⚠️ Intel binary-redist, unmodified, no-RE |
+| wireless-regdb | 2026.09.03-1~deb13u1 | ✅ ISC |
+
+Versions are quoted exactly as the manifest states them (including
+the 2026-dated linux-firmware snapshot), not normalized.
+
+## 5. License landscape of the whole image (machine scan)
+
+`License:` fields across the 1,842 copyright files (counts are
+copyright *stanzas*, not packages — one package contributes many):
+GPL family dominates (GPL-2+ 3,402; GPL-2 1,498; GPL-3+ 1,036;
+LGPL-2+ 2,453; LGPL-2.1+ 2,014; LGPL-3+ 545), then BSD-3-clause
+(2,049 + 244), Expat/MIT (1,447 + 421), Apache-2.0 (602), MPL-2.0
+(271), CC0-1.0 (520), public-domain (318), ISC (315), Artistic
+variants, GFDL, CC-BY-SA — plus the firmware `binary-redist-*` set
+(`binary-redist-Qualcomm-Atheros` alone: 306 stanzas;
+`binary-redist-Intel`: 136). A text search for explicit
+non-commercial prohibitions across all copyright files found only
+benign mentions (e.g. "free for commercial and non-commercial use" in
+SSLeay-derived text); no package was found whose copyright plainly
+forbids commercial redistribution — with the firmware caveats in §4
+(use-with-hardware and EULA terms are restrictions of a different
+kind and still need review).
+
+## 6. What a release must do with this inventory
+
+1. Publish `packages.manifest.tsv` (the `filesystem.packages` content)
+   + its SHA-256 with the image; record Tails git commit and Debian
+   snapshot in the release manifest.
+2. Preserve every in-image `/usr/share/doc/*/copyright` and
+   `/usr/share/common-licenses/` file unmodified; build-assert their
+   presence, including resolution for the 26 packages in the gaps note.
+3. Complete the source offer (`SOURCE-OFFER.md`) with the pins in the
+   header of this file; Tails-patched packages (§2) come from Tails
+   sources, the rest from the Debian snapshot.
+4. Before any sale: per-blob firmware clearance via linux-firmware
+   `WHENCE` vs installed blobs, lawyer review of the §4 flags, and
+   drop/replace or get permission for anything that forbids the
+   intended commercial distribution. Until then: free experimental
+   distribution only, firmware unmodified, notices intact, never imply
+   firmware source exists.
+5. On every Tails base bump, regenerate this file by the procedure in
+   the header and diff — versions, firmware set and flags all move.

@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Perfiles
+Name[en]=Marock Profiles
+GenericName=Perfiles de seguridad
 Comment=Multiperfil de seguridad: Normal, Blindado, Lockdown, Anti-ISP y personalizados
+Comment[en]=Security multi-profile: Normal, Armored, Lockdown, Anti-ISP and custom
 Exec=marock-profiles
-Icon=preferences-system-privacy
+Icon=marock-profiles
 Terminal=false
+StartupNotify=true
+StartupWMClass=marock-profiles
 Categories=System;Security;
 Keywords=marock;perfiles;privacidad;seguridad;lockdown;anti-isp;

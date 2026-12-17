@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Tests for Marock app backends (privacy/duress/appnet/encryption).
 
 Stdlib unittest, injected runners, temp dirs. No root, no hardware,
@@ -106,7 +108,9 @@ class PrivacyTests(unittest.TestCase):
                               modprobe_dir=self.modprobe_dir,
                               proc_modules=self.proc_modules,
                               which=lambda _: "/usr/bin/x")
-        self.assertFalse(state["camera"]["enabled"])
+        # Module still loaded = camera usable now, blacklist pending.
+        self.assertTrue(state["camera"]["enabled"])
+        self.assertTrue(state["camera"]["blacklisted"])
         self.assertTrue(state["mic"]["capture_muted"])
         self.assertFalse(state["mic"]["enabled"])
 
@@ -143,7 +147,7 @@ class AntiTrackingTests(unittest.TestCase):
         runner = FakeRunner()
         result = privacy.gps_set(True, runner=runner,
                                  dconf_dir=self.dconf_dir,
-                                 which=lambda _: None)
+                                 which=lambda _: "/usr/bin/x")
         self.assertTrue(result["ok"], result)
         self.assertFalse(os.path.exists(conf))
         self.assertIn(["systemctl", "unmask", "geoclue.service"],
@@ -196,6 +200,36 @@ class AntiTrackingTests(unittest.TestCase):
         self.assertEqual(status["hostname"], "amnesia")
         self.assertEqual(status["timezone"], "Etc/UTC")
 
+    def test_non_bool_enabled_rejected(self):
+        for fn in (privacy.camera_set, privacy.mic_set,
+                   privacy.gps_set, privacy.bluetooth_set):
+            with self.assertRaises(ValueError):
+                fn("false", runner=FakeRunner(),
+                   **({"modprobe_dir": self.modprobe_dir,
+                       "proc_modules": self.proc_modules}
+                      if fn in (privacy.camera_set, privacy.mic_set)
+                      else {}))
+
+    def test_mic_off_mutes_all_pactl_sources(self):
+        runner = FakeRunner({("pactl", "list"): (
+            0, "1\talsa_input.pci\tmodule\n2\talsa_input.usb\tmodule\n",
+            "")})
+        result = privacy.mic_set(
+            False, runner=runner, modprobe_dir=self.modprobe_dir,
+            proc_modules=self.proc_modules, which=lambda _: "/usr/bin/x")
+        self.assertTrue(result["ok"], result)
+        cmds = runner.commands()
+        self.assertIn(["pactl", "set-source-mute", "1", "1"], cmds)
+        self.assertIn(["pactl", "set-source-mute", "2", "1"], cmds)
+
+    def test_bluetooth_on_reports_module_failure(self):
+        runner = FakeRunner({("modprobe",): (1, "", "not found")})
+        result = privacy.bluetooth_set(
+            True, runner=runner, which=lambda _: "/usr/bin/x")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("module" in e for e in result["errors"]))
+
+
 class DuressTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -206,13 +240,13 @@ class DuressTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_setup_hashes_and_mode_0600(self):
-        result = duress.setup("123456", config_path=self.config,
+        result = duress.setup("7391-marock-x", config_path=self.config,
                               persistence_dir=self.no_persist)
         self.assertTrue(result["ok"], result)
         self.assertEqual(stat.S_IMODE(os.stat(self.config).st_mode), 0o600)
         with open(self.config) as fh:
             cfg = json.load(fh)
-        self.assertNotIn("123456", json.dumps(cfg))
+        self.assertNotIn("7391-marock-x", json.dumps(cfg))
         self.assertEqual(cfg["iterations"], 600_000)
         self.assertFalse(cfg["erase_persistence"])
 
@@ -262,7 +296,9 @@ class DuressTests(unittest.TestCase):
             ("blkid", "-t"): (0, "/dev/sdb4\n", ""),
             ("blkid", "-o", "export"): (
                 0, "DEVNAME=/dev/sdb4\nTYPE=crypto_LUKS\n"
-                   "LABEL=marock-persistence\n", ""),
+                   "LABEL=marock-persistence\n"
+                   "PARTLABEL=MAROCK-PERSIST\n"
+                   "PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n", ""),
         })
         result = duress.trigger("correct-pin", runner=runner,
                                 config_path=self.config,
@@ -369,23 +405,63 @@ class EncryptionTests(unittest.TestCase):
             ("blkid", "-t", "LABEL=marock-boot"): (0, "/dev/sdb3\n", ""),
             ("blkid", "-t", "LABEL=MAROCK-BOOT"): (2, "", ""),
             ("blkid", "-o", "export"): (
-                0, "TYPE=%s\nLABEL=%s\n" % (fstype, label), ""),
+                0, "TYPE=%s\nLABEL=%s\nPARTLABEL=MAROCK-BOOT\n"
+                   "PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n"
+                   % (fstype, label), ""),
         })
 
     def test_change_password_uses_keyfiles_not_argv(self):
-        runner = self._boot_runner()
+        # BOOT has PBKDF2 (GRUB) + Argon2id slots with the same
+        # passphrase; both must change, KDF preserved per slot.
+        dump = json.dumps({"keyslots": {
+            "0": {"kdf": {"type": "pbkdf2", "hash": "sha512",
+                          "iterations": 1000000}},
+            "1": {"kdf": {"type": "argon2id", "time": 4,
+                          "memory": 524288, "cpus": 4}}}})
+        changed = {}
+
+        def runner(cmd, input_bytes=None):
+            joined = " ".join(cmd)
+            if cmd[0] == "blkid" and "LABEL=marock-boot" in joined:
+                return 0, "/dev/sdb3\n", ""
+            if cmd[0] == "blkid" and "-t" in cmd:
+                return 2, "", ""
+            if cmd[0] == "blkid":
+                return 0, ("TYPE=crypto_LUKS\nLABEL=marock-boot\n"
+                           "PARTLABEL=MAROCK-BOOT\n"
+                           "PARTUUID=aaaaaaaa-bbbb-cccc-dddd-"
+                           "eeeeeeeeeeee\n"), ""
+            if "luksDump" in cmd:
+                return 0, dump, ""
+            if "--test-passphrase" in cmd:
+                key = open(cmd[cmd.index("--key-file") + 1]).read()
+                if "--key-slot" in cmd:
+                    slot = cmd[cmd.index("--key-slot") + 1]
+                    want = "New-Passphrase-456!" if slot in changed \
+                        else "old-passphrase-123"
+                    return (0, "", "") if key == want else (2, "", "no")
+                if key == "New-Passphrase-456!":
+                    return (0, "", "") if changed else (2, "", "no")
+                return (0, "", "") if len(changed) < 2 else (2, "", "no")
+            if "luksChangeKey" in cmd:
+                changed[cmd[cmd.index("--key-slot") + 1]] = cmd
+                return 0, "", ""
+            return 0, "", ""
+
+        calls = []
+        def recording(cmd, input_bytes=None):
+            calls.append(cmd)
+            return runner(cmd, input_bytes)
         result = encryption.change_boot_password(
-            "old-passphrase-123", "New-Passphrase-456!", runner=runner)
+            "old-passphrase-123", "New-Passphrase-456!",
+            runner=recording)
         self.assertTrue(result["ok"], result)
-        crypt = [c for c in runner.commands() if c[0] == "cryptsetup"]
-        self.assertEqual(len(crypt), 1)
-        self.assertEqual(crypt[0][:3],
-                         ["cryptsetup", "luksChangeKey", "--key-file"])
-        self.assertNotIn("old-passphrase-123", " ".join(crypt[0]))
-        self.assertNotIn("New-Passphrase-456!", " ".join(crypt[0]))
-        # Temp keyfiles were shredded/unlinked.
-        for path in (crypt[0][3], crypt[0][5]):
-            self.assertFalse(os.path.exists(path))
+        self.assertEqual(result["slots_changed"], ["0", "1"])
+        for cmd in calls:
+            self.assertNotIn("old-passphrase-123", " ".join(cmd))
+            self.assertNotIn("New-Passphrase-456!", " ".join(cmd))
+        self.assertIn("pbkdf2", changed["0"])
+        self.assertIn("argon2id", changed["1"])
 
     def test_refuses_non_marock_device(self):
         runner = self._boot_runner(label="someone-elses-luks")
@@ -447,15 +523,173 @@ class NetworkKillTests(unittest.TestCase):
         runner.calls.clear()
         result = privacy.network_kill_set(
             False, runner=runner, state_path=self.state,
-            sys_net=self.sys_net)
-        self.assertTrue(result["ok"])
+            sys_net=self.sys_net,
+            killswitch_triggered=os.path.join(self.tmp.name, "nope"))
+        self.assertTrue(result["ok"], result)
         cmds = [" ".join(c) for c in runner.commands()]
         self.assertIn("rfkill unblock wlan", cmds)
         self.assertIn("nmcli networking on", cmds)
         self.assertIn("ip link set dev enp3s0 up", cmds)
         self.assertFalse(privacy.network_kill_state(
             self.state, self.sys_net)["killed"])
+        trig = os.path.join(self.tmp.name, "killswitch.triggered")
+        open(trig, "w").close()
+        blocked = privacy.network_kill_set(
+            False, runner=FakeRunner(), state_path=self.state,
+            sys_net=self.sys_net, killswitch_triggered=trig)
+        self.assertFalse(blocked["ok"])
         with self.assertRaises(ValueError):
             privacy.network_kill_set("yes", runner=runner,
                                      state_path=self.state,
                                      sys_net=self.sys_net)
+
+
+class DuressSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = os.path.join(self.tmp.name, "duress.json")
+        self.no_persist = os.path.join(self.tmp.name, "absent")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_replace_requires_current_pin(self):
+        self.assertTrue(duress.setup(
+            "7391-marock-x", config_path=self.config,
+            persistence_dir=self.no_persist)["ok"])
+        # Attacker with socket access cannot replace / enable erase.
+        denied = duress.setup(
+            "attacker-pin-1", erase_persistence=True,
+            config_path=self.config, persistence_dir=self.no_persist)
+        self.assertFalse(denied["ok"])
+        self.assertFalse(duress.status(
+            config_path=self.config,
+            persistence_dir=self.no_persist)["erase_persistence"])
+        ok = duress.setup(
+            "new-pin-7391", config_path=self.config,
+            persistence_dir=self.no_persist,
+            current_pin="7391-marock-x")
+        self.assertTrue(ok["ok"], ok)
+
+    def test_weak_pin_refused(self):
+        for pin in ("123456", "111111", "password"):
+            self.assertFalse(duress.setup(
+                pin, config_path=self.config,
+                persistence_dir=self.no_persist)["ok"], pin)
+
+    def test_trigger_bad_types_no_crash(self):
+        duress.setup("7391-marock-x", config_path=self.config,
+                     persistence_dir=self.no_persist)
+        for pin in (None, 123456, ""):
+            out = duress.trigger(pin, config_path=self.config,
+                                 persistence_dir=self.no_persist)
+            self.assertFalse(out["triggered"])
+
+
+class AuditRegressionTests(unittest.TestCase):
+    """Symlink / type-confusion / guessing-oracle regressions."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = os.path.join(self.tmp.name, "duress.json")
+        self.no_persist = os.path.join(self.tmp.name, "absent")
+
+    def test_duress_erase_flag_must_be_bool(self):
+        # bool("false") is True: stringly flag must not enable erase.
+        out = duress.setup("7391-marock-x", erase_persistence="false",
+                           config_path=self.config,
+                           persistence_dir=self.no_persist)
+        self.assertFalse(out["ok"])
+        self.assertFalse(os.path.exists(self.config))
+
+    def test_duress_wrong_current_pin_counts_toward_lockout(self):
+        duress.setup("7391-marock-x", config_path=self.config,
+                     persistence_dir=self.no_persist)
+        out = duress.setup("attacker-pin-1",
+                           config_path=self.config,
+                           persistence_dir=self.no_persist,
+                           current_pin="wrong-guess-1")
+        self.assertFalse(out["ok"])
+        st = duress.status(config_path=self.config,
+                           persistence_dir=self.no_persist)
+        self.assertEqual(st["fail_count"], 1)
+
+    def test_duress_config_symlink_not_followed(self):
+        victim = os.path.join(self.tmp.name, "victim")
+        with open(victim, "w") as fh:
+            fh.write("precious\n")
+        os.symlink(victim, self.config)
+        out = duress.setup("7391-marock-x", config_path=self.config,
+                           persistence_dir=self.no_persist)
+        self.assertTrue(out["ok"], out)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "precious\n")
+        self.assertFalse(os.path.islink(self.config))
+
+    def test_duress_malformed_config_no_crash_no_trigger(self):
+        for bad in ({"salt": "zz", "hash": "0" * 64,
+                     "iterations": "abc"},
+                    {"salt": "a" * 32, "hash": "0" * 64,
+                     "iterations": 999999999},
+                    {"salt": "a" * 32, "hash": "0" * 64,
+                     "iterations": 600000,
+                     "erase_persistence": "yes"}):
+            with open(self.config, "w") as fh:
+                json.dump(bad, fh)
+            os.chmod(self.config, 0o600)
+            out = duress.trigger("7391-marock-x",
+                                 runner=FakeRunner(),
+                                 config_path=self.config,
+                                 persistence_dir=self.no_persist)
+            self.assertFalse(out["triggered"])
+
+    def test_privacy_blacklist_symlink_not_followed(self):
+        modprobe_dir = os.path.join(self.tmp.name, "modprobe.d")
+        os.makedirs(modprobe_dir)
+        victim = os.path.join(self.tmp.name, "victim")
+        with open(victim, "w") as fh:
+            fh.write("precious\n")
+        os.symlink(victim, os.path.join(modprobe_dir,
+                                        "marock-camera.conf"))
+        proc_modules = os.path.join(self.tmp.name, "modules")
+        open(proc_modules, "w").close()
+        result = privacy.camera_set(
+            False, runner=FakeRunner(), modprobe_dir=modprobe_dir,
+            proc_modules=proc_modules, which=lambda _: None)
+        self.assertTrue(result["ok"], result)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "precious\n")
+
+    def test_network_kill_state_symlink_not_followed(self):
+        sys_net = os.path.join(self.tmp.name, "net")
+        os.makedirs(os.path.join(sys_net, "eth0"))
+        state = os.path.join(self.tmp.name, "run", "network-killed")
+        os.makedirs(os.path.dirname(state))
+        victim = os.path.join(self.tmp.name, "victim")
+        with open(victim, "w") as fh:
+            fh.write("precious\n")
+        os.symlink(victim, state)
+        result = privacy.network_kill_set(
+            True, runner=FakeRunner(), state_path=state,
+            sys_net=sys_net)
+        self.assertTrue(result["ok"], result)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "precious\n")
+        self.assertTrue(privacy.network_kill_state(
+            state, sys_net)["killed"])
+
+    def test_encryption_partlabel_required(self):
+        # LUKS label alone (no GPT PARTLABEL) is spoofable: refuse.
+        runner = FakeRunner({
+            ("blkid", "-t", "LABEL=marock-boot"): (0, "/dev/sdb3\n", ""),
+            ("blkid", "-t", "LABEL=MAROCK-BOOT"): (2, "", ""),
+            ("blkid", "-o", "export"): (
+                0, "TYPE=crypto_LUKS\nLABEL=marock-boot\n", ""),
+        })
+        result = encryption.change_boot_password(
+            "old-passphrase-123", "New-Passphrase-456!",
+            runner=runner)
+        self.assertFalse(result["ok"])
+        self.assertFalse(any(c[0] == "cryptsetup"
+                             for c in runner.commands()))

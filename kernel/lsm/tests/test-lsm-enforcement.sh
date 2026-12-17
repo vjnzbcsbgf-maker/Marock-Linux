@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — LSM enforcement tests (Agent 21). Run ON the booted system.
 # Default: read-only checks. --active adds confined-process probes (aa-exec).
 # Exit 0 = all executed checks passed; skipped checks are reported as SKIP.

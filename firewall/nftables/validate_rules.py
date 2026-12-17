@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Structural validation for the rendered Marock nftables ruleset.
 
 This is NOT a substitute for `nft -c -f` (the loader runs that too when
@@ -30,7 +32,8 @@ REQUIRED_COUNTERS = {
 ACCEPT_ALLOWLIST = [
     r'iifname "lo"',
     r'oifname "lo"',
-    r"ct state \{ established, related \}",
+    r"ct state \{ established, related \} ct mark 0x4d52",
+    r"meta l4proto icmp ct state related",
     r"udp sport 67 udp dport 68",
     r"udp sport 547 udp dport 546",
     r"udp sport 68 udp dport 67",
@@ -102,7 +105,7 @@ def main(path):
     out = text.split("chain output", 1)[1].split("chain forward", 1)[0]
     order = [out.find(s) for s in (
         "ac_dns_blocked drop", "ac_lan_blocked drop",
-        "ac_ipv6_blocked drop", "ac_tor_egress accept")]
+        "ac_ipv6_blocked drop", "ac_tor_egress")]
     check("dns/lan/ipv6 drops precede tor accept",
           all(i >= 0 for i in order) and order == sorted(order), str(order))
 

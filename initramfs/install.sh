@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Install Marock initramfs pieces into a target root (build host chroot,
 # live-build includes.chroot tree, or a staging DESTDIR).
 #
@@ -8,7 +10,7 @@
 #   etc/initramfs-tools/hooks/marock
 #   etc/initramfs-tools/scripts/marock
 #   etc/initramfs-tools/scripts/init-top/marock-lockdown
-#   lib/marock/marock-common.sh
+#   lib/marock/marock-common.sh + marock-verity-gate.sh
 #   etc/marock/initramfs.conf.example   (never overwrites a real config/key)
 # For the Tails source path, DIR is config/includes.chroot in the Tails tree.
 # For the ISO-remaster prototype, DIR is the unpacked squashfs root before
@@ -45,6 +47,8 @@ install_file "$src/scripts/marock" etc/initramfs-tools/scripts/marock 0755
 install_file "$src/scripts/init-top/marock-lockdown" \
     etc/initramfs-tools/scripts/init-top/marock-lockdown 0755
 install_file "$src/lib/marock-common.sh" lib/marock/marock-common.sh 0644
+install_file "$src/lib/marock-verity-gate.sh" \
+    lib/marock/marock-verity-gate.sh 0755
 install_file "$src/etc/marock/initramfs.conf.example" \
     etc/marock/initramfs.conf.example 0644
 

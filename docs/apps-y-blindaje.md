@@ -17,13 +17,33 @@ instaladora `.img` y ISO remasterizada):
   app, **Anti-Chupón** y firewall: el árbol vive en `apps/rootfs/`
   (espejo del sistema de archivos destino) y lo construyen los agentes
   de apps.
-- **Blindaje máximo / nivel enterprise**: particiones BOOT + SYSTEM
+- **Blindaje (experimental, sin claim «enterprise»)**: particiones BOOT + SYSTEM
   cifradas LUKS2 con una sola clave, wizard TTY en el primer boot,
   prompt de contraseña antes del menú en Secure Mode, y endurecimiento
   de línea de comandos del kernel en las entradas Secure/Setup:
   `lockdown=integrity iommu=force init_on_free=1 slab_nomerge pti=on
   vsyscall=none debugfs=off` (además de los parámetros que Tails ya
   trae: `mds=full,nosmt`, `spec_store_bypass_disable=on`, etc.).
+
+## Inventario de apps (carpeta Marock en GNOME)
+
+| App | Qué hace |
+|---|---|
+| Marock Control Center | Dashboard: modo, Tor, cámara/mic, Anti-Chupón |
+| Marock Firewall y Anti-Chupón | Modos normal/secure/lockdown + contadores |
+| Marock Red por App | Tor o sin red por aplicación |
+| Marock Cámara y Micrófono | Kill de cámara/mic/GPS/Bluetooth + matar Wi-Fi/Ethernet |
+| Marock Cifrado | Estado LUKS, contraseña de boot, recuperación |
+| Espacio Persistente (Marock) | Persistencia LUKS2 (sustituye la app stock de Tails) |
+| Marock Duress PIN | PIN de emergencia (apagado; borrado opcional) |
+| Marock Tor — Mapa de Relays | Globo 3D, relays manual/aleatorio, rotación, anti-ISP |
+| Marock Perfiles | Perfiles Normal/Blindado/Lockdown/Anti-ISP + personalizados |
+| Marock Anti-Stingray | Evil-twin/rogue DHCP-DNS/ARP, pin BSSID, matar WWAN |
+| Marock Killswitch | Opcional: corta red si Tor cae + log cifrado entre apagados |
+
+Bluetooth arranca **apagado** por defecto (rfkill + servicio enmascarado
++ blacklist de drivers; el interruptor de la app lo revive en sesión).
+Hoja de prueba en hardware: `docs/prueba-apps-0.3.0.md`.
 
 ## Cómo llegan las apps a la sesión
 
@@ -77,8 +97,9 @@ siendo usable sin los datos encriptados**:
   (una ISO no puede cifrarse con LUKS y seguir arrancando). Las apps sí
   van en la ISO y se instalan en la sesión igual que en el `.img`.
 - La línea de kernel real de Secure Mode la genera el wizard dentro de
-  BOOT cifrado; ya trae `lockdown=integrity slab_nomerge vsyscall=none
-  init_on_free=1`. La entrada Secure de la ESP exporta el set completo
-  de endurecimiento como variable GRUB `marock_hardening`.
+  BOOT cifrado y ya trae el set completo (`lockdown=integrity
+  iommu=force init_on_free=1 slab_nomerge pti=on vsyscall=none
+  debugfs=off`); la entrada Secure de la ESP también lo exporta como
+  variable GRUB `marock_hardening`.
 - Compromiso de firmware/hardware y coacción física están fuera del
   alcance del blindaje por software.

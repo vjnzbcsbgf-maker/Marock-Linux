@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+[Unit]
+Description=Marock DNS guard (DNS only through Tor, resolv.conf integrity)
+Documentation=file:///etc/resolv.conf
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/marock-dns-guard
+Restart=on-failure
+RestartSec=10
+# Root by design: rewrites /etc/resolv.conf back to Tor-only form if
+# tampered, runtime-masks Avahi/mDNS, writes session status JSON.
+# It originates no network traffic of its own.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ReadWritePaths=/etc/resolv.conf /run/marock /run/systemd/system
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0077
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateMounts=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @privileged @clock @cpu-emulation @debug @obsolete @raw-io @reboot @swap io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

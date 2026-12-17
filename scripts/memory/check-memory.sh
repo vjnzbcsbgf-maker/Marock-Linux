@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — live memory-security checker (Agent 13).
 # Read-only: inspects swap/zram, hibernation, core dumps and kernel
 # memory-hardening flags on the running system. No root required;

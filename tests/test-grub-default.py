@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Default boot entry must be Marock Normal Mode (GRUB + isolinux).
 
 Mario's requirement: the generated menus preselect

@@ -1,4 +1,6 @@
 #!/usr/sbin/nft -f
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — additive default-deny firewall layer (Agent 18).
 #
 # TEMPLATE: __TOR_UID__ is replaced by marock-firewall.sh with the numeric
@@ -55,12 +57,17 @@ table inet marock {
 
         ct state invalid counter name ac_invalid drop
 
-        # Replies to connections whose initiation was gated on output.
-        ct state { established, related } counter name ac_established accept
-
         # Anti-spoofing: loopback / unspecified sources off-loopback.
         iifname != "lo" ip saddr 127.0.0.0/8 counter name ac_spoof_blocked drop
+        iifname != "lo" ip saddr 0.0.0.0/8 counter name ac_spoof_blocked drop
         iifname != "lo" ip6 saddr ::1/128 counter name ac_spoof_blocked drop
+
+        # Replies only for flows marked as Tor egress on output. A
+        # blanket established accept would let a clearnet flow started
+        # before this table loaded keep receiving. Related ICMP errors
+        # (path-MTU) for initiated flows are the only exception.
+        ct state { established, related } ct mark 0x4d52 counter name ac_established accept
+        meta l4proto icmp ct state related counter name ac_established accept
 
         # IPv6 neighbor discovery / MLD needed for link bring-up only.
         meta nfproto ipv6 icmpv6 type {
@@ -83,7 +90,10 @@ table inet marock {
         oifname "lo" counter name ac_loopback accept
 
         ct state invalid counter name ac_invalid drop
-        ct state { established, related } counter name ac_established accept
+
+        # Established only for Tor-marked flows (see input chain);
+        # category drops below also cut pre-existing DNS/LAN/IPv6.
+        ct state { established, related } ct mark 0x4d52 counter name ac_established accept
 
         # DHCP client (NetworkManager internal client runs as root).
         # Port-pair restricted; this is link provisioning, not clearnet.
@@ -115,7 +125,7 @@ table inet marock {
         # The single clearnet-capable egress: the Tor daemon, IPv4,
         # public destinations only (private already dropped above).
         # This mirrors upstream Tails policy; it opens nothing new.
-        meta skuid $TOR_UID counter name ac_tor_egress accept
+        meta skuid $TOR_UID counter name ac_tor_egress ct mark set 0x4d52 accept
 
         # Everything else is attempted clearnet egress (includes the
         # unsafe-browser / captive-portal user): blocked and counted.

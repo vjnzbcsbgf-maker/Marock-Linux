@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux build infrastructure (Agent 04).
 # Run from repo root:  make -C build <target>
 # DRY_RUN=1 make -C build remaster   -> prints plan, builds nothing.

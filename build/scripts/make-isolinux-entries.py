@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Append Marock entries to a copy of upstream isolinux live64.cfg.
 
 BIOS boot on the Tails ISO goes through isolinux, not GRUB, so Marock

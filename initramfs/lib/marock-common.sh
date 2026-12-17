@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # shellcheck shell=sh
 # marock-common.sh - Marock Linux Secure Mode early-boot core (Agent 07).
 # POSIX sh (dash in the Debian/Tails initramfs). Sourced, never executed.
@@ -42,6 +44,7 @@ MAROCK_CMD_UMOUNT=${MAROCK_CMD_UMOUNT:-umount}
 MAROCK_CMD_POWEROFF=${MAROCK_CMD_POWEROFF:-poweroff}
 MAROCK_CMD_SLEEP=${MAROCK_CMD_SLEEP:-sleep}
 MAROCK_CMD_SYNC=${MAROCK_CMD_SYNC:-sync}
+MAROCK_CMD_SHA256SUM=${MAROCK_CMD_SHA256SUM:-sha256sum}
 
 # config-file values (pinned at install/build time inside the initramfs/UKI)
 MAROCK_PINNED_UUID=
@@ -53,6 +56,19 @@ MAROCK_OVERLAY_TMPFS_SIZE=50%
 MAROCK_UNLOCK_TRIES=3
 MAROCK_UNLOCK_TIMEOUT=120
 MAROCK_DISCOVERY_TIMEOUT=30
+# Anti-rollback floor pinned in the authenticated initramfs/UKI config.
+# A signed-but-old manifest below this security_version is refused.
+MAROCK_MIN_SECURITY_VERSION=1
+# Manifest v2 binds every dm-verity parameter (salt, block sizes, block
+# count, superblock presence) into the signature. v1 manifests are only
+# accepted if a build explicitly opts out for a throwaway prototype.
+MAROCK_REQUIRE_MANIFEST_V2=1
+# 1 = full `veritysetup verify` read of the whole squashfs before open
+# (slow, catches corruption before any code runs from it). 0 = dm-verity
+# verifies each block on first read and panics on corruption.
+MAROCK_VERITY_FULL_VERIFY=0
+# Optional SHA-256 pin of the pinned public key file itself.
+MAROCK_PUBKEY_SHA256=
 
 # runtime state
 MAROCK_SECURE=0
@@ -67,6 +83,13 @@ MAROCK_VERITY_PATH=
 MAROCK_VERITY_ROOT_HASH=
 MAROCK_SQUASHFS_SIZE=
 MAROCK_VERITY_SIZE=
+MAROCK_SECURITY_VERSION=
+MAROCK_VERITY_SALT_HEX=
+MAROCK_VERITY_DATA_BLOCKS=
+MAROCK_VERITY_DATA_BLOCK_SIZE=
+MAROCK_VERITY_HASH_BLOCK_SIZE=
+MAROCK_VERITY_SUPERBLOCK=
+MAROCK_SQUASHFS_SHA256=
 _m_mounted_system=0
 _m_luks_open=0
 _m_verity_open=0
@@ -185,8 +208,15 @@ marock_parse_cmdline() {
 # missing pinned pubkey later still fails closed.
 marock_load_config() {
     [ -f "$MAROCK_CONFIG_FILE" ] || return 0
+    _seen=' '
     while IFS='=' read -r _key _val || [ -n "$_key" ]; do
         case $_key in '' | '#'*) continue ;; esac
+        case $_seen in *" $_key "*)
+            marock_fail "duplicate config key: $_key" 2
+            return 2
+            ;;
+        esac
+        _seen="$_seen$_key "
         case $_val in *[!A-Za-z0-9._%/-]*)
             marock_fail "invalid characters in config value for $_key" 2
             return 2
@@ -203,6 +233,10 @@ marock_load_config() {
             UNLOCK_TRIES) MAROCK_UNLOCK_TRIES=$_val ;;
             UNLOCK_TIMEOUT) MAROCK_UNLOCK_TIMEOUT=$_val ;;
             DISCOVERY_TIMEOUT) MAROCK_DISCOVERY_TIMEOUT=$_val ;;
+            MIN_SECURITY_VERSION) MAROCK_MIN_SECURITY_VERSION=$_val ;;
+            REQUIRE_MANIFEST_V2) MAROCK_REQUIRE_MANIFEST_V2=$_val ;;
+            VERITY_FULL_VERIFY) MAROCK_VERITY_FULL_VERIFY=$_val ;;
+            PUBKEY_SHA256) MAROCK_PUBKEY_SHA256=$_val ;;
             *)
                 marock_fail "unknown config key: $_key" 2
                 return 2
@@ -223,7 +257,8 @@ marock_load_config() {
         return 2
         ;;
     esac
-    for _n in "$MAROCK_UNLOCK_TRIES" "$MAROCK_UNLOCK_TIMEOUT" "$MAROCK_DISCOVERY_TIMEOUT"; do
+    for _n in "$MAROCK_UNLOCK_TRIES" "$MAROCK_UNLOCK_TIMEOUT" \
+        "$MAROCK_DISCOVERY_TIMEOUT" "$MAROCK_MIN_SECURITY_VERSION"; do
         if ! marock_is_uint "$_n"; then
             marock_fail "numeric config value expected, got: $_n" 2
             return 2
@@ -234,6 +269,27 @@ marock_load_config() {
         return 2
         ;;
     esac
+    case $MAROCK_REQUIRE_MANIFEST_V2 in 0 | 1) ;; *)
+        marock_fail "REQUIRE_MANIFEST_V2 must be 0 or 1" 2
+        return 2
+        ;;
+    esac
+    case $MAROCK_VERITY_FULL_VERIFY in 0 | 1) ;; *)
+        marock_fail "VERITY_FULL_VERIFY must be 0 or 1" 2
+        return 2
+        ;;
+    esac
+    case $MAROCK_PUBKEY_SHA256 in '') ;;
+        *[!0-9a-f]*)
+            marock_fail "PUBKEY_SHA256 must be lowercase hex" 2
+            return 2
+            ;;
+    esac
+    if [ -n "$MAROCK_PUBKEY_SHA256" ] &&
+        [ "${#MAROCK_PUBKEY_SHA256}" -ne 64 ]; then
+        marock_fail "PUBKEY_SHA256 must be 64 hex chars" 2
+        return 2
+    fi
     return 0
 }
 
@@ -334,15 +390,42 @@ marock_mount_system() {
 
 # Verify the detached Ed25519 signature over the manifest with the pinned
 # public key BEFORE trusting any field, then parse with a strict allowlist.
+# Manifest v2 binds the complete dm-verity parameter set into the
+# signature (salt, block sizes, data-block count, superblock presence)
+# plus a monotonic SECURITY_VERSION checked against the pinned
+# MIN_SECURITY_VERSION anti-rollback floor. Nothing about how the root
+# filesystem is verified may come from unsigned on-disk metadata.
 marock_verify_manifest() {
     _manifest=$MAROCK_SYSTEM_MOUNT/$MAROCK_MANIFEST_NAME
     _sig=$_manifest.sig
-    if [ ! -f "$MAROCK_PUBKEY_PATH" ]; then
+    if [ ! -f "$MAROCK_PUBKEY_PATH" ] || [ -L "$MAROCK_PUBKEY_PATH" ]; then
         marock_fail "pinned Marock release public key missing from initramfs" 6
         return 6
     fi
-    if [ ! -f "$_manifest" ] || [ ! -f "$_sig" ]; then
+    if [ -n "$MAROCK_PUBKEY_SHA256" ]; then
+        _key_hash=$("$MAROCK_CMD_SHA256SUM" "$MAROCK_PUBKEY_PATH" 2>/dev/null) || _key_hash=
+        _key_hash=${_key_hash%% *}
+        if [ "$_key_hash" != "$MAROCK_PUBKEY_SHA256" ]; then
+            marock_fail "pinned public key does not match PUBKEY_SHA256" 6
+            return 6
+        fi
+    fi
+    # Regular files only: a symlink could redirect verification or the
+    # loop devices outside the decrypted SYSTEM volume.
+    if [ ! -f "$_manifest" ] || [ -L "$_manifest" ] ||
+        [ ! -f "$_sig" ] || [ -L "$_sig" ]; then
         marock_fail "signed manifest not found on system volume" 6
+        return 6
+    fi
+    _manifest_size=$(stat -c %s "$_manifest" 2>/dev/null) || _manifest_size=
+    _sig_size=$(stat -c %s "$_sig" 2>/dev/null) || _sig_size=
+    if ! marock_is_uint "$_manifest_size" || [ "$_manifest_size" -gt 65536 ]; then
+        marock_fail "manifest size is implausible" 6
+        return 6
+    fi
+    # Raw Ed25519 detached signature (openssl -rawin): exactly 64 bytes.
+    if [ "$_sig_size" != 64 ]; then
+        marock_fail "manifest signature is not 64 bytes" 6
         return 6
     fi
     if ! "$MAROCK_CMD_OPENSSL" pkeyutl -verify -pubin \
@@ -352,33 +435,108 @@ marock_verify_manifest() {
         return 6
     fi
     marock_log "manifest signature verified against pinned key"
+    _seen=' '
     while IFS='=' read -r _key _val || [ -n "$_key" ]; do
         case $_key in '' | '#'*) continue ;; esac
+        case $_seen in *" $_key "*)
+            marock_fail "duplicate manifest key: $_key" 6
+            return 6
+            ;;
+        esac
+        _seen="$_seen$_key "
         case $_key in
             MAROCK_MANIFEST_VERSION) MAROCK_MANIFEST_VERSION=$_val ;;
             RELEASE) MAROCK_RELEASE=$_val ;;
+            SECURITY_VERSION) MAROCK_SECURITY_VERSION=$_val ;;
             SQUASHFS_PATH) MAROCK_SQUASHFS_PATH=$_val ;;
             VERITY_PATH) MAROCK_VERITY_PATH=$_val ;;
             VERITY_ROOT_HASH) MAROCK_VERITY_ROOT_HASH=$_val ;;
+            VERITY_SALT_HEX) MAROCK_VERITY_SALT_HEX=$_val ;;
+            VERITY_DATA_BLOCKS) MAROCK_VERITY_DATA_BLOCKS=$_val ;;
+            VERITY_DATA_BLOCK_SIZE) MAROCK_VERITY_DATA_BLOCK_SIZE=$_val ;;
+            VERITY_HASH_BLOCK_SIZE) MAROCK_VERITY_HASH_BLOCK_SIZE=$_val ;;
+            VERITY_SUPERBLOCK) MAROCK_VERITY_SUPERBLOCK=$_val ;;
             SQUASHFS_SIZE) MAROCK_SQUASHFS_SIZE=$_val ;;
             VERITY_SIZE) MAROCK_VERITY_SIZE=$_val ;;
+            SQUASHFS_SHA256) MAROCK_SQUASHFS_SHA256=$_val ;;
             *)
                 marock_fail "unknown manifest key: $_key" 6
                 return 6
                 ;;
         esac
     done <"$_manifest"
-    if [ "$MAROCK_MANIFEST_VERSION" != 1 ]; then
-        marock_fail "unsupported manifest version" 6
-        return 6
-    fi
+    case $MAROCK_MANIFEST_VERSION in
+        2) ;;
+        1)
+            if [ "$MAROCK_REQUIRE_MANIFEST_V2" = 1 ]; then
+                marock_fail "manifest v1 refused (REQUIRE_MANIFEST_V2=1)" 6
+                return 6
+            fi
+            ;;
+        *)
+            marock_fail "unsupported manifest version" 6
+            return 6
+            ;;
+    esac
     case $MAROCK_RELEASE in '' | *[!A-Za-z0-9._-]*)
         marock_fail "invalid RELEASE in manifest" 6
         return 6
         ;;
     esac
+    if [ "$MAROCK_MANIFEST_VERSION" = 2 ]; then
+        if ! marock_is_uint "$MAROCK_SECURITY_VERSION" ||
+            [ "$MAROCK_SECURITY_VERSION" -lt 1 ]; then
+            marock_fail "invalid SECURITY_VERSION in manifest" 6
+            return 6
+        fi
+        if [ "$MAROCK_SECURITY_VERSION" -lt "$MAROCK_MIN_SECURITY_VERSION" ]; then
+            marock_fail "anti-rollback: SECURITY_VERSION $MAROCK_SECURITY_VERSION below pinned floor $MAROCK_MIN_SECURITY_VERSION" 6
+            return 6
+        fi
+        case $MAROCK_VERITY_SALT_HEX in *[!0-9a-f]* | '')
+            marock_fail "VERITY_SALT_HEX is not lowercase hex" 6
+            return 6
+            ;;
+        esac
+        if [ "${#MAROCK_VERITY_SALT_HEX}" -ne 64 ]; then
+            marock_fail "VERITY_SALT_HEX must be 64 hex chars" 6
+            return 6
+        fi
+        for _bs in "$MAROCK_VERITY_DATA_BLOCK_SIZE" \
+            "$MAROCK_VERITY_HASH_BLOCK_SIZE"; do
+            case $_bs in 1024 | 2048 | 4096) ;; *)
+                marock_fail "verity block size must be 1024, 2048 or 4096" 6
+                return 6
+                ;;
+            esac
+        done
+        if ! marock_is_uint "$MAROCK_VERITY_DATA_BLOCKS" ||
+            [ "$MAROCK_VERITY_DATA_BLOCKS" -lt 1 ]; then
+            marock_fail "invalid VERITY_DATA_BLOCKS in manifest" 6
+            return 6
+        fi
+        case $MAROCK_VERITY_SUPERBLOCK in 0 | 1) ;; *)
+            marock_fail "VERITY_SUPERBLOCK must be 0 or 1" 6
+            return 6
+            ;;
+        esac
+        case $MAROCK_SQUASHFS_SHA256 in *[!0-9a-f]* | '')
+            marock_fail "SQUASHFS_SHA256 is not lowercase hex" 6
+            return 6
+            ;;
+        esac
+        if [ "${#MAROCK_SQUASHFS_SHA256}" -ne 64 ]; then
+            marock_fail "SQUASHFS_SHA256 must be 64 hex chars" 6
+            return 6
+        fi
+    fi
     for _p in "$MAROCK_SQUASHFS_PATH" "$MAROCK_VERITY_PATH"; do
-        case $_p in '' | /* | *..* | *[!A-Za-z0-9._/-]*)
+        case $_p in '' | /* | */ | *//* | *..* | *[!A-Za-z0-9._/-]*)
+            marock_fail "unsafe path in manifest: $_p" 6
+            return 6
+            ;;
+        esac
+        case "/$_p/" in */./*)
             marock_fail "unsafe path in manifest: $_p" 6
             return 6
             ;;
@@ -399,11 +557,12 @@ marock_verify_manifest() {
         _rest=${_pair#*:}
         _size=${_rest%%:*}
         _path=${_rest#*:}
-        if ! marock_is_uint "$_size"; then
-            marock_fail "$_name is not a number" 6
+        if ! marock_is_uint "$_size" || [ "$_size" -lt 1 ]; then
+            marock_fail "$_name is not a positive number" 6
             return 6
         fi
-        if [ ! -f "$MAROCK_SYSTEM_MOUNT/$_path" ]; then
+        if [ ! -f "$MAROCK_SYSTEM_MOUNT/$_path" ] ||
+            [ -L "$MAROCK_SYSTEM_MOUNT/$_path" ]; then
             marock_fail "manifest file missing on system volume: $_path" 6
             return 6
         fi
@@ -413,12 +572,25 @@ marock_verify_manifest() {
             return 6
         fi
     done
+    if [ "$MAROCK_MANIFEST_VERSION" = 2 ]; then
+        # Signed block count must cover exactly the signed squashfs size:
+        # fewer blocks would leave a tail outside dm-verity, more would
+        # not open. (Sizes are < 2^63; dash arithmetic is 64-bit here.)
+        _expected_blocks=$(( (MAROCK_SQUASHFS_SIZE +
+            MAROCK_VERITY_DATA_BLOCK_SIZE - 1) /
+            MAROCK_VERITY_DATA_BLOCK_SIZE ))
+        if [ "$MAROCK_VERITY_DATA_BLOCKS" -ne "$_expected_blocks" ]; then
+            marock_fail "VERITY_DATA_BLOCKS does not cover SQUASHFS_SIZE exactly" 6
+            return 6
+        fi
+    fi
     return 0
 }
 
-# dm-verity over loop devices (read-only). Root hash comes only from the
-# signature-verified manifest. Corruption policy defaults to kernel panic:
-# a tampered root filesystem must not keep running.
+# dm-verity over loop devices (read-only). Root hash and every parameter
+# come only from the signature-verified manifest. Corruption policy
+# defaults to kernel panic: a tampered root filesystem must not keep
+# running. --ignore-corruption / --check-at-most-once are never used.
 marock_open_verity() {
     MAROCK_LOOP_DATA=$("$MAROCK_CMD_LOSETUP" -r --find --show \
         "$MAROCK_SYSTEM_MOUNT/$MAROCK_SQUASHFS_PATH" 2>/dev/null) || MAROCK_LOOP_DATA=
@@ -437,23 +609,48 @@ marock_open_verity() {
         restart) _corr=--restart-on-corruption ;;
         *) _corr= ;;
     esac
-    # shellcheck disable=SC2086 # $_corr is empty or one fixed flag
-    if ! "$MAROCK_CMD_VERITYSETUP" open --hash=sha256 $_corr \
+    _params=
+    if [ "$MAROCK_MANIFEST_VERSION" = 2 ]; then
+        _params="--data-block-size=$MAROCK_VERITY_DATA_BLOCK_SIZE"
+        _params="$_params --hash-block-size=$MAROCK_VERITY_HASH_BLOCK_SIZE"
+        _params="$_params --data-blocks=$MAROCK_VERITY_DATA_BLOCKS"
+        _params="$_params --salt=$MAROCK_VERITY_SALT_HEX"
+        if [ "$MAROCK_VERITY_SUPERBLOCK" = 0 ]; then
+            _params="$_params --no-superblock"
+        fi
+    fi
+    if [ "$MAROCK_VERITY_FULL_VERIFY" = 1 ]; then
+        marock_log "full dm-verity verification of root filesystem (slow)"
+        # shellcheck disable=SC2086 # $_params: fixed flags from signed manifest
+        if ! "$MAROCK_CMD_VERITYSETUP" verify --hash=sha256 $_params \
+            "$MAROCK_LOOP_DATA" "$MAROCK_LOOP_HASH" \
+            "$MAROCK_VERITY_ROOT_HASH"; then
+            marock_fail "dm-verity full verification failed" 7
+            return 7
+        fi
+    fi
+    # shellcheck disable=SC2086 # $_corr/$_params: empty or fixed flags
+    if ! "$MAROCK_CMD_VERITYSETUP" open --hash=sha256 $_corr $_params \
         "$MAROCK_LOOP_DATA" marock-root "$MAROCK_LOOP_HASH" \
         "$MAROCK_VERITY_ROOT_HASH"; then
         marock_fail "dm-verity open failed (root hash mismatch or corrupt tree)" 7
         return 7
     fi
     _m_verity_open=1
+    if ! marock_device_ok "$MAROCK_MAPPER_DIR/marock-root"; then
+        marock_fail "dm-verity mapper device did not appear" 7
+        return 7
+    fi
     marock_log "dm-verity root verified (release $MAROCK_RELEASE)"
     return 0
 }
 
-# Verified squashfs read-only as overlay lowerdir (at the same path live-boot
-# uses, for live-config compatibility) + volatile tmpfs upper/work. Nothing
-# writable ever touches the base system; the overlay dies with RAM.
-marock_mount_root() {
-    mkdir -p "$MAROCK_LOWER_MOUNT" "$MAROCK_OVERLAY_MOUNT" "$MAROCK_ROOTMNT" || {
+# Mount the verified squashfs read-only at the live-boot lower path.
+# Split out so the installer-path gate (marock-verity-gate.sh) can stop
+# here and hand the verified lowerdir to live-boot instead of building
+# its own overlay.
+marock_mount_verified_lower() {
+    mkdir -p "$MAROCK_LOWER_MOUNT" || {
         marock_fail "cannot create root mount points" 8
         return 8
     }
@@ -463,6 +660,18 @@ marock_mount_root() {
         return 8
     fi
     _m_mounted_lower=1
+    return 0
+}
+
+# Verified squashfs read-only as overlay lowerdir (at the same path live-boot
+# uses, for live-config compatibility) + volatile tmpfs upper/work. Nothing
+# writable ever touches the base system; the overlay dies with RAM.
+marock_mount_root() {
+    mkdir -p "$MAROCK_OVERLAY_MOUNT" "$MAROCK_ROOTMNT" || {
+        marock_fail "cannot create root mount points" 8
+        return 8
+    }
+    marock_mount_verified_lower || return $?
     if ! "$MAROCK_CMD_MOUNT" -t tmpfs \
         -o "size=$MAROCK_OVERLAY_TMPFS_SIZE,mode=755,nosuid,nodev" \
         tmpfs "$MAROCK_OVERLAY_MOUNT"; then
@@ -488,6 +697,9 @@ marock_write_state() {
     mkdir -p "$MAROCK_STATE_DIR" 2>/dev/null || return 0
     {
         printf 'mode=secure\n'
+        printf 'verity=dm-verity\n'
+        printf 'manifest_version=%s\n' "$MAROCK_MANIFEST_VERSION"
+        printf 'security_version=%s\n' "$MAROCK_SECURITY_VERSION"
         printf 'release=%s\n' "$MAROCK_RELEASE"
         printf 'verity_root_hash=%s\n' "$MAROCK_VERITY_ROOT_HASH"
         printf 'system_device=%s\n' "$MAROCK_DEVICE"

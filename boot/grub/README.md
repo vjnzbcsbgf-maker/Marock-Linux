@@ -10,6 +10,8 @@ Owner: Agent 06 (Bootloader Engineer). Binding context: `docs/BASELINE.md`.
 | `generate-grub-cfg.sh` | Renders `grub.cfg` for the `iso` or `installed` profile |
 | `grub.cfg` | Rendered ISO-profile config (Normal Mode default) |
 | `check-grub-cfg.sh` | Structural validation; full parse if `grub-script-check` exists |
+| `esp-manifest.sh` | Offline ESP integrity manifest (generate/verify, fail-closed on modified/missing/extra files) |
+| `test-esp-manifest.sh` | Tamper-detection tests for `esp-manifest.sh` |
 
 ```sh
 ./generate-grub-cfg.sh --dry-run                                   # ISO profile, preview
@@ -82,6 +84,19 @@ marock.require_manifest=1` plus the upstream hardening set. The initramfs
 must prompt for the passphrase, unlock with Argon2id, verify verity +
 manifest, and fail closed. If `marock.system_uuid` is the all-zero UUID
 (ISO profile), it must refuse to boot Secure Mode.
+
+## Evil-maid / ESP integrity
+
+The ESP is plaintext and `grub.cfg` is unsigned today, so an attacker with
+temporary physical access can edit it and fake the passphrase prompt
+(R-01/FA-01). A hash check inside `grub.cfg` itself would prove nothing
+(self-referential, and GRUB script cannot capture `hashsum` output). The
+real defenses, in order: Secure Boot + enrolled MOK + signed GRUB with
+embedded config; GRUB `check_signatures` with an embedded key; TPM2/PCR as
+an added layer; and — available today — offline verification of the whole
+ESP against a trusted manifest with `esp-manifest.sh` before typing the
+boot passphrase on a USB that was left unattended. Full analysis and user
+procedure: `docs/product/evil-maid.md`.
 
 ## Known limitations
 

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Unit]
 Description=Marock enterprise firewall (nftables egress enforcement)
 Documentation=file:///etc/nftables/marock-firewall.nft
@@ -15,7 +17,42 @@ RemainAfterExit=yes
 # there is no window with unfiltered egress. Fails closed: if the
 # debian-tor account or nft is missing, nothing is loaded and Tails'
 # own firewall remains the enforcer.
-ExecStart=/bin/sh -c 'mode=normal; if [ -f /etc/marock/firewall.mode ]; then mode=$(cat /etc/marock/firewall.mode); elif grep -q "marock.mode=secure" /proc/cmdline; then mode=secure; fi; dns=100; ipv6=100; lan=100; icmp=100; final=100; case "$mode" in secure) dns=101; ipv6=101; lan=101; final=101;; lockdown) dns=101; ipv6=101; lan=101; icmp=101; final=101;; normal) ;; *) echo "marock-firewall: unknown mode $mode, using normal" >&2; mode=normal;; esac; tor=$(id -u debian-tor) || { echo "marock-firewall: debian-tor account missing, not loading" >&2; exit 1; }; mkdir -p /run/marock /etc/marock; sed -e "s/^define TOR_UID = .*/define TOR_UID = $tor/" -e "s/^define MODE_DNS = .*/define MODE_DNS = $dns/" -e "s/^define MODE_IPV6 = .*/define MODE_IPV6 = $ipv6/" -e "s/^define MODE_LAN = .*/define MODE_LAN = $lan/" -e "s/^define MODE_ICMP = .*/define MODE_ICMP = $icmp/" -e "s/^define MODE_FINAL = .*/define MODE_FINAL = $final/" /etc/nftables/marock-firewall.nft > /run/marock/marock-firewall.rendered.nft && nft -c -f /run/marock/marock-firewall.rendered.nft && nft -f /run/marock/marock-firewall.rendered.nft && printf "%s\n" "$mode" > /etc/marock/firewall.mode'
+ExecStart=/bin/sh -c 'mode=normal; if [ -f /etc/marock/firewall.mode ]; then mode=$(cat /etc/marock/firewall.mode); elif grep -q "marock.mode=secure" /proc/cmdline; then mode=secure; fi; dns=100; ipv6=100; lan=100; icmp=100; final=100; case "$mode" in secure) dns=101; ipv6=101; lan=101; final=101;; lockdown) dns=101; ipv6=101; lan=101; icmp=101; final=101;; normal) ;; *) echo \"marock-firewall: unknown mode $mode, failing closed to lockdown\" >&2; mode=lockdown; dns=101; ipv6=101; lan=101; icmp=101; final=101;; esac; tor=$(id -u debian-tor) || { echo "marock-firewall: debian-tor account missing, not loading" >&2; exit 1; }; mkdir -p /run/marock /etc/marock; sed -e "s/^define TOR_UID = .*/define TOR_UID = $tor/" -e "s/^define MODE_DNS = .*/define MODE_DNS = $dns/" -e "s/^define MODE_IPV6 = .*/define MODE_IPV6 = $ipv6/" -e "s/^define MODE_LAN = .*/define MODE_LAN = $lan/" -e "s/^define MODE_ICMP = .*/define MODE_ICMP = $icmp/" -e "s/^define MODE_FINAL = .*/define MODE_FINAL = $final/" /etc/nftables/marock-firewall.nft > /run/marock/marock-firewall.rendered.nft && nft -c -f /run/marock/marock-firewall.rendered.nft && nft -f /run/marock/marock-firewall.rendered.nft && printf "%s\n" "$mode" > /etc/marock/firewall.mode'
+
+# Marock hardening: writes only rendered rules + mode file.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ReadWritePaths=/etc/marock /run/marock
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# Seccomp + device/IP confinement: sh/sed/id render + nft netlink
+# only. ProtectProc=invisible still leaves /proc/cmdline readable
+# (non-pid file), which the mode detection greps.
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0077
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateMounts=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @privileged @clock @cpu-emulation @debug @obsolete @raw-io @reboot @swap io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

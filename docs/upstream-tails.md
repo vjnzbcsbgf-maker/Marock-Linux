@@ -1,5 +1,9 @@
 # Upstream Tails — verified baseline for Marock Linux
 
+> **Historical snapshot checked 2026-12-16.** Tails 7.19.1 (2026-12-17,
+> kernel 6.12.122) superseded 7.19 and is Marock's current pinned base
+> (`build/config.env`). "Latest" below means latest on the check date.
+
 Agent 02 (Tails Upstream Researcher), checked 2026-12-16 against official
 sources only: tails.net and gitlab.tails.net. No upstream code was executed.
 

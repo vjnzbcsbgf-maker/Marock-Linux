@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Structural validation for a rendered Marock grub.cfg.
 # Uses grub-script-check when available; otherwise falls back to structural
 # checks (required entries, balanced braces, forbidden secret parameters)

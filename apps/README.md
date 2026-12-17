@@ -8,15 +8,37 @@ Toda operación privilegiada la hace el daemon `marock-agentd` por el socket
 cifradas. **En Normal Mode el sistema funciona sin tocar BOOT, SYSTEM ni la
 persistencia cifrados**; solo se desbloquean si tú lo pides.
 
-Wallpaper por defecto: **ML** en letras blancas grandes sobre fondo negro
-(`usr/share/backgrounds/marock-ml.png`, 3840×2160, generado por
-`apps/tools/make-wallpaper.py`), aplicado vía dconf junto con tema oscuro,
-bloqueo automático de pantalla y automount/autorun desactivados.
+Wallpaper por defecto: **ML** en letras blancas enormes sobre fondo negro,
+con línea y punto de acento cian y «MAROCK LINUX» con letras espaciadas
+debajo (`usr/share/backgrounds/marock-ml.png`, 3840×2160, generado en el
+build por `apps/tools/make-wallpaper.py`, renderer pure-python
+sin PIL ni fuentes del host, determinista entre máquinas), aplicado vía dconf junto con tema oscuro, acento
+`teal` de GNOME (el más cercano al cian Marock; en GNOME antiguo la clave
+se ignora), bloqueo automático de pantalla y automount/autorun
+desactivados.
+
+## Branding compartido
+
+Todas las GUI de Marock usan la misma paleta sobre negro: fondo `#000`,
+superficies `#111`, bordes `#333`, acento cian `#00e5ff`, ok `#3ddc84`,
+aviso `#ffb300`, peligro `#ff5252` y texto secundario `#9e9e9e`. Ventanas
+con HeaderBar «ML · Marock …», contenido centrado, llamadas al daemon
+asíncronas (hilo + `GLib.idle_add`, spinner y botones deshabilitados
+mientras trabaja) y atajos con mnemónicos (Alt+letra subrayada). Las
+entradas de la carpeta **Marock** comparten `Categories=System;Security;`
+(+`Network;` en las de red), iconos stock Adwaita y `StartupWMClass`.
 
 ## Qué hace cada app
 
 - **Marock Control Center** (`--page dashboard`): modo de arranque
-  (Normal/Secure), estado de Tor, cámara/micrófono y totales Anti-Chupón.
+  (Normal/Secure), estado de Tor, cámara/micrófono, totales Anti-Chupón y
+  la **puntuación del panel (dashboard score)**: un resumen orientativo
+  del estado de protección según lo que reporta el daemon. Es una ayuda
+  visual, no una garantía: una puntuación alta no prueba que no haya
+  fugas, y si el daemon no responde no se inventa ninguna cifra.
+  La pantalla de bienvenida (Welcome Screen de Tails) sigue siendo donde
+  se configuran idioma, persistencia de Tails y bridges de Tor antes de
+  entrar; las apps Marock no la sustituyen ni inventan bridges.
 - **Marock Firewall y Anti-Chupón** (`--page firewall`): selector de modo
   Normal / Secure (denegar por defecto, solo Tor sale) / Lockdown, y tabla
   de contadores por app (enviado, recibido, bloqueado).
@@ -36,6 +58,31 @@ bloqueo automático de pantalla y automount/autorun desactivados.
   automáticamente.
 - **Marock Duress PIN** (`--page duress`): PIN de emergencia; opcionalmente
   borra la persistencia al dispararse.
+- **Marock Tor — Mapa de Relays** (`marock-tor`): globo 3D de relays,
+  selección manual/aleatoria, rotación, ubicación en vivo, anti-ISP.
+- **Marock Perfiles** (`marock-profiles`): multiperfil GUI
+  (Normal/Blindado/Lockdown/Anti-ISP/Ubicación cambiante +
+  personalizados guardados en persistencia si está desbloqueada).
+- **Marock Anti-Stingray** (`marock-stingray`): detección de redes
+  falsas Wi-Fi (evil twin, rogue DHCP/DNS, ARP spoof), pin de BSSID,
+  guardia con auto-desconexión y kill de celular/WWAN. Sin SDR no
+  detecta un IMSI catcher celular directamente; mata su superficie.
+- **Marock Killswitch** (`marock-killswitch`): opcional y apagado por
+  defecto; si está armado y Tor cae, corta toda la red. Indicador de
+  estado por color (desarmado gris, armado ámbar, activado rojo) y PANIC
+  con respuesta inmediata («Cortando red…» antes de que el daemon
+  confirme). Log cifrado entre apagados (ver sección abajo).
+- **Marock Borrado Seguro** (`marock-wipe --gui`): sobrescribe
+  archivos y espacio libre, con advertencias honestas para SSD
+  (wear-leveling: sobrescribir no garantiza borrado físico).
+- **Marock Contraseñas** (`marock-passwords`): frases diceware
+  offline con entropía honesta; no guarda nada.
+- **Marock Metadatos** (`marock-metadata`): inspecciona y limpia
+  metadatos (EXIF/GPS, autor, fechas) antes de compartir archivos.
+- **Marock Verify** (`marock-verify`): verifica SHA-256, SBOM y
+  manifiesto de una imagen Marock antes de flashearla.
+- **Bluetooth apagado al arrancar** por defecto; se revive desde la
+  página de privacidad solo para la sesión.
 
 ## Límites honestos
 
@@ -74,7 +121,20 @@ La app **Marock Tor — Mapa de Relays** (`marock-tor`) añade:
   tu ISP ve que usas Tor; con bridges el tráfico se disfraza, sin
   garantía absoluta. Los bridges solo se activan si ya están
   configurados en torrc desde la Welcome Screen; Marock no inventa
-  direcciones. VPN-sobre-Tor no se ofrece: suele dañar el anonimato.
+  direcciones ni acepta líneas pegadas de sitios aleatorios (un bridge
+  malicioso ve tu IP y que usas Tor: consíguelos solo por la Welcome
+  Screen / canales oficiales de Tor y no compartas tus líneas obfs4).
+  Cuál elegir: **obfs4** (el más resistente a bloqueo, requiere líneas
+  privadas), **Snowflake** (fácil, más lento, proxies voluntarios),
+  **meek** (último recurso, el más lento). El panel solo dice
+  «ACTIVOS» si Tor confirma bridges en su configuración con su plugin
+  de transporte; aplicar verifica el resultado leyéndolo de vuelta y
+  si algo falla restaura el estado anterior en vez de dejar una mezcla
+  a medias. Las direcciones de bridges nunca se muestran en la app.
+  El cambio es **solo de esta sesión**: al reiniciar manda la Welcome
+  Screen, y hay que esperar a que el bootstrap llegue al 100% para dar
+  la conexión por bridges por confirmada. VPN-sobre-Tor no se ofrece:
+  suele dañar el anonimato.
 
 ## Anti-rastreo: GPS, Bluetooth y más
 
@@ -121,3 +181,9 @@ En la página de privacidad del Control Center, un solo botón
 independiente del killswitch de Tor (que además corta nftables,
 WWAN y Bluetooth) y su estado vive en `/run`: al reiniciar, la red
 vuelve disponible salvo que el killswitch se dispare.
+
+---
+
+Marock Linux está basado en Tails (uso nominativo). No está afiliado ni
+respaldado por Tails ni por el Tor Project. «Tails» es una marca de
+The Tor Project, Inc. Identidad de marca: `docs/product/brand.md`.

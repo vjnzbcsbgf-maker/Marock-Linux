@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock apps installer (init-bottom: live rootfs already mounted at
 # ${rootmnt}, before switch_root).
 #
@@ -16,6 +18,17 @@
 #
 # Fail-soft by design: any error is logged and boot continues. A broken
 # apps tree must never stop Normal Mode from booting.
+#
+# Boot-speed: the build staging normalizes the tree to the usrmerge
+# layout (lib/ -> usr/lib/ etc.), so the whole install is one recursive
+# `cp -a` per top-level entry (etc/, usr/) instead of a shell recursion
+# forking cp/mkdir/stat/chmod per file and directory (~200 execs,
+# measured ~1.9-3.8 s on the build VM vs ~0.03-0.12 s for the merge
+# copy; identical resulting tree, modes and symlinks). A top-level dir
+# whose destination is a symlink (unnormalized tree) is merged through
+# the symlink with `cp -a dir/. dest/`, so usrmerge can never break.
+# tar is deliberately not used: extracting a lib/ entry over the
+# lib -> usr/lib symlink replaces the symlink with a real directory.
 PREREQ=""
 prereqs() { echo "${PREREQ}"; }
 case "${1:-}" in
@@ -28,38 +41,6 @@ rootmnt=${rootmnt:-/root}
 src=/marock-rootfs
 copy_errors=0
 
-# Recursive merge copy. Plain `cp -a src/. rootmnt/` breaks on usrmerge:
-# the apps tree has real lib/ bin/ sbin/ dirs while the live rootfs has
-# them as symlinks to usr/lib etc., and cp refuses to overwrite a symlink
-# with a directory. So: descend through destination symlink-dirs into
-# their target, copy files/symlinks with cp -a (modes + links preserved,
-# systemd *.wants enablement links included).
-copy_tree() {
-    # $1 = source dir, $2 = destination dir (must exist)
-    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-        [ -e "${entry}" ] || [ -L "${entry}" ] || continue
-        name=${entry##*/}
-        dest=$2/${name}
-        if [ -d "${entry}" ] && [ ! -L "${entry}" ]; then
-            if [ -L "${dest}" ]; then
-                target=$(readlink "${dest}") || target=""
-                case "${target}" in
-                    /*) dest=${rootmnt}${target} ;;
-                    *) dest=$2/${target} ;;
-                esac
-            fi
-            mkdir -p "${dest}" 2>/dev/null \
-                || { copy_errors=$((copy_errors + 1)); continue; }
-            chmod "$(stat -c %a "${entry}" 2>/dev/null || echo 755)" \
-                "${dest}" 2>/dev/null || true
-            copy_tree "${entry}" "${dest}"
-        else
-            cp -a "${entry}" "${dest}" 2>/dev/null \
-                || copy_errors=$((copy_errors + 1))
-        fi
-    done
-}
-
 if [ ! -d "${src}" ]; then
     log "no /marock-rootfs embedded in initrd; skipping (stock session)"
     exit 0
@@ -69,11 +50,28 @@ if [ ! -d "${rootmnt}" ]; then
     exit 0
 fi
 
-copy_tree "${src}" "${rootmnt}"
+# One recursive cp -a per top-level entry. cp -a merges into existing
+# destination dirs, preserving modes and symlinks (systemd *.wants
+# enablement links included), and overwrites stock files we replace
+# (e.g. the Persistent Storage desktop entry).
+for entry in "${src}"/* "${src}"/.[!.]*; do
+    [ -e "${entry}" ] || [ -L "${entry}" ] || continue
+    name=${entry##*/}
+    if [ -d "${entry}" ] && [ ! -L "${entry}" ] \
+        && [ -L "${rootmnt}/${name}" ]; then
+        # usrmerge collision (lib/ vs lib -> usr/lib): merge through
+        # the destination symlink instead of replacing it.
+        cp -a "${entry}/." "${rootmnt}/${name}/" 2>/dev/null \
+            || copy_errors=$((copy_errors + 1))
+    else
+        cp -a "${entry}" "${rootmnt}/" 2>/dev/null \
+            || copy_errors=$((copy_errors + 1))
+    fi
+done
 if [ "${copy_errors}" -eq 0 ]; then
     log "Marock apps rootfs installed into live session"
 else
-    log "WARNING: ${copy_errors} file(s) failed to copy; continuing boot"
+    log "WARNING: ${copy_errors} top-level tree(s) failed to copy; continuing boot"
 fi
 
 # Compile dconf system databases (wallpaper + GNOME defaults) so the
@@ -94,12 +92,27 @@ for lib in "${src}"/usr/local/lib/*.so*; do
 done
 
 # Enable Marock systemd units. Wants symlinks are created here instead of
-# shipped in the repo (snapshot uploads cannot carry symlinks).
-wants="${rootmnt}/lib/systemd/system/multi-user.target.wants"
-mkdir -p "${wants}" 2>/dev/null || true
-for unit in "${rootmnt}"/lib/systemd/system/marock-*.service; do
-    [ -e "${unit}" ] || continue
-    ln -sf "../$(basename "${unit}")" "${wants}/$(basename "${unit}")" 2>/dev/null || true
+# shipped in the repo (snapshot uploads cannot carry symlinks, so a CI
+# checkout has none). Only units declaring WantedBy=multi-user.target
+# are linked: timer-driven oneshots (marock-tor-rotate.service) must
+# not be boot-enabled. Link contents stay "../<unit>".
+sysdir="${rootmnt}/lib/systemd/system"
+for unit_path in "${sysdir}"/marock-*.service; do
+    [ -e "${unit_path}" ] || continue
+    grep -q '^WantedBy=multi-user\.target' "${unit_path}" 2>/dev/null \
+        || continue
+    mkdir -p "${sysdir}/multi-user.target.wants" 2>/dev/null || true
+    ln -sf "../$(basename "${unit_path}")" \
+        "${sysdir}/multi-user.target.wants/" 2>/dev/null || true
+done
+
+# Enable Marock amnesia tmpfs mounts (/tmp, /var/tmp: RAM-only,
+# nosuid/nodev/noexec, size-capped). Same symlink workaround as above.
+mount_wants="${rootmnt}/etc/systemd/system/local-fs.target.wants"
+for unit in tmp.mount var-tmp.mount; do
+    [ -e "${rootmnt}/etc/systemd/system/${unit}" ] || continue
+    mkdir -p "${mount_wants}" 2>/dev/null || true
+    ln -sf "../${unit}" "${mount_wants}/${unit}" 2>/dev/null || true
 done
 
 exit 0

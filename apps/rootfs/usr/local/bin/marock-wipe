@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+"""Marock Borrado Seguro — sobrescritura de archivos y espacio libre.
+
+CLI y GUI Gtk3 (sin daemon: trabaja sobre archivos del usuario).
+Sobrescribe el contenido en el sitio (aleatorio o ceros), fsync,
+trunca, renombra a un nombre aleatorio y desvincula. El borrado de
+espacio libre llena un archivo temporal en el directorio elegido
+hasta agotar el espacio (con reserva) y lo elimina.
+
+LÍMITES HONESTOS (también en la UI y en --help): en SSD/NVMe/USB
+flash el wear-leveling, el over-provisioning y TRIM hacen que la
+sobrescritura lógica NO garantice que las celdas físicas originales
+se borren; pueden quedar copias en bloques retirados o de reserva
+que el sistema operativo no puede alcanzar. Además pueden existir
+copias fuera del archivo: journal del sistema de archivos,
+miniaturas, archivos recientes, copias en persistencia o en la
+nube. La protección real en Marock es el cifrado: para datos que
+deben desaparecer de verdad, borra la clave (crypto-erase de la
+persistencia LUKS) o destruye físicamente el medio. Esta
+herramienta reduce la recuperación casual/forense básica en HDD y
+en el espacio libre visible; no es una garantía absoluta.
+"""
+import argparse
+import os
+import secrets
+import stat
+import sys
+
+CHUNK = 1024 * 1024
+# Reserva al llenar espacio libre: no dejar el sistema sin aire.
+FREE_RESERVE = 64 * 1024 * 1024
+# Rutas del sistema que nunca se tocan (defensa contra errores).
+PROTECTED_PREFIXES = (
+    "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc",
+    "/root", "/run", "/sbin", "/sys", "/usr", "/var",
+)
+# Directorios de usuario permitidos aunque cuelguen de una raíz
+# protegida en apariencia (p. ej. /home/amnesia no está protegido).
+SSD_WARNING = (
+    "ADVERTENCIA SSD/flash: en SSD, NVMe y USB el wear-leveling y el "
+    "over-provisioning hacen que sobrescribir un archivo NO garantice "
+    "borrar las celdas físicas originales; pueden quedar copias en "
+    "bloques que el sistema no puede alcanzar. Pueden existir además "
+    "copias en el journal, miniaturas, recientes o persistencia. La "
+    "protección real es el cifrado (crypto-erase LUKS) o destruir el "
+    "medio. Esto reduce la recuperación básica; no es garantía "
+    "absoluta."
+)
+
+
+class WipeError(Exception):
+    pass
+
+
+def is_protected(path):
+    """True si la ruta es del sistema y no debe tocarse jamás."""
+    real = os.path.realpath(path)
+    if real in ("/home", "/live", "/media", "/mnt", "/opt", "/srv",
+                "/tmp", "/var/tmp"):
+        return True
+    # Temporales de usuario: /tmp/... y /var/tmp/... sí se pueden
+    # borrar (solo las raíces están protegidas).
+    if real.startswith("/var/tmp/"):
+        return False
+    for prefix in PROTECTED_PREFIXES:
+        if prefix == "/":
+            if real == "/":
+                return True
+            continue
+        if real == prefix or real.startswith(prefix + os.sep):
+            return True
+    return False
+
+
+def detect_ssd(path):
+    """Best-effort: True si el dispositivo es no rotacional (SSD).
+
+    Lee /sys/block/<dev>/queue/rotational del dispositivo que monta
+    la ruta. Devuelve None si no se puede saber (nunca adivina).
+    """
+    try:
+        st = os.stat(path)
+        dev = os.major(st.st_dev), os.minor(st.st_dev)
+        link = "/sys/dev/block/%d:%d" % dev
+        name = os.path.basename(os.path.realpath(link))
+        # Partición -> disco padre (sda1->sda, nvme0n1p2->nvme0n1,
+        # mmcblk0p1->mmcblk0).
+        candidates = [name]
+        base = name.rstrip("0123456789")
+        if base.endswith("p") and any(c.isdigit() for c in base):
+            base = base[:-1]
+        candidates.append(base)
+        for cand in candidates:
+            rot = "/sys/block/%s/queue/rotational" % cand
+            try:
+                with open(rot) as fh:
+                    return fh.read().strip() == "0"
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return None
+
+
+def _fill_bytes(mode, size):
+    if mode == "zeros":
+        return b"\x00" * size
+    return os.urandom(size)
+
+
+def wipe_file(path, passes=1, mode="random", verify=False,
+              progress=None):
+    """Sobrescribe y elimina un archivo regular. Devuelve bytes.
+
+    Rechaza symlinks (no sigue enlaces: podrías borrar el destino
+    sin darte cuenta) y rutas protegidas. Avisa vía WipeError si
+    hay hardlinks (otras rutas seguirían viendo el contenido
+    sobrescrito, pero el nombre no desaparece del todo).
+    """
+    if passes < 1:
+        raise WipeError("passes debe ser >= 1")
+    if mode not in ("random", "zeros"):
+        raise WipeError("modo inválido: %s" % mode)
+    if os.path.islink(path):
+        raise WipeError(
+            "%s es un enlace simbólico; no se sigue. Borra el "
+            "destino explícitamente si eso quieres." % path)
+    if is_protected(path):
+        raise WipeError("ruta protegida del sistema: %s" % path)
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise WipeError("no es un archivo regular: %s" % path)
+    size = st.st_size
+    fd = os.open(path, os.O_RDWR)
+    try:
+        for p in range(passes):
+            os.lseek(fd, 0, os.SEEK_SET)
+            remaining = size
+            while remaining > 0:
+                n = min(CHUNK, remaining)
+                os.write(fd, _fill_bytes(mode, n))
+                remaining -= n
+                if progress:
+                    progress(path, p, size - remaining, size)
+            os.fsync(fd)
+        if verify and size > 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            sample = os.read(fd, min(size, CHUNK))
+            if mode == "zeros" and sample.strip(b"\x00"):
+                raise WipeError(
+                    "verificación falló en %s: no quedó en ceros"
+                    % path)
+        # Truncar y renombrar a nombre aleatorio: el nombre original
+        # deja de aparecer en el directorio (el journal puede
+        # conservarlo; ver advertencia).
+        os.ftruncate(fd, 0)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    directory = os.path.dirname(os.path.abspath(path))
+    tmp = os.path.join(directory, ".marock-wipe-" + secrets.token_hex(8))
+    try:
+        os.rename(path, tmp)
+        os.unlink(tmp)
+    except OSError:
+        # Si el renombrado falla, al menos desvincula el original.
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(directory)
+    return size
+
+
+def wipe_path(path, passes=1, mode="random", verify=False,
+              progress=None):
+    """Borra un archivo o un directorio recursivamente.
+
+    Devuelve (archivos_borrados, bytes_sobrescritos, errores).
+    Los errores por archivo se acumulan, no abortan todo.
+    """
+    if os.path.islink(path) or not os.path.isdir(path):
+        try:
+            n = wipe_file(path, passes, mode, verify, progress)
+            return 1, n, []
+        except (WipeError, OSError) as exc:
+            return 0, 0, ["%s: %s" % (path, exc)]
+    if is_protected(path):
+        return 0, 0, ["%s: ruta protegida del sistema" % path]
+    files = total = 0
+    errors = []
+    for root, dirs, names in os.walk(path, topdown=False):
+        for name in names:
+            fpath = os.path.join(root, name)
+            try:
+                total += wipe_file(fpath, passes, mode, verify,
+                                   progress)
+                files += 1
+            except (WipeError, OSError) as exc:
+                errors.append("%s: %s" % (fpath, exc))
+        for name in dirs:
+            dpath = os.path.join(root, name)
+            if os.path.islink(dpath):
+                try:
+                    os.unlink(dpath)
+                except OSError as exc:
+                    errors.append("%s: %s" % (dpath, exc))
+            else:
+                try:
+                    os.rmdir(dpath)
+                except OSError as exc:
+                    errors.append("%s: %s" % (dpath, exc))
+    try:
+        os.rmdir(path)
+    except OSError as exc:
+        errors.append("%s: %s" % (path, exc))
+    return files, total, errors
+
+
+def wipe_free_space(directory, mode="random", max_bytes=None,
+                    reserve=FREE_RESERVE, progress=None):
+    """Llena el espacio libre de un directorio y borra el relleno.
+
+    Devuelve bytes escritos. Se detiene al llegar a la reserva o a
+    max_bytes; ENOSPC se trata como fin normal, no como error.
+    """
+    if mode not in ("random", "zeros"):
+        raise WipeError("modo inválido: %s" % mode)
+    if not os.path.isdir(directory) or os.path.islink(directory):
+        raise WipeError("no es un directorio: %s" % directory)
+    if is_protected(directory):
+        raise WipeError("ruta protegida del sistema: %s" % directory)
+    vfs = os.statvfs(directory)
+    free = vfs.f_bavail * vfs.f_frsize
+    target = max(0, free - reserve)
+    if max_bytes is not None:
+        target = min(target, max_bytes)
+    filler = os.path.join(
+        directory, ".marock-wipe-free-" + secrets.token_hex(8))
+    written = 0
+    fd = os.open(filler, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        while written < target:
+            n = min(CHUNK, target - written)
+            try:
+                os.write(fd, _fill_bytes(mode, n))
+            except OSError as exc:
+                if exc.errno == 28:  # ENOSPC: fin normal
+                    break
+                raise
+            written += n
+            if progress:
+                progress(directory, 0, written, target)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(filler)
+        except OSError:
+            pass
+        _fsync_dir(directory)
+    return written
+
+
+def _fsync_dir(directory):
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return "%.1f %s" % (n, unit) if unit != "B" else "%d B" % n
+        n /= 1024.0
+
+
+def collect_targets(paths):
+    """(total_archivos, total_bytes, avisos) sin borrar nada."""
+    files = total = 0
+    warnings = []
+    for path in paths:
+        if os.path.islink(path):
+            warnings.append("%s: enlace simbólico (se rechazará)"
+                            % path)
+            continue
+        if is_protected(path):
+            warnings.append("%s: ruta protegida (se rechazará)" % path)
+            continue
+        if os.path.isdir(path):
+            for root, _dirs, names in os.walk(path):
+                for name in names:
+                    fpath = os.path.join(root, name)
+                    try:
+                        st = os.lstat(fpath)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        files += 1
+                        total += st.st_size
+                        if st.st_nlink > 1:
+                            warnings.append(
+                                "%s: tiene %d hardlinks; el contenido "
+                                "se sobrescribe pero otros nombres "
+                                "seguirán existiendo"
+                                % (fpath, st.st_nlink))
+        elif os.path.isfile(path):
+            st = os.lstat(path)
+            files += 1
+            total += st.st_size
+            if st.st_nlink > 1:
+                warnings.append(
+                    "%s: tiene %d hardlinks" % (path, st.st_nlink))
+        else:
+            warnings.append("%s: no existe o no es archivo/directorio"
+                            % path)
+    return files, total, warnings
+
+
+def run_cli(argv):
+    parser = argparse.ArgumentParser(
+        prog="marock-wipe",
+        description="Borrado seguro Marock: sobrescribe archivos y "
+                    "espacio libre. " + SSD_WARNING)
+    parser.add_argument("paths", nargs="*",
+                        help="archivos o directorios a borrar")
+    parser.add_argument("--passes", type=int, default=1,
+                        help="pasadas de sobrescritura (defecto 1; "
+                             "más pasadas casi no aportan en discos "
+                             "modernos)")
+    parser.add_argument("--zeros", action="store_true",
+                        help="sobrescribir con ceros en vez de "
+                             "aleatorio (verificable)")
+    parser.add_argument("--verify", action="store_true",
+                        help="verificar la sobrescritura (con "
+                             "--zeros comprueba ceros)")
+    parser.add_argument("--free-space", metavar="DIR",
+                        help="sobrescribir el espacio libre de DIR")
+    parser.add_argument("--max-size", type=int, metavar="BYTES",
+                        help="tope para --free-space")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="solo mostrar qué se borraría")
+    parser.add_argument("--yes", action="store_true",
+                        help="no pedir confirmación")
+    parser.add_argument("--gui", action="store_true",
+                        help="abrir la interfaz gráfica")
+    args = parser.parse_args(argv)
+    if args.gui or (not args.paths and not args.free_space):
+        return run_gui()
+    mode = "zeros" if args.zeros else "random"
+    print(SSD_WARNING)
+    if args.paths:
+        files, total, warnings = collect_targets(args.paths)
+        for w in warnings:
+            print("AVISO: " + w)
+        print("Se borrarán %d archivo(s), %s, %d pasada(s), modo %s."
+              % (files, human(total), args.passes, mode))
+        ssd = detect_ssd(args.paths[0])
+        if ssd:
+            print("El destino parece SSD/flash: la advertencia de "
+                  "arriba aplica de lleno.")
+    if args.free_space:
+        print("Espacio libre a sobrescribir en %s (reserva %s)."
+              % (args.free_space, human(FREE_RESERVE)))
+    if args.dry_run:
+        print("Dry-run: no se borró nada.")
+        return 0
+    if not args.yes:
+        try:
+            answer = input("Escribe BORRAR para continuar: ")
+        except EOFError:
+            answer = ""
+        if answer.strip() != "BORRAR":
+            print("Cancelado; no se borró nada.")
+            return 1
+    rc = 0
+    for path in args.paths:
+        files, total, errors = wipe_path(
+            path, args.passes, mode, args.verify)
+        print("%s: %d archivo(s), %s sobrescritos."
+              % (path, files, human(total)))
+        for err in errors:
+            print("ERROR: " + err, file=sys.stderr)
+            rc = 1
+    if args.free_space:
+        try:
+            written = wipe_free_space(args.free_space, mode,
+                                      max_bytes=args.max_size)
+            print("Espacio libre sobrescrito: %s." % human(written))
+        except (WipeError, OSError) as exc:
+            print("ERROR: %s" % exc, file=sys.stderr)
+            rc = 1
+    return rc
+
+
+def run_gui():
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, GLib
+    except Exception as exc:
+        sys.stderr.write(
+            "Marock Borrado Seguro necesita Gtk 3 (python3-gi), no "
+            "disponible: %s\nUsa la CLI: marock-wipe --help\n" % exc)
+        return 2
+    import threading
+
+    css = b"""
+    window, dialog { background-color: #000000; color: #ffffff; }
+    headerbar { background-color: #111111; color: #ffffff;
+                border-bottom: 1px solid #333333; }
+    label, checkbutton { color: #ffffff; }
+    button { background-image: none; background-color: #111111;
+             color: #ffffff; border: 1px solid #333333;
+             border-radius: 6px; padding: 6px 14px; }
+    button:hover { border-color: #00e5ff; color: #00e5ff; }
+    button:disabled { color: #9e9e9e; border-color: #333333; }
+    .danger { color: #ff5252; font-weight: bold; }
+    .warn { color: #ffb300; }
+    .card { background-color: #111111; border: 1px solid #333333;
+            border-radius: 8px; padding: 12px; }
+    progressbar trough { background-color: #222222; }
+    progressbar progress { background-color: #00e5ff; }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(
+        __import__("gi.repository", fromlist=["Gdk"]).Gdk.Screen
+        .get_default(), provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Gtk.Window(title="Marock Borrado Seguro")
+    win.set_default_size(640, 520)
+    header = Gtk.HeaderBar(title="Marock Borrado Seguro",
+                           subtitle="Sobrescritura de archivos y "
+                                    "espacio libre")
+    header.set_show_close_button(True)
+    win.set_titlebar(header)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    box.set_border_width(14)
+    win.add(box)
+
+    warn = Gtk.Label(label=SSD_WARNING)
+    warn.set_line_wrap(True)
+    warn.get_style_context().add_class("warn")
+    box.pack_start(warn, False, False, 0)
+
+    store = Gtk.ListStore(str)
+    tree = Gtk.TreeView(model=store)
+    tree.get_accessible().set_name(
+        "Archivos y directorios a borrar de forma segura")
+    tree.append_column(Gtk.TreeViewColumn(
+        "Archivos/directorios a borrar", Gtk.CellRendererText(),
+        text=0))
+    scroll = Gtk.ScrolledWindow()
+    scroll.add(tree)
+    scroll.set_min_content_height(140)
+    box.pack_start(scroll, True, True, 0)
+
+    row = Gtk.Box(spacing=8)
+    add_btn = Gtk.Button.new_with_mnemonic("Añadir _archivos…")
+    add_dir_btn = Gtk.Button.new_with_mnemonic("Añadir _directorio…")
+    clear_btn = Gtk.Button.new_with_mnemonic("_Vaciar lista")
+    row.pack_start(add_btn, False, False, 0)
+    row.pack_start(add_dir_btn, False, False, 0)
+    row.pack_start(clear_btn, False, False, 0)
+    box.pack_start(row, False, False, 0)
+
+    opts = Gtk.Box(spacing=12)
+    passes_lab = Gtk.Label()
+    passes_lab.set_text_with_mnemonic("_Pasadas:")
+    opts.pack_start(passes_lab, False, False, 0)
+    passes = Gtk.SpinButton.new_with_range(1, 7, 1)
+    passes_lab.set_mnemonic_widget(passes)
+    passes.get_accessible().set_name(
+        "Número de pasadas de sobrescritura, de 1 a 7")
+    passes.set_value(1)
+    opts.pack_start(passes, False, False, 0)
+    zeros = Gtk.CheckButton.new_with_mnemonic("_Ceros (verificable)")
+    opts.pack_start(zeros, False, False, 0)
+    free_check = Gtk.CheckButton.new_with_mnemonic(
+        "_También sobrescribir espacio libre de la carpeta "
+        "personal")
+    opts.pack_start(free_check, False, False, 0)
+    box.pack_start(opts, False, False, 0)
+
+    status = Gtk.Label(label="Nada seleccionado.")
+    status.set_line_wrap(True)
+    status.set_xalign(0)
+    status.set_selectable(True)
+    box.pack_start(status, False, False, 0)
+    bar = Gtk.ProgressBar()
+    bar.set_show_text(True)
+    bar.get_accessible().set_name("Progreso del borrado seguro")
+    box.pack_start(bar, False, False, 0)
+
+    wipe_btn = Gtk.Button.new_with_mnemonic(
+        "_BORRAR SEGURO (irreversible)")
+    wipe_btn.get_style_context().add_class("danger")
+    wipe_btn.set_sensitive(False)
+    box.pack_start(wipe_btn, False, False, 0)
+
+    def refresh():
+        paths = [r[0] for r in store]
+        files, total, warnings = collect_targets(paths)
+        text = "%d archivo(s), %s." % (files, human(total))
+        if warnings:
+            text += " Avisos: " + "; ".join(warnings[:3])
+        status.set_text(text)
+        wipe_btn.set_sensitive(bool(paths) or free_check.get_active())
+
+    def choose(action):
+        dialog = Gtk.FileChooserDialog(
+            title="Seleccionar", parent=win, action=action)
+        dialog.add_buttons("_Cancelar", Gtk.ResponseType.CANCEL,
+                           "_Añadir", Gtk.ResponseType.OK)
+        dialog.set_select_multiple(True)
+        if dialog.run() == Gtk.ResponseType.OK:
+            for name in dialog.get_filenames():
+                store.append([name])
+        dialog.destroy()
+        refresh()
+
+    add_btn.connect("clicked", lambda *_: choose(
+        Gtk.FileChooserAction.OPEN))
+    add_dir_btn.connect("clicked", lambda *_: choose(
+        Gtk.FileChooserAction.SELECT_FOLDER))
+    clear_btn.connect("clicked",
+                      lambda *_: (store.clear(), refresh()))
+    free_check.connect("toggled", lambda *_: refresh())
+
+    def do_wipe():
+        paths = [r[0] for r in store]
+        files, total, warnings = collect_targets(paths)
+        dialog = Gtk.MessageDialog(
+            parent=win, modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text="¿Borrar %d archivo(s) (%s) de forma irreversible?"
+                 % (files, human(total)))
+        dialog.format_secondary_text(
+            SSD_WARNING + ("\n\nAvisos: " + "; ".join(warnings)
+                           if warnings else ""))
+        response = dialog.run()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK:
+            return
+        wipe_btn.set_sensitive(False)
+        mode = "zeros" if zeros.get_active() else "random"
+        n_passes = int(passes.get_value())
+        do_free = free_check.get_active()
+
+        def progress(_p, _pass, done, size):
+            frac = (done / size) if size else 1.0
+            GLib.idle_add(bar.set_fraction, min(frac, 1.0))
+
+        def work():
+            errors = []
+            done_files = done_bytes = 0
+            for path in paths:
+                f, t, errs = wipe_path(path, n_passes, mode,
+                                       progress=progress)
+                done_files += f
+                done_bytes += t
+                errors.extend(errs)
+            free_msg = ""
+            if do_free:
+                try:
+                    written = wipe_free_space(
+                        os.path.expanduser("~"), mode,
+                        progress=progress)
+                    free_msg = (" Espacio libre sobrescrito: %s."
+                                % human(written))
+                except (WipeError, OSError) as exc:
+                    errors.append("espacio libre: %s" % exc)
+
+            def finish():
+                store.clear()
+                bar.set_fraction(1.0)
+                msg = ("Borrados %d archivo(s), %s sobrescritos.%s"
+                       % (done_files, human(done_bytes), free_msg))
+                if errors:
+                    msg += " Errores: " + "; ".join(errors[:5])
+                status.set_text(msg)
+                refresh()
+                return False
+            GLib.idle_add(finish)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    wipe_btn.connect("clicked", lambda *_: do_wipe())
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    refresh()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli(sys.argv[1:]))

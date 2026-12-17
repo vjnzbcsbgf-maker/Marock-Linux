@@ -1,42 +1,81 @@
 #!/usr/bin/env bash
-# enroll-mok.sh — queue the Marock certificate for MOK enrollment on THIS
-# machine (run on the target, e.g. Mario's Lenovo, from a trusted Linux
-# booted with Secure Boot on; never in a VM without EFI variables).
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+# enroll-mok.sh — queue the Marock certificate for MOK enrollment (or
+# removal/rollback) on THIS machine. Run on the target (e.g. Mario's
+# Lenovo) from a trusted Linux booted via UEFI with Secure Boot on;
+# never in a VM without EFI variables.
 #
-# This only runs `mokutil --import`: it queues the request in shim NVRAM
-# variables. Enrollment itself happens at next reboot in MokManager
-# (blue screen): Enroll MOK -> Continue -> Yes -> one-time password ->
-# Reboot. Until that completes AND `mokutil --list-enrolled` shows the
-# certificate with Secure Boot enabled, Marock-signed GRUB/UKI will be
-# rejected by shim/firmware — or boot only because Secure Boot is off,
-# which is no protection at all.
+# This only queues a request in shim NVRAM variables (mokutil --import /
+# --delete). The change itself happens at next reboot in MokManager
+# (blue screen). Until enrollment completes AND `mokutil --list-enrolled`
+# shows the certificate with Secure Boot enabled, Marock-signed GRUB/UKI
+# will be rejected by shim/firmware — or boot only because Secure Boot
+# is off, which is no protection at all.
 #
-# Before running: compare the fingerprint printed here with the one
-# published out-of-band (release notes / second device). A .cer taken
-# from the same USB being trusted proves nothing by itself.
+# FINGERPRINT RULE (fail-closed): a .cer taken from the same USB being
+# trusted proves nothing by itself. This script therefore requires the
+# expected SHA-256 fingerprint from an OUT-OF-BAND source (release notes
+# checked on a second device, printed card, ...), via
+# --expected-fingerprint or by pasting it at the prompt, and refuses to
+# queue anything on mismatch. --yes alone does NOT skip this; only the
+# explicit --allow-unverified-fingerprint does (not recommended).
+#
+# BITLOCKER / DUAL-BOOT WARNING: enrolling or deleting a MOK, toggling
+# Secure Boot, or updating firmware changes the measured boot policy
+# (PCR 7). On a Windows dual-boot machine with BitLocker bound to the
+# TPM this can trigger BitLocker recovery at next Windows boot. Before
+# running this script, make sure the 48-digit BitLocker recovery key is
+# available (Microsoft account / printed copy) or suspend BitLocker
+# protection in Windows first. This script cannot check that for you.
 set -euo pipefail
 
-CER="" DRY_RUN=0 ASSUME_YES=0
+CER="" DRY_RUN=0 ASSUME_YES=0 ACTION="import"
+EXPECTED_FP="" ALLOW_UNVERIFIED_FP=0
 
 usage() {
     cat <<'EOF'
-Usage: enroll-mok.sh --cer FILE [--dry-run] [--yes]
+Usage: enroll-mok.sh --cer FILE [options]
 
-  --cer      DER certificate to enroll (marock-mok.cer)
-  --dry-run  print fingerprint + plan, queue nothing
-  --yes      skip the typed confirmation (fingerprint check is then
-             entirely on you; intended for scripted first-boot flows)
+Actions (default: --import):
+  --import        queue certificate enrollment (mokutil --import)
+  --delete        ROLLBACK: queue certificate removal (mokutil --delete).
+                  After removal completes in MokManager, Marock-signed
+                  binaries will no longer boot with Secure Boot on.
+  --status        read-only: Secure Boot state, enrolled/queued MOKs,
+                  and whether this cert is enrolled/queued. Queues nothing.
 
-Requires root (mokutil writes EFI variables) and a machine booted via
-UEFI with shim present. mokutil prompts for a one-time enrollment
-password; do NOT reuse the LUKS/boot passphrase.
+Options:
+  --cer FILE                  DER certificate (marock-mok.cer)
+  --expected-fingerprint HEX  SHA-256 fingerprint from an out-of-band
+                              source; colons/spaces/case are ignored.
+                              Mismatch = abort, nothing queued.
+  --allow-unverified-fingerprint
+                              DANGER: queue without fingerprint proof.
+                              Only for a cert you generated yourself on
+                              this machine. Never for a downloaded/USB cert.
+  --dry-run                   verify fingerprint + print plan, queue nothing
+  --yes                       skip the typed ENROLL/DELETE confirmation
+                              (fingerprint proof is still required)
+
+Requires root (mokutil writes EFI variables) and UEFI boot with shim.
+mokutil prompts for a one-time password; do NOT reuse the LUKS/boot
+passphrase. Dual-boot with Windows/BitLocker: have the BitLocker
+recovery key at hand before enrolling or deleting (see README).
 EOF
 }
 die() { echo "error: $*" >&2; exit 1; }
+warn() { echo "WARNING: $*" >&2; }
+need_value() { [[ $# -ge 2 && -n $2 ]] || die "$1 requires a value"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --cer)     CER=$2; shift 2 ;;
+        --cer)     need_value "$@"; CER=$2; shift 2 ;;
+        --expected-fingerprint) need_value "$@"; EXPECTED_FP=$2; shift 2 ;;
+        --allow-unverified-fingerprint) ALLOW_UNVERIFIED_FP=1; shift ;;
+        --import)  ACTION="import"; shift ;;
+        --delete)  ACTION="delete"; shift ;;
+        --status)  ACTION="status"; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --yes)     ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -49,56 +88,184 @@ done
 command -v openssl >/dev/null 2>&1 || die "openssl not installed"
 command -v mokutil >/dev/null 2>&1 || die "mokutil not installed (package: mokutil)"
 
+# --- Certificate inspection -------------------------------------------------
+cert_info=$(openssl x509 -inform DER -in "$CER" -noout \
+    -subject -issuer -dates -fingerprint -sha256 2>/dev/null) \
+    || die "$CER is not a readable DER X.509 certificate"
+ACTUAL_FP=$(printf '%s\n' "$cert_info" \
+    | sed -n 's/.*Fingerprint=//p' | tr -d ':[:space:]' | tr 'a-f' 'A-F')
+[[ $ACTUAL_FP =~ ^[0-9A-F]{64}$ ]] \
+    || die "could not extract a SHA-256 fingerprint from $CER"
+
 echo "Certificate: $CER"
-openssl x509 -inform DER -in "$CER" -noout -subject -issuer -dates
-openssl x509 -inform DER -in "$CER" -noout -fingerprint -sha256
-echo "Compare this SHA-256 fingerprint with the value published"
-echo "out-of-band before continuing. Mismatch = stop, do not enroll."
+printf '%s\n' "$cert_info"
+echo "SHA-256 fingerprint (grouped for visual comparison):"
+printf '%s' "$ACTUAL_FP" | sed 's/\(....\)/\1:/g; s/:$//'; echo
 
-if [[ $DRY_RUN -eq 1 ]]; then
-    echo "DRY-RUN: would check Secure Boot state, then run: mokutil --import $CER"
-    echo "Then: reboot -> MokManager (blue screen) -> Enroll MOK ->"
-    echo "Continue -> Yes -> one-time password -> Reboot; afterwards verify"
-    echo "with: mokutil --list-enrolled && mokutil --sb-state"
-    exit 0
+if ! openssl x509 -inform DER -in "$CER" -noout -checkend 0 >/dev/null 2>&1; then
+    die "certificate is expired (or not yet valid); do not enroll it"
+fi
+if ! openssl x509 -inform DER -in "$CER" -noout -checkend 31536000 >/dev/null 2>&1; then
+    warn "certificate expires within 12 months; plan re-enrollment before then"
 fi
 
-# Secure Boot state is evidence, not decoration: report it, and refuse to
-# queue enrollment where EFI variables are unavailable (VM/container) or
-# Secure Boot is plainly disabled (enrollment would prove nothing).
-if sb_state=$(mokutil --sb-state 2>&1); then
-    echo "Secure Boot state: $sb_state"
-    case "$sb_state" in
-        *enabled*) : ;;
-        *) die "Secure Boot is not enabled on this machine; enable it in firmware setup first, then re-run" ;;
-    esac
-else
-    die "cannot read Secure Boot state ($sb_state); run this on the target machine booted via UEFI, not in a VM without EFI variables"
-fi
+# --- Fingerprint proof (fail-closed) ----------------------------------------
+normalize_fp() { printf '%s' "$1" | tr -d ':[:space:]-' | tr 'a-f' 'A-F'; }
 
-if mokutil --test-key "$CER" >/dev/null 2>&1; then
-    echo "This certificate is already enrolled (mokutil --test-key). Nothing to do."
-    exit 0
-fi
+verify_fingerprint() {
+    if [[ -n $EXPECTED_FP ]]; then
+        local expected
+        expected=$(normalize_fp "$EXPECTED_FP")
+        [[ $expected =~ ^[0-9A-F]{64}$ ]] \
+            || die "--expected-fingerprint is not a SHA-256 fingerprint (64 hex chars)"
+        if [[ $expected != "$ACTUAL_FP" ]]; then
+            echo "error: FINGERPRINT MISMATCH — nothing queued." >&2
+            echo "  expected (out-of-band): $expected" >&2
+            echo "  actual   (this file)  : $ACTUAL_FP" >&2
+            echo "  HUELLA NO COINCIDE: no enrolar. El archivo no es el" >&2
+            echo "  certificado publicado o fue alterado en el camino." >&2
+            exit 1
+        fi
+        echo "Fingerprint verified against the out-of-band value. OK."
+        return 0
+    fi
+    if [[ $ALLOW_UNVERIFIED_FP -eq 1 ]]; then
+        warn "queueing WITHOUT fingerprint proof (--allow-unverified-fingerprint)."
+        warn "Only acceptable for a certificate generated by you, on this machine."
+        return 0
+    fi
+    if [[ $DRY_RUN -eq 1 || $ACTION == "status" ]]; then
+        echo "NOTE: no --expected-fingerprint given; a real import/delete"
+        echo "requires the out-of-band fingerprint and aborts on mismatch."
+        return 0
+    fi
+    if [[ ! -t 0 ]]; then
+        die "no --expected-fingerprint and stdin is not a terminal; refusing to queue an unverified certificate (see --allow-unverified-fingerprint if you really mean it)"
+    fi
+    echo "Paste the SHA-256 fingerprint from your OUT-OF-BAND source"
+    echo "(release notes on a second device / printed card). Copying it"
+    echo "from this same USB or screen proves nothing."
+    printf 'Expected fingerprint: '
+    local pasted
+    read -r pasted
+    EXPECTED_FP=$pasted
+    verify_fingerprint
+}
 
-if [[ $ASSUME_YES -eq 0 ]]; then
-    printf 'Type ENROLL to queue this certificate for MOK enrollment: '
-    read -r answer
-    [[ $answer == "ENROLL" ]] || die "aborted (confirmation not given)"
-fi
+print_preflight_warnings() {
+    cat <<'EOF'
+Before queueing, confirm:
+  * BitLocker/Windows dual-boot: enrolling or deleting a MOK (or
+    toggling Secure Boot) can trigger BitLocker recovery on next
+    Windows boot. Have the 48-digit recovery key ready, or suspend
+    BitLocker in Windows first. / Si hay Windows con BitLocker, ten a
+    la mano la clave de recuperacion de 48 digitos ANTES de seguir.
+  * You know another way to boot this machine (firmware boot menu,
+    Windows, a trusted live USB) if Marock stops booting afterwards.
+  * The one-time MokManager password you are about to set is NOT the
+    LUKS/boot passphrase and not any password you reuse elsewhere.
+EOF
+}
 
-echo "Queueing enrollment; mokutil will ask for a one-time password"
-echo "(used once in MokManager; do NOT reuse the LUKS/boot passphrase)."
-mokutil --import "$CER"
-
-cat <<'EOF'
+mokmanager_steps() {
+    if [[ $1 == "import" ]]; then
+        cat <<'EOF'
 Queued. Next steps, exactly:
   1. Reboot. MokManager (blue screen) must appear before the OS.
      If it does not, shim/mmx64.efi is missing or firmware skipped it:
      stop and diagnose; do not disable Secure Boot as a shortcut.
+     (A queued request stays queued; `mokutil --list-new` shows it,
+     `mokutil --revoke-import` cancels it before rebooting.)
   2. Enroll MOK -> Continue -> Yes -> enter the one-time password -> Reboot.
   3. Verify: mokutil --list-enrolled   (Marock cert, fingerprint matches)
              mokutil --sb-state        (SecureBoot enabled)
   4. Only then boot Marock Secure Mode. Reaching the boot/LUKS password
      prompt with Secure Boot still enabled is the first real proof.
 EOF
+    else
+        cat <<'EOF'
+Queued for DELETION (rollback). Next steps, exactly:
+  1. Reboot. MokManager (blue screen) must appear before the OS.
+     (`mokutil --list-delete` shows the queue; `mokutil --revoke-delete`
+     cancels it before rebooting.)
+  2. Delete MOK -> Continue -> Yes -> enter the one-time password -> Reboot.
+  3. Verify: mokutil --list-enrolled   (Marock cert no longer listed)
+             mokutil --sb-state        (still SecureBoot enabled)
+  4. Marock-signed GRUB/UKI will now be REJECTED with Secure Boot on.
+     That is the intended rollback effect, not a fault. Re-enroll with
+     --import (fingerprint proof again) to undo it.
+EOF
+    fi
+}
+
+if [[ $ACTION == "status" ]]; then
+    verify_fingerprint
+    echo "Secure Boot state:"
+    mokutil --sb-state || die "cannot read Secure Boot state; run on the target booted via UEFI (EFI variables unavailable here)"
+    echo "Enrolled MOKs:"
+    mokutil --list-enrolled || true
+    echo "Queued for enrollment (--list-new):"
+    mokutil --list-new || true
+    echo "Queued for deletion (--list-delete):"
+    mokutil --list-delete || true
+    if mokutil --test-key "$CER" >/dev/null 2>&1; then
+        echo "This certificate IS enrolled."
+    else
+        echo "This certificate is NOT enrolled (or state unreadable)."
+    fi
+    exit 0
+fi
+
+verify_fingerprint
+
+if [[ $DRY_RUN -eq 1 ]]; then
+    echo "DRY-RUN: would check Secure Boot state, then run: mokutil --$ACTION $CER"
+    print_preflight_warnings
+    mokmanager_steps "$ACTION"
+    exit 0
+fi
+
+[[ $(id -u) -eq 0 ]] || die "must run as root (mokutil writes EFI variables); use sudo"
+[[ -d /sys/firmware/efi ]] \
+    || die "not booted via UEFI (/sys/firmware/efi missing); boot the target in UEFI mode first"
+
+if sb_state=$(mokutil --sb-state 2>&1); then
+    echo "Secure Boot state: $sb_state"
+    case "$sb_state" in
+        *enabled*) : ;;
+        *) die "Secure Boot is not enabled on this machine; enable it in firmware setup first (BitLocker warning applies), then re-run" ;;
+    esac
+else
+    die "cannot read Secure Boot state ($sb_state); run this on the target machine booted via UEFI, not in a VM without EFI variables"
+fi
+
+enrolled=0
+mokutil --test-key "$CER" >/dev/null 2>&1 && enrolled=1
+if [[ $ACTION == "import" && $enrolled -eq 1 ]]; then
+    echo "This certificate is already enrolled (mokutil --test-key). Nothing to do."
+    exit 0
+fi
+if [[ $ACTION == "delete" && $enrolled -eq 0 ]]; then
+    die "this certificate is not enrolled; nothing to roll back (check --status; a queued-but-not-completed enrollment is cancelled with: mokutil --revoke-import)"
+fi
+
+print_preflight_warnings
+if [[ $ASSUME_YES -eq 0 ]]; then
+    if [[ $ACTION == "import" ]]; then
+        printf 'Type ENROLL to queue this certificate for MOK enrollment: '
+        read -r answer
+        [[ $answer == "ENROLL" ]] || die "aborted (confirmation not given); nothing queued"
+    else
+        echo "ROLLBACK: after deletion completes, Marock-signed binaries"
+        echo "will not boot on this machine with Secure Boot on."
+        printf 'Type DELETE to queue this certificate for MOK deletion: '
+        read -r answer
+        [[ $answer == "DELETE" ]] || die "aborted (confirmation not given); nothing queued"
+    fi
+fi
+
+echo "Queueing $ACTION; mokutil will ask for a one-time password"
+echo "(used once in MokManager; do NOT reuse the LUKS/boot passphrase)."
+mokutil "--$ACTION" "$CER"
+
+mokmanager_steps "$ACTION"

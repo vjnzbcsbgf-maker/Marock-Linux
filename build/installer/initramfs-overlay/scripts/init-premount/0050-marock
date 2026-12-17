@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock initramfs dispatcher (init-premount: before live-boot mounts the
 # system). marock.mode=setup  -> first-boot TTY wizard (provisions
 # encrypted BOOT+SYSTEM, then powers off). marock.mode=secure -> unlock

@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+"""Marock Verify — verifica una imagen descargada antes de flashear (GUI Gtk3).
+
+Comprueba SHA-256 de la ISO/.img contra un hash pegado y/o un
+SHA256SUMS, valida el SBOM SPDX y el manifest.json de build, cruza
+versiones y base Tails entre ellos, y verifica la firma Ed25519
+desacoplada del SHA256SUMS si se adjunta (.sig + clave pública).
+
+Todo en local, sin red, sin daemon y sin privilegios: solo lee los
+archivos que eliges. Límite honesto (también en la ventana): un
+SHA256SUMS sin firmar del mismo sitio que la imagen no prueba
+autenticidad; para eso hace falta la firma o un hash obtenido por
+un canal independiente.
+
+Modo CLI sin ventana: marock-verify --check IMAGEN [--sha256 HEX]
+[--sums SHA256SUMS] [--sbom sbom.json] [--manifest manifest.json]
+[--sig SHA256SUMS.sig --pubkey release-key.pub]
+(código de salida 0 solo si el veredicto es ok-*).
+"""
+import argparse
+import os
+import sys
+import threading
+
+for _p in ("/usr/local/lib",
+           os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "marock")) and _p not in sys.path:
+        sys.path.insert(0, os.path.normpath(_p))
+from marock import verify  # noqa: E402
+
+# Branding compartido Marock (mismo en todas las GUI).
+COLOR_BG = "#000000"
+COLOR_SURFACE = "#111111"
+COLOR_BORDER = "#333333"
+COLOR_ACCENT = "#00e5ff"
+COLOR_OK = "#3ddc84"
+COLOR_WARN = "#ffb300"
+COLOR_DANGER = "#ff5252"
+COLOR_MUTED = "#9e9e9e"
+
+
+def run_cli(args):
+    try:
+        result = verify.verify_image(
+            args.check, expected_sha256=args.sha256,
+            sums_path=args.sums, sbom_path=args.sbom,
+            manifest_path=args.manifest, sig_path=args.sig,
+            pubkey_path=args.pubkey)
+    except verify.VerifyError as exc:
+        print("✗ %s" % exc)
+        return 1
+    icon = {"ok": "✓", "warn": "⚠", "fail": "✗"}
+    for c in result["checks"]:
+        line = "%s %s" % (icon[c["level"]], c["title"])
+        if c["detail"]:
+            line += " — " + c["detail"]
+        print(line)
+    print(verify.VERDICT_TEXT[result["verdict"]])
+    return 0 if result["verdict"].startswith("ok-") else 1
+
+
+def run_gui():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, GLib, Gdk
+
+    css = """
+    window { background-color: %(bg)s; }
+    label, button, entry { color: #ffffff; }
+    button { background-color: %(surface)s; border: 1px solid %(border)s;
+             border-radius: 6px; padding: 6px 12px; }
+    button:hover { border-color: %(accent)s; }
+    button.suggested-action { background-color: %(accent)s; color: #000000;
+                              font-weight: bold; }
+    entry { background-color: %(surface)s; border: 1px solid %(border)s;
+            border-radius: 6px; padding: 6px; }
+    textview, textview text { background-color: %(surface)s; color: #ffffff; }
+    progressbar trough { background-color: %(surface)s;
+                         border: 1px solid %(border)s; }
+    progressbar progress { background-color: %(accent)s; }
+    .muted { color: %(muted)s; }
+    .title { font-size: 20px; font-weight: bold; }
+    """ % {"bg": COLOR_BG, "surface": COLOR_SURFACE,
+           "border": COLOR_BORDER, "accent": COLOR_ACCENT,
+           "muted": COLOR_MUTED}
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css.encode())
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Gtk.Window(title="Marock Verify")
+    win.set_default_size(680, 620)
+    win.connect("destroy", Gtk.main_quit)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    box.set_margin_start(16)
+    box.set_margin_end(16)
+    box.set_margin_top(16)
+    box.set_margin_bottom(16)
+    win.add(box)
+
+    title = Gtk.Label(label="ML · Marock Verify", xalign=0)
+    title.get_style_context().add_class("title")
+    box.pack_start(title, False, False, 0)
+    sub = Gtk.Label(
+        label="Verifica la imagen descargada antes de flashearla: "
+              "SHA-256, SBOM y manifiesto, todo en local y sin red. "
+              "Un SHA256SUMS sin firmar del mismo sitio no prueba "
+              "autenticidad: usa la firma o un hash de otro canal.",
+        xalign=0, wrap=True)
+    sub.get_style_context().add_class("muted")
+    box.pack_start(sub, False, False, 0)
+
+    choosers = {}
+
+    def add_chooser(key, label, patterns=None):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl = Gtk.Label(label=label, xalign=0)
+        lbl.set_size_request(190, -1)
+        row.pack_start(lbl, False, False, 0)
+        btn = Gtk.FileChooserButton(title=label,
+                                    action=Gtk.FileChooserAction.OPEN)
+        if patterns:
+            filt = Gtk.FileFilter()
+            for pat in patterns:
+                filt.add_pattern(pat)
+            btn.add_filter(filt)
+        row.pack_start(btn, True, True, 0)
+        clear = Gtk.Button(label="Quitar")
+        clear.get_accessible().set_name(
+            "Quitar selección de %s" % label)
+        btn.get_accessible().set_name("Elegir archivo: %s" % label)
+        clear.connect("clicked", lambda _b: btn.unselect_all())
+        row.pack_start(clear, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        choosers[key] = btn
+        return btn
+
+    add_chooser("image", "Imagen (.iso / .img) *",
+                ["*.iso", "*.img", "*"])
+    add_chooser("sums", "SHA256SUMS", ["SHA256SUMS*", "*.txt", "*"])
+    add_chooser("sbom", "SBOM (sbom.json)", ["*.json", "*"])
+    add_chooser("manifest", "Manifiesto (manifest.json)",
+                ["*.json", "*"])
+    add_chooser("sig", "Firma (.sig, opcional)", ["*.sig", "*"])
+    add_chooser("pubkey", "Clave pública (opcional)",
+                ["*.pub", "*.pem", "*"])
+
+    hash_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    hash_lbl = Gtk.Label(xalign=0)
+    hash_lbl.set_text_with_mnemonic("_Hash esperado (pegar)")
+    hash_lbl.set_size_request(190, -1)
+    hash_row.pack_start(hash_lbl, False, False, 0)
+    hash_entry = Gtk.Entry()
+    hash_entry.set_placeholder_text("64 caracteres hexadecimales (opcional)")
+    hash_lbl.set_mnemonic_widget(hash_entry)
+    hash_entry.get_accessible().set_name(
+        "Hash SHA-256 esperado, 64 caracteres hexadecimales, "
+        "opcional")
+    hash_row.pack_start(hash_entry, True, True, 0)
+    box.pack_start(hash_row, False, False, 0)
+
+    progress = Gtk.ProgressBar(show_text=True)
+    progress.set_text("Listo")
+    progress.get_accessible().set_name("Progreso de la verificación")
+    box.pack_start(progress, False, False, 0)
+
+    verdict = Gtk.Label(label="", xalign=0, wrap=True)
+    box.pack_start(verdict, False, False, 0)
+
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    results = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD)
+    results.get_accessible().set_name(
+        "Resultados de la verificación")
+    verdict.set_selectable(True)
+    scroll.add(results)
+    box.pack_start(scroll, True, True, 0)
+
+    state = {"cancel": False, "running": False}
+    btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    run_btn = Gtk.Button.new_with_mnemonic("_Verificar")
+    run_btn.get_style_context().add_class("suggested-action")
+    cancel_btn = Gtk.Button.new_with_mnemonic("_Cancelar")
+    cancel_btn.set_sensitive(False)
+    btn_row.pack_start(run_btn, True, True, 0)
+    btn_row.pack_start(cancel_btn, False, False, 0)
+    box.pack_start(btn_row, False, False, 0)
+
+    def show(result):
+        icon = {"ok": "✓", "warn": "⚠", "fail": "✗"}
+        lines = []
+        for c in result["checks"]:
+            line = "%s %s" % (icon[c["level"]], c["title"])
+            if c["detail"]:
+                line += "\n    " + c["detail"]
+            lines.append(line)
+        results.get_buffer().set_text("\n".join(lines))
+        verdict.set_text(verify.VERDICT_TEXT[result["verdict"]])
+        color = {"fail": COLOR_DANGER, "incomplete": COLOR_WARN}.get(
+            result["verdict"], COLOR_OK)
+        verdict.override_color(Gtk.StateFlags.NORMAL,
+                               Gdk.RGBA(*_rgba(color)))
+
+    def finish(result=None, error=None):
+        state["running"] = False
+        run_btn.set_sensitive(True)
+        cancel_btn.set_sensitive(False)
+        progress.set_fraction(1.0 if result else 0.0)
+        progress.set_text("Terminado" if result else "Error")
+        if error:
+            verdict.set_text("✗ %s" % error)
+            verdict.override_color(Gtk.StateFlags.NORMAL,
+                                   Gdk.RGBA(*_rgba(COLOR_DANGER)))
+        elif result:
+            show(result)
+        return False
+
+    def on_run(_btn):
+        if state["running"]:
+            return
+        image = choosers["image"].get_filename()
+        if not image:
+            verdict.set_text("⚠ Elige primero la imagen (.iso o .img).")
+            return
+        state.update(cancel=False, running=True)
+        run_btn.set_sensitive(False)
+        cancel_btn.set_sensitive(True)
+        verdict.set_text("Calculando SHA-256…")
+        progress.set_fraction(0.0)
+        kwargs = dict(
+            expected_sha256=hash_entry.get_text().strip() or None,
+            sums_path=choosers["sums"].get_filename(),
+            sbom_path=choosers["sbom"].get_filename(),
+            manifest_path=choosers["manifest"].get_filename(),
+            sig_path=choosers["sig"].get_filename(),
+            pubkey_path=choosers["pubkey"].get_filename(),
+            progress=lambda f: GLib.idle_add(
+                _set_progress, progress, f),
+            cancel=lambda: state["cancel"])
+
+        def work():
+            try:
+                result = verify.verify_image(image, **kwargs)
+                GLib.idle_add(finish, result, None)
+            except verify.VerifyError as exc:
+                GLib.idle_add(finish, None, str(exc))
+            except Exception as exc:  # nunca congelar ni tragar
+                GLib.idle_add(finish, None, "Error inesperado: %s" % exc)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    run_btn.connect("clicked", on_run)
+    cancel_btn.connect(
+        "clicked", lambda _b: state.update(cancel=True))
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+def _set_progress(bar, frac):
+    bar.set_fraction(min(max(frac, 0.0), 1.0))
+    bar.set_text("SHA-256… %d%%" % int(frac * 100))
+    return False
+
+
+def _rgba(hex_color):
+    h = hex_color.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)) + (1.0,)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="marock-verify",
+        description="Marock Verify: verifica SHA-256 + SBOM + "
+                    "manifiesto de una imagen Marock descargada "
+                    "antes de flashearla. Todo en local, sin red.",
+        epilog="Sin argumentos abre la ventana. Un SHA256SUMS sin "
+               "firmar no prueba autenticidad; adjunta .sig + clave "
+               "pública o pega un hash de un canal independiente.")
+    parser.add_argument("--check", metavar="IMAGEN",
+                        help="verifica sin ventana y sale con código "
+                             "0 solo si el veredicto es ok-*")
+    parser.add_argument("--sha256", metavar="HEX",
+                        help="hash esperado (64 hex)")
+    parser.add_argument("--sums", metavar="SHA256SUMS")
+    parser.add_argument("--sbom", metavar="sbom.json")
+    parser.add_argument("--manifest", metavar="manifest.json")
+    parser.add_argument("--sig", metavar="SHA256SUMS.sig")
+    parser.add_argument("--pubkey", metavar="release-key.pub")
+    args = parser.parse_args(argv)
+    if args.check:
+        return run_cli(args)
+    return run_gui()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Reference boot-integrity verifier (Agent 09, independent audit tool).
 
 Verifies a Marock Secure Mode signed manifest against on-disk artifacts.

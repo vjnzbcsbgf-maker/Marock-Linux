@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+"""Marock DNS guard: DNS only through Tor, enforced continuously.
+
+Tails' design (verified in the 7.19.1 squashfs): /etc/resolv.conf has
+`nameserver 127.0.0.1`, ferm redirects UDP 53 -> Tor DNSPort 5353 on
+loopback, NetworkManager has dns=none, nsswitch hosts is `files dns`
+(no mDNS, no systemd-resolved). Marock pins all of that in the overlay
+and this guard closes the runtime gaps:
+
+  * resolv.conf tampering/drift: any non-loopback nameserver, or
+    DHCP-style search/domain suffixes, is detected and the file is
+    rewritten back to the Tor-only form (atomic replace). A rogue
+    network or a stray tool cannot quietly repoint resolution at a
+    LAN/ISP resolver.
+  * nsswitch drift: mdns/resolve modules appearing in the hosts line
+    are reported (not auto-edited; that file is pinned by overlay).
+  * Avahi/mDNS: upstream enables avahi-daemon with wide-area DNS-SD.
+    glibc never uses it (no mdns in nsswitch), but apps can query it
+    over D-Bus and it broadcasts on the LAN. The guard runtime-masks
+    avahi-daemon.service/.socket once per boot (reversible:
+    `systemctl unmask --runtime avahi-daemon.service` + start; needed
+    only for .local printer/service discovery, off by design here).
+  * Status: /run/marock/dns-status.json (tmpfs, session only) with
+    ok/issues/last_fix for the GUI and audits. No query names, no
+    network traffic of its own, ever.
+
+Fail-soft: a guard error logs and retries next interval; it never
+blocks boot and never touches the clearnet netns (Unsafe Browser /
+captive portal keep their upstream separate resolv.conf).
+
+Usage: marock-dns-guard [--once]   (default: loop every 60 s)
+Env:   MAROCK_DNS_GUARD_INTERVAL (15..3600, default 60)
+       MAROCK_DNS_GUARD_NO_MASK=1  skip Avahi masking (tests/manual)
+       MAROCK_RESOLV_CONF / MAROCK_NSSWITCH_CONF / MAROCK_DNS_STATUS
+       override paths (tests).
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+RESOLV_CONF = os.environ.get("MAROCK_RESOLV_CONF", "/etc/resolv.conf")
+NSSWITCH_CONF = os.environ.get("MAROCK_NSSWITCH_CONF", "/etc/nsswitch.conf")
+STATUS_PATH = os.environ.get("MAROCK_DNS_STATUS",
+                             "/run/marock/dns-status.json")
+LOOPBACK = {"127.0.0.1", "::1"}
+CANONICAL = ("nameserver 127.0.0.1\n"
+             "options ndots:0 timeout:2 attempts:2 single-request\n")
+_NS_RE = re.compile(r"^\s*nameserver\s+(\S+)\s*$")
+_SEARCH_RE = re.compile(r"^\s*(search|domain)\s+\S")
+
+
+def audit_resolv(text):
+    """Return (ok, issues, fixed_text). Pure function, unit-tested."""
+    issues = []
+    nameservers = []
+    for line in text.splitlines():
+        m = _NS_RE.match(line)
+        if m:
+            nameservers.append(m.group(1))
+        elif _SEARCH_RE.match(line):
+            issues.append("search/domain suffix present (DHCP leak)")
+    if not nameservers:
+        issues.append("no nameserver (resolution would fail open-ended)")
+    for ns in nameservers:
+        if ns not in LOOPBACK:
+            issues.append("non-loopback nameserver %s (DNS leak path)" % ns)
+    ok = not issues
+    return ok, issues, (text if ok else CANONICAL)
+
+
+def audit_nsswitch(text):
+    """Return issues list for the hosts line. Pure function."""
+    for line in text.splitlines():
+        if re.match(r"^\s*hosts\s*:", line):
+            mods = line.split(":", 1)[1].split()
+            issues = []
+            for bad in ("mdns4", "mdns6", "mdns4_minimal", "mdns6_minimal",
+                        "mdns", "resolve"):
+                if bad in mods:
+                    issues.append("nsswitch hosts uses %s (LAN/stub DNS)"
+                                  % bad)
+            if "dns" not in mods:
+                issues.append("nsswitch hosts lacks dns module")
+            return issues
+    return ["nsswitch has no hosts line"]
+
+
+def _atomic_write(path, data, mode=0o644):
+    tmp = path + ".marock-tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def mask_avahi():
+    """Runtime-mask Avahi once; return note string. Never raises."""
+    if os.environ.get("MAROCK_DNS_GUARD_NO_MASK") == "1":
+        return "mask skipped (env)"
+    try:
+        r = subprocess.run(
+            ["systemctl", "mask", "--runtime",
+             "avahi-daemon.service", "avahi-daemon.socket"],
+            capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            subprocess.run(["systemctl", "stop", "avahi-daemon.service",
+                            "avahi-daemon.socket"],
+                           capture_output=True, text=True, timeout=15)
+            return "avahi runtime-masked"
+        return "avahi mask failed: %s" % (r.stderr.strip()[:200] or r.returncode)
+    except Exception as exc:  # noqa: BLE001 - guard must never die here
+        return "avahi mask error: %s" % exc
+
+
+def check_once(mask_note=None):
+    """One audit pass; fixes resolv.conf, writes status, returns dict."""
+    issues = []
+    fixed = False
+    try:
+        with open(RESOLV_CONF, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        text = ""
+        issues.append("resolv.conf unreadable/missing")
+    ok, resolv_issues, fixed_text = audit_resolv(text)
+    issues.extend(resolv_issues)
+    if not ok:
+        try:
+            _atomic_write(RESOLV_CONF, fixed_text)
+            fixed = True
+            print("marock-dns-guard: resolv.conf restored to Tor-only "
+                  "(%s)" % "; ".join(resolv_issues), file=sys.stderr)
+        except OSError as exc:
+            issues.append("resolv.conf rewrite failed: %s" % exc)
+    try:
+        with open(NSSWITCH_CONF, encoding="utf-8", errors="replace") as fh:
+            issues.extend(audit_nsswitch(fh.read()))
+    except OSError:
+        issues.append("nsswitch.conf unreadable/missing")
+    status = {
+        "ok": fixed or not issues,
+        "issues": issues,
+        "resolv_fixed": fixed,
+        "avahi": mask_note,
+        "checked_at": int(time.time()),
+        "resolver": "tor-dnsport-loopback",
+    }
+    try:
+        os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
+        _atomic_write(STATUS_PATH, json.dumps(status, sort_keys=True) + "\n",
+                      mode=0o644)
+    except OSError:
+        pass
+    return status
+
+
+def main(argv):
+    once = "--once" in argv
+    try:
+        interval = int(os.environ.get("MAROCK_DNS_GUARD_INTERVAL", "60"))
+    except ValueError:
+        interval = 60
+    interval = max(15, min(3600, interval))
+    note = mask_avahi()
+    print("marock-dns-guard: %s; checking every %ds" % (note, interval),
+          file=sys.stderr)
+    while True:
+        try:
+            check_once(mask_note=note)
+        except Exception as exc:  # noqa: BLE001 - fail-soft loop
+            print("marock-dns-guard: check failed: %s" % exc,
+                  file=sys.stderr)
+        if once:
+            return 0
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Self-test: build a tiny squashfs in a temp dir, build its verity tree,
 # verify it, then prove tampering and a wrong root hash are rejected.
 # Needs mksquashfs + veritysetup; needs NO root, loop device or /dev/mapper

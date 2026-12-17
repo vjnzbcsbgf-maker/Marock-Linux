@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # build-uki.sh — assemble (and optionally sign) the Marock Secure Mode UKI.
 #
 # A UKI is one PE binary: systemd-stub + .linux + .initrd + .cmdline + .osrel,
@@ -12,7 +14,7 @@ set -euo pipefail
 
 KERNEL="" INITRD="" CMDLINE_FILE="" OSREL_FILE="" STUB=""
 OUTPUT="" SIGN_KEY="" SIGN_CERT="" UNAME=""
-DRY_RUN=0 CHECK_DEPS=0
+DRY_RUN=0 CHECK_DEPS=0 FORCE=0
 
 usage() {
     cat <<'EOF'
@@ -34,11 +36,13 @@ Usage: build-uki.sh --kernel FILE --initrd FILE --cmdline-file FILE \
                   it ukify autodetects by scraping the kernel image (which
                   fails on non-kernel inputs). Ignored by objcopy fallback.
   --dry-run       print commands, write nothing
+  --force         overwrite --output if it already exists
   --check-deps    report tool availability and exit (0 = build+sign possible)
 EOF
 }
 
 die() { echo "error: $*" >&2; exit 1; }
+need_value() { [[ $# -ge 2 && -n $2 ]] || die "$1 requires a value"; }
 
 run() {
     if [[ $DRY_RUN -eq 1 ]]; then
@@ -98,16 +102,17 @@ check_deps() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --kernel)       KERNEL=$2; shift 2 ;;
-        --initrd)       INITRD=$2; shift 2 ;;
-        --cmdline-file) CMDLINE_FILE=$2; shift 2 ;;
-        --osrel-file)   OSREL_FILE=$2; shift 2 ;;
-        --stub)         STUB=$2; shift 2 ;;
-        --output)       OUTPUT=$2; shift 2 ;;
-        --sign-key)     SIGN_KEY=$2; shift 2 ;;
-        --sign-cert)    SIGN_CERT=$2; shift 2 ;;
-        --uname)        UNAME=$2; shift 2 ;;
+        --kernel)       need_value "$@"; KERNEL=$2; shift 2 ;;
+        --initrd)       need_value "$@"; INITRD=$2; shift 2 ;;
+        --cmdline-file) need_value "$@"; CMDLINE_FILE=$2; shift 2 ;;
+        --osrel-file)   need_value "$@"; OSREL_FILE=$2; shift 2 ;;
+        --stub)         need_value "$@"; STUB=$2; shift 2 ;;
+        --output)       need_value "$@"; OUTPUT=$2; shift 2 ;;
+        --sign-key)     need_value "$@"; SIGN_KEY=$2; shift 2 ;;
+        --sign-cert)    need_value "$@"; SIGN_CERT=$2; shift 2 ;;
+        --uname)        need_value "$@"; UNAME=$2; shift 2 ;;
         --dry-run)      DRY_RUN=1; shift ;;
+        --force)        FORCE=1; shift ;;
         --check-deps)   CHECK_DEPS=1; shift ;;
         -h|--help)      usage; exit 0 ;;
         *) die "unknown argument: $1 (see --help)" ;;
@@ -128,21 +133,49 @@ fi
 for f in "$KERNEL" "$INITRD" "$CMDLINE_FILE" "$OSREL_FILE" "$STUB"; do
     [[ -f $f ]] || die "input not found: $f"
 done
+# Never silently clobber a previously signed UKI: it may be the only
+# artifact matching an enrolled cert / published hash.
+if [[ -e $OUTPUT && $FORCE -eq 0 && $DRY_RUN -eq 0 ]]; then
+    die "output already exists: $OUTPUT (use --force to overwrite)"
+fi
+OUTPUT_DIR=$(dirname -- "$OUTPUT")
+[[ -d $OUTPUT_DIR ]] || die "output directory does not exist: $OUTPUT_DIR"
 if [[ -n $SIGN_KEY ]]; then
     [[ -f $SIGN_KEY ]] || die "signing key not found: $SIGN_KEY"
     [[ -f $SIGN_CERT ]] || die "signing cert not found: $SIGN_CERT"
     command -v sbsign >/dev/null 2>&1 || die "sbsign not installed; cannot sign (see --check-deps)"
+    # A group/world-readable signing key is already compromised for
+    # Secure Boot purposes; refuse rather than warn.
+    key_perms=$(stat -c '%a' "$SIGN_KEY" 2>/dev/null || echo "")
+    if [[ -n $key_perms ]] && (( (8#$key_perms & 8#077) != 0 )); then
+        die "signing key $SIGN_KEY has permissions $key_perms; chmod 600 it (and treat prior copies as exposed)"
+    fi
+    if command -v openssl >/dev/null 2>&1; then
+        cert_fp=$(openssl x509 -in "$SIGN_CERT" -fingerprint -sha256 -noout 2>/dev/null) \
+            || die "signing cert is not a readable PEM X.509 certificate: $SIGN_CERT"
+        echo "Signing cert $cert_fp"
+        openssl x509 -in "$SIGN_CERT" -noout -checkend 0 >/dev/null 2>&1 \
+            || die "signing certificate is expired (or not yet valid)"
+        key_mod=$(openssl rsa -in "$SIGN_KEY" -noout -modulus 2>/dev/null || true)
+        cert_mod=$(openssl x509 -in "$SIGN_CERT" -noout -modulus 2>/dev/null || true)
+        if [[ -n $key_mod && -n $cert_mod && $key_mod != "$cert_mod" ]]; then
+            die "signing key does not match signing cert (modulus mismatch); signing would produce an unverifiable UKI"
+        fi
+    fi
 fi
 
 # The command line ends up inside a signed but world-readable PE on the ESP.
 # Refuse anything that looks like a secret.
-if grep -Eiq '(passphrase|password|passwd|secret|token|private[_-]?key|cryptkey|keyfile)=' "$CMDLINE_FILE"; then
+if grep -Eiq '(passphrase|password|passwd|secret|token|private[_-]?key|cryptkey|keyfile|luks[^ ]*key|marock\.[^ ]*key)=' "$CMDLINE_FILE"; then
     die "cmdline file appears to contain a secret; secrets must never be embedded in a UKI"
 fi
 
 UNSIGNED_OUTPUT=$OUTPUT
 if [[ -n $SIGN_KEY ]]; then
     UNSIGNED_OUTPUT="${OUTPUT}.unsigned"
+    # Rollback: never leave the unsigned intermediate (or a partial
+    # signed output) behind on failure.
+    trap 'rm -f "$UNSIGNED_OUTPUT"' EXIT
 fi
 
 UKIFY=""
@@ -180,6 +213,17 @@ if [[ -n $SIGN_KEY ]]; then
     run sbsign --key "$SIGN_KEY" --cert "$SIGN_CERT" \
         --output "$OUTPUT" "$UNSIGNED_OUTPUT"
     run rm -f "$UNSIGNED_OUTPUT"
+    if [[ $DRY_RUN -eq 0 ]]; then
+        trap - EXIT
+        # Prove our own output verifies before calling it signed.
+        if command -v sbverify >/dev/null 2>&1; then
+            sbverify --cert "$SIGN_CERT" "$OUTPUT" >/dev/null 2>&1 \
+                || die "post-sign verification FAILED for $OUTPUT; do not ship it"
+            echo "Post-sign sbverify against signing cert: OK"
+        else
+            echo "WARNING: sbverify absent; signed output NOT verified" >&2
+        fi
+    fi
     if [[ $DRY_RUN -eq 1 ]]; then
         echo "DRY-RUN: nothing written; would sign UKI: $OUTPUT"
     else

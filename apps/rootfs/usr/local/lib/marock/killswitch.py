@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Killswitch: optional network kill switch (root-side backend).
 
 OPTIONAL and OFF by default (Mario's requirement). When armed, the
@@ -37,14 +39,17 @@ the final clean entry; it never touches disk in clear.
 """
 
 import base64
+import functools
 import hashlib
 import hmac
 import json
 import os
 import secrets
+import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 CONF_PATH = "/etc/marock/killswitch.conf"
@@ -75,26 +80,88 @@ def _default_runner(cmd):
         return (127, "", str(exc))
 
 
-def _atomic_write_json(path, data, mode=0o600):
+def _atomic_write_bytes(path, payload, mode=0o600):
     directory = os.path.dirname(path)
     if directory:
+        if os.path.islink(directory):
+            raise OSError("directory is a symlink: %s" % directory)
         os.makedirs(directory, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), secrets.token_hex(8))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0), mode)
+    try:
+        # fchmod BEFORE writing: umask must never leave a window
+        # where key material / state is group/world-readable.
+        os.fchmod(fd, mode)
+        while payload:
+            payload = payload[os.write(fd, payload):]
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp, path)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dir_fd = os.open(directory or ".", os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def _atomic_write_json(path, data, mode=0o600):
+    payload = (json.dumps(data, indent=2, sort_keys=True)
+               + "\n").encode("utf-8")
+    _atomic_write_bytes(path, payload, mode)
+
+
+def _read_json_file(path, max_bytes=262144, private=False):
+    """Read JSON without following symlinks.
+
+    State files in /run/marock and the persistence mirror live in
+    directories a less-privileged process may influence; a planted
+    symlink, a world-writable file, or a multi-MB blob must never
+    be trusted (or exhaust memory) in the root daemon/guard.
+    private=True additionally requires owner root/euid and 0600.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) \
+                    or info.st_size > max_bytes:
+                return None
+            if info.st_mode & 0o022:
+                return None
+            if private:
+                if info.st_uid not in (0, os.geteuid()) \
+                        or info.st_mode & 0o077:
+                    return None
+            elif info.st_uid not in (0, os.geteuid(), 1000):
+                return None
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = None
+                return json.load(fh)
+        finally:
+            if fd is not None:
+                os.close(fd)
+    except (OSError, ValueError):
+        return None
 
 
 def load_conf(conf_path=CONF_PATH):
     conf = dict(DEFAULT_CONF)
     for path in (conf_path, PERSISTENCE_CONF_PATH):
-        try:
-            with open(path, encoding="utf-8") as fh:
-                stored = json.load(fh)
-        except (OSError, ValueError):
-            continue
+        stored = _read_json_file(path, max_bytes=65536)
         if isinstance(stored, dict):
             for key in DEFAULT_CONF:
                 if isinstance(stored.get(key), bool):
@@ -104,7 +171,8 @@ def load_conf(conf_path=CONF_PATH):
 
 
 def save_conf(conf, conf_path=CONF_PATH):
-    clean = {key: bool(conf.get(key, DEFAULT_CONF[key]))
+    # Only a real True counts: bool("false") must never arm/disarm.
+    clean = {key: conf.get(key, DEFAULT_CONF[key]) is True
              for key in DEFAULT_CONF}
     _atomic_write_json(conf_path, clean)
     # Mirror to encrypted persistence only if already unlocked.
@@ -118,12 +186,16 @@ def save_conf(conf, conf_path=CONF_PATH):
 
 
 def _triggered_info(triggered_path=TRIGGERED_PATH):
-    try:
-        with open(triggered_path, encoding="utf-8") as fh:
-            info = json.load(fh)
-        return info if isinstance(info, dict) else {"since": None}
-    except (OSError, ValueError):
-        return None
+    # Strictly private: a spoofed triggered file (symlink,
+    # world-readable/writable, foreign owner) must not convince
+    # the guard/panic that the network is already cut.
+    info = _read_json_file(triggered_path, max_bytes=65536,
+                           private=True)
+    return info if isinstance(info, dict) else None
+
+
+# Public alias for the guard script.
+triggered_info = _triggered_info
 
 
 def tor_health(runner=None):
@@ -144,6 +216,10 @@ def tor_health(runner=None):
                 bootstrap = inner.get("bootstrap_percent")
         except Exception:
             bootstrap = None
+    if isinstance(bootstrap, bool) \
+            or not isinstance(bootstrap, (int, float)) \
+            or not (0 <= bootstrap <= 100):
+        bootstrap = None
     return {"running": running, "bootstrap": bootstrap}
 
 
@@ -180,15 +256,34 @@ def set_enabled(enabled, conf_path=CONF_PATH):
     conf["enabled"] = enabled
     save_conf(conf, conf_path)
     _record_event_safe("armed" if enabled else "disarmed")
-    return {"ok": True, "enabled": enabled}
+    result = {"ok": True, "enabled": enabled}
+    if not enabled and _triggered_info() is not None:
+        # Disarming never auto-restores: network stays cut until the
+        # explicit manual Restore (accidental-click safety).
+        result["warning"] = ("killswitch desactivado pero la red "
+                             "sigue cortada hasta Restaurar manual")
+        result["triggered"] = True
+    return result
 
 
 def panic(reason="manual", runner=None, conf_path=CONF_PATH,
           triggered_path=TRIGGERED_PATH, nft_path=NFT_PATH):
     """Cut all network NOW. Fail-closed: every layer attempted."""
     runner = runner or _default_runner
+    existing = _triggered_info(triggered_path)
+    if existing is not None and not existing.get("errors"):
+        # Already fully triggered: do not recount/rewrite state.
+        return {"ok": True, "triggered": True, "already": True,
+                "since": existing.get("since"),
+                "actions": existing.get("actions") or [],
+                "errors": []}
     conf = load_conf(conf_path)
     actions, errors = [], []
+    prior = {}
+    rc, out, _e = runner(["rfkill", "list", "wlan"])
+    prior["wlan_blocked"] = "Soft blocked: yes" in out
+    rc, out, _e = runner(["nmcli", "networking"])
+    prior["nm_networking"] = out.strip() or None
 
     def run(cmd, label):
         rc, _out, err = runner(cmd)
@@ -204,7 +299,8 @@ def panic(reason="manual", runner=None, conf_path=CONF_PATH,
         run(["nmcli", "networking", "off"], "NetworkManager networking off")
 
     info = {"since": int(time.time()), "reason": str(reason)[:200],
-            "actions": actions, "errors": errors}
+            "actions": actions, "errors": errors, "prior": prior,
+            "ok": not errors}
     try:
         _atomic_write_json(triggered_path, info)
     except OSError as exc:
@@ -215,32 +311,92 @@ def panic(reason="manual", runner=None, conf_path=CONF_PATH,
             "errors": errors, "since": info["since"]}
 
 
-def restore(runner=None, triggered_path=TRIGGERED_PATH):
+NETWORK_KILLED_PATH = "/run/marock/network-killed"
+
+
+def restore(runner=None, triggered_path=TRIGGERED_PATH,
+            network_killed_path=NETWORK_KILLED_PATH):
     """Manual restore: remove drop table, Wi-Fi back on.
 
     Bluetooth/WWAN stay blocked (Marock privacy defaults); only wlan
-    is unblocked. Explicit call only — never automatic.
+    is unblocked. Explicit call only — never automatic. Prior
+    rfkill/NM state captured at panic is respected, as is the
+    independent privacy network-kill: restoring the killswitch
+    must not silently re-enable a network the user cut elsewhere.
     """
     runner = runner or _default_runner
+    info = _triggered_info(triggered_path)
+    if info is None:
+        # No triggered state. After a reboot the tmpfs state is
+        # gone but rfkill/NM-off persist; allow restore only if
+        # our nft table actually exists, else never undo someone
+        # else's network kill / rfkill state.
+        rc, _out, _err = runner(
+            ["nft", "list", "table", "inet", "marock_killswitch"])
+        if rc != 0:
+            return {"ok": False, "triggered": False,
+                    "errors": ["killswitch no está activado; nada "
+                               "que restaurar"]}
+        info = {}
+    prior = info.get("prior") or {}
     actions, errors = [], []
 
-    def run(cmd, label, tolerate=False):
+    def run(cmd, label):
         rc, _out, err = runner(cmd)
-        if rc == 0 or tolerate:
+        if rc == 0:
             actions.append(label)
         else:
             errors.append("%s: %s" % (label, err.strip() or rc))
 
-    run(["nft", "delete", "table", "inet", "marock_killswitch"],
-        "tabla nftables eliminada", tolerate=True)
-    run(["rfkill", "unblock", "wlan"], "rfkill unblock wlan")
-    run(["nmcli", "networking", "on"], "NetworkManager networking on")
+    rc, _out, err = runner(
+        ["nft", "delete", "table", "inet", "marock_killswitch"])
+    if rc == 0:
+        actions.append("tabla nftables eliminada")
+    else:
+        # Delete failing is only OK if the table is really gone;
+        # claiming "restored" while the drop table lives is a lie
+        # in the dangerous direction.
+        rc2, _o, _e = runner(
+            ["nft", "list", "table", "inet", "marock_killswitch"])
+        if rc2 != 0:
+            actions.append("tabla nftables ya ausente")
+        else:
+            errors.append("tabla nftables sigue presente: %s"
+                          % (err.strip() or rc))
+    try:
+        privacy_killed = stat.S_ISREG(
+            os.lstat(network_killed_path).st_mode)
+    except OSError:
+        privacy_killed = False
+    if privacy_killed:
+        actions.append("network-kill de privacidad activo; "
+                       "wlan/NM se respetan")
+    else:
+        if prior.get("wlan_blocked"):
+            actions.append("wlan ya estaba bloqueada antes; "
+                           "se respeta")
+        else:
+            run(["rfkill", "unblock", "wlan"],
+                "rfkill unblock wlan")
+        if prior.get("nm_networking") == "disabled":
+            actions.append("NetworkManager ya estaba off; "
+                           "se respeta")
+        else:
+            run(["nmcli", "networking", "on"],
+                "NetworkManager networking on")
+    if errors:
+        # Keep the triggered state: status stays honest and the
+        # user can retry Restore instead of the guard fighting a
+        # half-restored network.
+        _record_event_safe("restore_failed", "; ".join(errors))
+        return {"ok": False, "triggered": True,
+                "actions": actions, "errors": errors}
     try:
         os.unlink(triggered_path)
     except OSError:
         pass
     _record_event_safe("restored")
-    return {"ok": not errors, "triggered": False, "actions": actions,
+    return {"ok": True, "triggered": False, "actions": actions,
             "errors": errors}
 
 
@@ -265,7 +421,8 @@ def should_trigger(conf, health, uptime_s, tor_down_since, now):
     """
     if not conf.get("enabled") or not conf.get("trigger_on_tor_down"):
         return (False, None)
-    if uptime_s is not None and uptime_s < BOOT_GRACE_SECONDS:
+    if uptime_s is None or uptime_s < BOOT_GRACE_SECONDS:
+        # Unknown uptime: assume we may still be in boot grace.
         return (False, None)
     unhealthy = (not health.get("running")) or (
         health.get("bootstrap") is not None
@@ -280,14 +437,10 @@ def should_trigger(conf, health, uptime_s, tor_down_since, now):
 
 
 def write_alert(message, alerts_path=ALERTS_PATH):
-    alerts = []
-    try:
-        with open(alerts_path, encoding="utf-8") as fh:
-            stored = json.load(fh)
-        if isinstance(stored, list):
-            alerts = stored
-    except (OSError, ValueError):
-        pass
+    # Size-capped, symlink-safe read: a planted multi-MB alerts
+    # file must not exhaust the guard's memory.
+    stored = _read_json_file(alerts_path, max_bytes=262144)
+    alerts = stored if isinstance(stored, list) else []
     alerts.append({"ts": int(time.time()), "source": "killswitch",
                    "message": str(message)[:300]})
     try:
@@ -310,7 +463,29 @@ _MAX_EVENTS = 500
 _log_key = None       # (enc_key, mac_key) in daemon memory only
 _log_cache = None     # decrypted log dict while unlocked
 _log_path_used = None
+_log_iters = LOG_PBKDF2_ITERS
 _boot_decision_cache = None
+# Serialize setup/unlock/record/shutdown: parallel PBKDF2 attempts
+# are a CPU DoS against the daemon, and interleaved record_event
+# writes can lose the session_clean marker.
+_log_lock = threading.RLock()
+_MAX_LOG_BYTES = 4 * 1024 * 1024
+_MAX_PASSPHRASE = 1024
+
+
+def _serialized(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _log_lock:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+def _safe_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _chacha20_block(key, counter, nonce):
@@ -352,26 +527,61 @@ def _chacha20_xor(key, nonce, data):
     return bytes(out)
 
 
-def _derive_keys(passphrase, salt):
+def _derive_keys(passphrase, salt, iters=LOG_PBKDF2_ITERS):
+    if not isinstance(passphrase, str) or not passphrase \
+            or len(passphrase) > _MAX_PASSPHRASE:
+        raise ValueError("contraseña del log inválida")
+    if not isinstance(salt, (bytes, bytearray)) or len(salt) != 16:
+        raise ValueError("salt del log inválido")
+    if isinstance(iters, bool) or not isinstance(iters, int) \
+            or not (LOG_PBKDF2_ITERS <= iters <= 5_000_000):
+        raise ValueError("iteraciones PBKDF2 fuera de rango")
+    # Domain separation: independent enc/mac keys via labelled HMAC
+    # over the PBKDF2 output, never raw halves used directly.
     material = hashlib.pbkdf2_hmac(
-        "sha256", passphrase.encode("utf-8"), salt,
-        LOG_PBKDF2_ITERS, dklen=64)
-    return material[:32], material[32:]
+        "sha256", passphrase.encode("utf-8"), salt, iters, dklen=32)
+    enc = hmac.new(material, b"marock-ks-log-enc-v1",
+                   hashlib.sha256).digest()
+    mac = hmac.new(material, b"marock-ks-log-mac-v1",
+                   hashlib.sha256).digest()
+    return enc, mac
 
 
-def encrypt_log(data, passphrase=None, keys=None, salt=None):
-    """JSON dict -> envelope dict {v,salt,nonce,ct,mac} base64."""
+def _envelope_mac(mac_key, iters, salt, nonce, ct):
+    # MAC covers the header too: tampering v/kdf/iters/cipher must
+    # fail verification, not silently change decryption parameters.
+    header = ("v=1;kdf=pbkdf2-sha256;iters=%d;"
+              "cipher=chacha20+hmac-sha256-etm;" % iters).encode()
+    return hmac.new(mac_key, header + salt + nonce + ct,
+                    hashlib.sha256).digest()
+
+
+def encrypt_log(data, passphrase=None, keys=None, salt=None,
+                iters=LOG_PBKDF2_ITERS):
+    """JSON dict -> envelope dict {v,salt,nonce,ct,mac} base64.
+
+    Fresh random 96-bit nonce per write under the same derived
+    key: nonce reuse would need a ~2^48-write birthday collision.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("log debe ser un dict")
     if keys is None:
         salt = salt or secrets.token_bytes(16)
-        keys = _derive_keys(passphrase, salt)
+        keys = _derive_keys(passphrase, salt, iters)
     else:
-        salt = salt or b""
+        if len(keys) != 2 or len(keys[0]) != 32 \
+                or len(keys[1]) != 32:
+            raise ValueError("claves del log inválidas")
+        if not salt or len(salt) != 16:
+            raise ValueError("salt del log inválido")
     nonce = secrets.token_bytes(12)
     plain = json.dumps(data, sort_keys=True).encode("utf-8")
+    if len(plain) > _MAX_LOG_BYTES:
+        raise ValueError("log demasiado grande")
     ct = _chacha20_xor(keys[0], nonce, plain)
-    mac = hmac.new(keys[1], salt + nonce + ct, hashlib.sha256).digest()
+    mac = _envelope_mac(keys[1], iters, salt, nonce, ct)
     b64 = lambda b: base64.b64encode(b).decode("ascii")  # noqa: E731
-    return {"v": 1, "kdf": "pbkdf2-sha256", "iters": LOG_PBKDF2_ITERS,
+    return {"v": 1, "kdf": "pbkdf2-sha256", "iters": iters,
             "cipher": "chacha20+hmac-sha256-etm",
             "salt": b64(salt), "nonce": b64(nonce),
             "ct": b64(ct), "mac": b64(mac)}
@@ -380,16 +590,29 @@ def encrypt_log(data, passphrase=None, keys=None, salt=None):
 def decrypt_log(envelope, passphrase=None, keys=None):
     """Envelope -> JSON dict. Raises ValueError on tamper/bad pass."""
     try:
-        salt = base64.b64decode(envelope["salt"])
-        nonce = base64.b64decode(envelope["nonce"])
-        ct = base64.b64decode(envelope["ct"])
-        mac = base64.b64decode(envelope["mac"])
+        if not isinstance(envelope, dict) \
+                or envelope.get("v") != 1 or \
+                envelope.get("kdf") != "pbkdf2-sha256" or \
+                envelope.get("cipher") != "chacha20+hmac-sha256-etm":
+            raise ValueError("versión/KDF/cifrado no soportado")
+        iters = envelope.get("iters", LOG_PBKDF2_ITERS)
+        if isinstance(iters, bool) or not isinstance(iters, int) \
+                or not (LOG_PBKDF2_ITERS <= iters <= 5_000_000):
+            raise ValueError("iteraciones PBKDF2 fuera de rango")
+        salt = base64.b64decode(envelope["salt"], validate=True)
+        nonce = base64.b64decode(envelope["nonce"], validate=True)
+        ct = base64.b64decode(envelope["ct"], validate=True)
+        mac = base64.b64decode(envelope["mac"], validate=True)
+        if len(salt) != 16 or len(nonce) != 12 or len(mac) != 32 \
+                or len(ct) > _MAX_LOG_BYTES:
+            raise ValueError("longitudes de salt/nonce/MAC inválidas")
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError("log cifrado corrupto: %s" % exc)
     if keys is None:
-        keys = _derive_keys(passphrase, salt)
-    expected = hmac.new(keys[1], salt + nonce + ct,
-                        hashlib.sha256).digest()
+        keys = _derive_keys(passphrase, salt, iters)
+    expected = _envelope_mac(keys[1], iters, salt, nonce, ct)
     if not hmac.compare_digest(expected, mac):
         raise ValueError("contraseña incorrecta o log manipulado "
                          "(MAC no coincide)")
@@ -420,30 +643,36 @@ def _resolve_log_path(log_path=None):
 
 
 def _store_key_file(keys, salt, key_path=LOG_KEY_PATH):
+    # Atomic O_EXCL tmp + fchmod before write: the previous
+    # predictable "<key>.tmp" with O_TRUNC followed symlinks, so a
+    # planted link in /run/marock turned this into a root write of
+    # key material to an attacker-chosen path.
     try:
-        os.makedirs(os.path.dirname(key_path), exist_ok=True)
         payload = json.dumps({
             "enc": base64.b64encode(keys[0]).decode("ascii"),
             "mac": base64.b64encode(keys[1]).decode("ascii"),
             "salt": base64.b64encode(salt).decode("ascii")})
-        tmp = key_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, key_path)
+        _atomic_write_bytes(key_path, payload.encode("utf-8"), 0o600)
     except OSError:
         pass
 
 
 def _load_key_file(key_path=LOG_KEY_PATH):
+    # Strictly private: a planted key file with attacker-known
+    # keys plus a matching forged log would spoof the boot
+    # decision (fake clean/armed) at shutdown-write time.
+    data = _read_json_file(key_path, max_bytes=65536, private=True)
+    if not isinstance(data, dict):
+        return None, None
     try:
-        with open(key_path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        keys = (base64.b64decode(data["enc"]),
-                base64.b64decode(data["mac"]))
-        return keys, base64.b64decode(data["salt"])
+        keys = (base64.b64decode(data["enc"], validate=True),
+                base64.b64decode(data["mac"], validate=True))
+        salt = base64.b64decode(data["salt"], validate=True)
     except Exception:
         return None, None
+    if len(keys[0]) != 32 or len(keys[1]) != 32 or len(salt) != 16:
+        return None, None
+    return keys, salt
 
 
 def _write_log(now=None):
@@ -454,7 +683,7 @@ def _write_log(now=None):
         return False
     path = _log_path_used or _resolve_log_path()[0]
     envelope = encrypt_log(_log_cache, keys=_log_key,
-                           salt=_log_salt)
+                           salt=_log_salt, iters=_log_iters)
     _atomic_write_json(path, envelope)
     return True
 
@@ -464,12 +693,13 @@ _log_salt = b""
 
 def _accumulate_armed(log, now):
     if log.get("armed_since"):
-        log["total_armed_seconds"] = int(
-            log.get("total_armed_seconds") or 0) + max(
-            0, now - int(log["armed_since"]))
+        log["total_armed_seconds"] = _safe_int(
+            log.get("total_armed_seconds")) + max(
+            0, now - _safe_int(log["armed_since"]))
         log["armed_since"] = now
 
 
+@_serialized
 def record_event(event, detail=None, now=None):
     """Append event + persist encrypted (clean=False pending)."""
     global _log_cache
@@ -488,7 +718,7 @@ def record_event(event, detail=None, now=None):
         _accumulate_armed(log, now)
         log["armed_since"] = None
     if event in ("triggered", "panic"):
-        log["trigger_count"] = int(log.get("trigger_count") or 0) + 1
+        log["trigger_count"] = _safe_int(log.get("trigger_count")) + 1
     prev = log.get("state") or {}
     log["state"] = {
         "enabled": bool(conf["enabled"]) or event == "armed" or
@@ -514,29 +744,45 @@ def _record_event_safe(event, detail=None):
         pass  # logging must never block panic/arm/restore
 
 
+@_serialized
 def log_setup(passphrase, log_path=None, key_path=LOG_KEY_PATH,
               now=None):
     """Set log passphrase; create or re-key-verify existing log."""
     global _log_key, _log_cache, _log_path_used, _log_salt
+    global _log_iters, _boot_decision_cache
     if not isinstance(passphrase, str) or \
-            len(passphrase) < LOG_MIN_PASSPHRASE:
-        raise ValueError("la contraseña del log debe tener al "
-                         "menos %d caracteres" % LOG_MIN_PASSPHRASE)
+            len(passphrase) < LOG_MIN_PASSPHRASE \
+            or len(passphrase) > _MAX_PASSPHRASE:
+        raise ValueError("la contraseña del log debe tener "
+                         "%d..%d caracteres"
+                         % (LOG_MIN_PASSPHRASE, _MAX_PASSPHRASE))
     now = int(now or time.time())
     path, persistent = _resolve_log_path(log_path)
-    existing = None
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as fh:
-            existing = json.load(fh)
-    if existing:
-        # Refuse to overwrite a log we cannot decrypt.
+    if os.path.lexists(path):
+        # ANY existing file must decrypt before setup proceeds:
+        # truncating the log to "{}" or garbage must not let a
+        # fresh setup silently erase the armed/unclean history
+        # the boot decision depends on.
+        existing = _read_json_file(path, max_bytes=_MAX_LOG_BYTES)
+        if not isinstance(existing, dict) or not existing:
+            raise ValueError(
+                "log cifrado existente corrupto/vacío; no se "
+                "sobrescribe (bórralo manualmente como root si "
+                "es intencional)")
         data, keys, salt = decrypt_log(existing, passphrase)
         _log_cache = data
+        _log_iters = existing.get("iters", LOG_PBKDF2_ITERS)
     else:
         salt = secrets.token_bytes(16)
         keys = _derive_keys(passphrase, salt)
         _log_cache = _empty_log(now)
+        _log_iters = LOG_PBKDF2_ITERS
     _log_key, _log_salt, _log_path_used = keys, salt, path
+    # This session's decision is "no auto-activate": setup (or a
+    # later unlock in the same process) must never panic based on
+    # markers this very session wrote.
+    _boot_decision_cache = dict(
+        boot_decision(_log_cache, now), should_auto_activate=False)
     _store_key_file(keys, salt, key_path)
     record_event("log_setup", now=now)
     result = {"ok": True, "path": path, "persistent": persistent,
@@ -557,43 +803,75 @@ def boot_decision(log, now=None):
         bool((log.get("state") or {}).get("triggered"))
     elapsed = None
     if last.get("time"):
-        elapsed = max(0, now - int(last["time"]))
+        elapsed = max(0, now - _safe_int(last["time"]))
+    # A prior session exists if anything was ever recorded. The
+    # old rule required last_shutdown, so arming in the very first
+    # session and then losing power never auto-activated.
+    had_prior = bool(last or log.get("armed_since")
+                     or _safe_int(log.get("boot_count"))
+                     or log.get("events"))
     return {
         "elapsed_seconds": elapsed,
         "was_armed": was_armed,
         "clean_shutdown": clean,
+        "had_prior_session": had_prior,
         "should_auto_activate": bool(was_armed and not clean
-                                     and last),
-        "total_armed_seconds": int(
-            log.get("total_armed_seconds") or 0),
-        "trigger_count": int(log.get("trigger_count") or 0),
-        "boot_count": int(log.get("boot_count") or 0),
+                                     and had_prior),
+        "total_armed_seconds": _safe_int(
+            log.get("total_armed_seconds")),
+        "trigger_count": _safe_int(log.get("trigger_count")),
+        "boot_count": _safe_int(log.get("boot_count")),
         "clock_caveat": ("hora del sistema puede ser incorrecta "
                          "antes de Tor/NTP; tiempo transcurrido "
                          "aproximado"),
     }
 
 
+@_serialized
 def log_unlock(passphrase, log_path=None, key_path=LOG_KEY_PATH,
                now=None):
     """Decrypt log, compute boot decision, mark new session."""
     global _log_key, _log_cache, _log_path_used, _log_salt
-    global _boot_decision_cache
+    global _boot_decision_cache, _log_iters
+    if not isinstance(passphrase, str) or not passphrase \
+            or len(passphrase) > _MAX_PASSPHRASE:
+        raise ValueError("contraseña del log inválida")
+    if _log_key is not None:
+        # Already unlocked in this process (setup or unlock): the
+        # log now carries this session's pending (unclean) marker,
+        # so recomputing would false-auto-activate.
+        decision = _boot_decision_cache or dict(
+            boot_decision(_log_cache or {}, now),
+            should_auto_activate=False)
+        return {"ok": True, "unlocked": True, "already": True,
+                "decision": decision,
+                "events": ((_log_cache or {}).get("events")
+                           or [])[-50:]}
     now = int(now or time.time())
     path, persistent = _resolve_log_path(log_path)
-    if not os.path.exists(path):
+    if not os.path.lexists(path):
         return {"ok": False, "error": "no hay log cifrado todavía; "
                                       "configúralo primero",
                 "path": path, "persistent": persistent}
-    with open(path, encoding="utf-8") as fh:
-        envelope = json.load(fh)
+    envelope = _read_json_file(path, max_bytes=_MAX_LOG_BYTES)
+    if not isinstance(envelope, dict):
+        raise ValueError("log cifrado corrupto")
     data, keys, salt = decrypt_log(envelope, passphrase)
     decision = boot_decision(data, now)
+    # Arming while the log was locked never reached the log state;
+    # the persisted conf is the other witness. Merge it so an
+    # armed+unclean boot still auto-activates.
+    if load_conf()["enabled"] and not decision["was_armed"]:
+        decision["was_armed"] = True
+        decision["should_auto_activate"] = bool(
+            not decision["clean_shutdown"]
+            and decision["had_prior_session"])
     _boot_decision_cache = decision
     _log_key, _log_salt, _log_path_used = keys, salt, path
+    _log_iters = envelope.get("iters", LOG_PBKDF2_ITERS)
     _log_cache = data
     _store_key_file(keys, salt, key_path)
-    data["boot_count"] = int(data.get("boot_count") or 0) + 1
+    data["boot_count"] = _safe_int(data.get("boot_count")) + 1
     record_event("boot", "auto_activate=%s"
                  % decision["should_auto_activate"], now=now)
     return {"ok": True, "path": path, "persistent": persistent,
@@ -615,23 +893,30 @@ def log_status(log_path=None):
     return result
 
 
+@_serialized
 def shutdown_write(now=None, log_path=None, key_path=LOG_KEY_PATH):
     """Called by marock-killswitch-log.service ExecStop (and daemon
     SIGTERM): final clean=true entry. Uses key from memory or the
     tmpfs key file. No key -> nothing written (log stays pending,
     which next boot reads as unclean — fail-safe direction)."""
     global _log_key, _log_cache, _log_path_used, _log_salt
+    global _log_iters
     now = int(now or time.time())
     path, _persistent = _resolve_log_path(log_path)
-    if _log_key is None:
-        keys, salt = _load_key_file(key_path)
-        if keys is None or not os.path.exists(path):
+    if _log_key is None or _log_cache is None:
+        if _log_key is not None:
+            keys, salt = _log_key, _log_salt
+        else:
+            keys, salt = _load_key_file(key_path)
+        if keys is None or not os.path.lexists(path):
             return {"ok": False, "error": "sin clave del log en "
                                           "memoria/tmpfs"}
-        with open(path, encoding="utf-8") as fh:
-            envelope = json.load(fh)
+        envelope = _read_json_file(path, max_bytes=_MAX_LOG_BYTES)
+        if not isinstance(envelope, dict):
+            return {"ok": False, "error": "log cifrado corrupto"}
         _log_cache, _log_key, _log_salt = decrypt_log(
             envelope, keys=keys)
+        _log_iters = envelope.get("iters", LOG_PBKDF2_ITERS)
         _log_path_used = path
     log = _log_cache
     _accumulate_armed(log, now)
@@ -645,21 +930,30 @@ def shutdown_write(now=None, log_path=None, key_path=LOG_KEY_PATH):
     return {"ok": True, "clean": True, "ts": now}
 
 
-def apply_boot_decision(runner=None, now=None):
+def apply_boot_decision(runner=None, now=None,
+                        triggered_path=TRIGGERED_PATH):
+    global _boot_decision_cache
     """If unlocked log says auto-activate, panic NOW (manual
     restore afterwards). Returns decision + panic result."""
     if _log_cache is None:
         return {"ok": False, "error": "log bloqueado"}
-    # Use the decision computed at unlock: after unlock the log
-    # already carries this session's pending (unclean) marker.
-    decision = _boot_decision_cache or boot_decision(
-        _log_cache, now)
+    # ONLY the decision computed at unlock: after unlock (or
+    # setup+arm in this same session) the log carries this
+    # session's pending marker, so recomputing here would panic
+    # on a healthy boot.
+    decision = _boot_decision_cache
+    if decision is None:
+        return {"ok": False, "activated": False,
+                "error": "sin decisión de arranque: desbloquea "
+                         "el log primero"}
     if not decision["should_auto_activate"]:
         return {"ok": True, "decision": decision,
                 "activated": False}
+    _boot_decision_cache = dict(decision,
+                                should_auto_activate=False)
     result = panic(reason="auto-activación: apagado anterior no "
                           "limpio con killswitch armado",
-                   runner=runner)
+                   runner=runner, triggered_path=triggered_path)
     return {"ok": result["ok"], "decision": decision,
             "activated": True, "panic": result}
 
@@ -683,5 +977,5 @@ def handle(action, params=None):
                     "error": data.get("error")}
         return {"ok": False,
                 "error": "acción killswitch desconocida: %s" % action}
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, TypeError) as exc:
         return {"ok": False, "error": str(exc)}

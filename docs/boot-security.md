@@ -13,7 +13,7 @@ verified there** (see §4 and §7).
 | Medium | Marock ISO (transport/live) | Installed Marock USB only |
 | Boot binaries | Upstream Tails shim/GRUB/kernel, unmodified | Marock-signed shim-chain binaries + UKI |
 | Secure Boot | Whatever upstream Tails provides, only if the ISO is bit-identical to upstream for those files | Only with enrolled Marock MOK/db key (§4) |
-| System at rest | ISO contents are public; integrity via published SHA-256 + signed release metadata, **not encryption** | Squashfs + dm-verity tree inside a LUKS2 partition (user passphrase) |
+| System at rest | ISO contents are public; integrity via published SHA-256 checksums (target design: signed release metadata; no Marock release key exists yet, current sums are unsigned), **not encryption** | Squashfs + dm-verity tree inside a LUKS2 partition (user passphrase) |
 | Root filesystem | Upstream Tails behaviour | Read-only verified squashfs, tmpfs overlay, optional separate LUKS2 persistence |
 
 Remastering the Tails ISO (prototype path) **breaks upstream Secure Boot

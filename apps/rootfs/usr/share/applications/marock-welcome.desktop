@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+[Desktop Entry]
+Type=Application
+Name=Marock Bienvenida
+Name[en]=Marock Welcome
+GenericName=Bienvenida y checklist de seguridad
+GenericName[en]=Welcome and security checklist
+Comment=Bienvenida de primera sesión con checklist de seguridad de solo lectura
+Comment[en]=First-session welcome with a read-only security checklist
+Exec=marock-welcome
+Icon=marock-welcome
+Terminal=false
+StartupNotify=true
+StartupWMClass=marock-welcome
+Categories=System;Security;
+Keywords=marock;bienvenida;welcome;checklist;seguridad;privacidad;primer arranque;

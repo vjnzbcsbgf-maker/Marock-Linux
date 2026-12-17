@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock apps integration: apps/rootfs embedded in the initrd of BOTH
 the installer .img and the remastered ISO, copied into the live rootfs
 at boot (init-bottom) in Normal and Secure modes, without ever touching
@@ -66,9 +68,12 @@ class TestInitBottomHook(unittest.TestCase):
     def test_hook_never_touches_luks(self):
         text = HOOK.read_text()
         for forbidden in ("cryptsetup", "cryptomount", "luksOpen",
-                          "dmsetup", "mount "):
+                          "dmsetup"):
             self.assertNotIn(forbidden, text,
                              f"hook must never touch LUKS ({forbidden})")
+        # No mount command (tmp.mount unit names for amnesia tmpfs are
+        # symlink enablement only, not mounting anything here).
+        self.assertNotRegex(text, r"(?m)^\s*mount\s")
 
     def test_hook_fail_soft_and_rootmnt(self):
         text = HOOK.read_text()
@@ -95,6 +100,97 @@ class TestInitBottomHook(unittest.TestCase):
         self.assertEqual(scripts[:len(UPSTREAM_INIT_BOTTOM)],
                          UPSTREAM_INIT_BOTTOM)
         self.assertEqual(scripts[-1], "0060-marock-apps")
+
+
+class TestHookMergeCopy(unittest.TestCase):
+    """Boot-speed merge copy: one cp -a per top-level entry, usrmerge
+    safe, functionally verified against a simulated live rootfs."""
+
+    def test_no_per_file_recursion_or_tar(self):
+        text = HOOK.read_text()
+        self.assertNotIn("copy_tree", text)
+        # tar extraction would replace lib -> usr/lib with a real dir.
+        self.assertNotRegex(text, r"(?m)^\s*tar\s")
+        self.assertIn('cp -a "${entry}" "${rootmnt}/"', text)
+        self.assertIn('cp -a "${entry}/." "${rootmnt}/${name}/"', text)
+
+    def test_staging_normalizes_usrmerge(self):
+        for script in (INSTALLER, REMASTER):
+            text = script.read_text()
+            self.assertIn("for merged in lib bin sbin", text, script.name)
+            self.assertIn("marock-rootfs/usr/${merged}", text, script.name)
+
+    def _run_hook(self, tmp, normalized):
+        src = Path(tmp) / "marock-rootfs"
+        dest = Path(tmp) / "rootmnt"
+        unit_dir = (src / "usr/lib/systemd/system" if normalized
+                    else src / "lib/systemd/system")
+        unit_dir.mkdir(parents=True)
+        (unit_dir / "marock-agentd.service").write_text(
+            "[Unit]\n[Install]\nWantedBy=multi-user.target\n")
+        # Timer-driven oneshot without WantedBy: hook must NOT
+        # boot-enable it (marock-tor-rotate.service shape).
+        (unit_dir / "marock-tor-rotate.service").write_text("[Unit]\n")
+        (src / "etc").mkdir(parents=True)
+        (src / "etc/marock.conf").write_text("marock\n")
+        (src / "usr/local/bin").mkdir(parents=True)
+        tool = src / "usr/local/bin/marock-control"
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+        # Simulated live rootfs: usrmerge symlinks + stock files.
+        (dest / "usr/lib").mkdir(parents=True)
+        (dest / "usr/bin").mkdir(parents=True)
+        (dest / "etc").mkdir(parents=True)
+        (dest / "lib").symlink_to("usr/lib")
+        (dest / "bin").symlink_to("usr/bin")
+        (dest / "etc/hostname").write_text("stock\n")
+        (dest / "etc/marock.conf").write_text("stock\n")
+        hook = Path(tmp) / "0060-marock-apps"
+        hook.write_text(HOOK.read_text().replace(
+            "src=/marock-rootfs", f"src={src}"))
+        proc = subprocess.run(
+            ["sh", str(hook)], capture_output=True, text=True,
+            env={"PATH": "/usr/bin:/bin", "rootmnt": str(dest)},
+            timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # usrmerge symlink intact, unit landed through it either way.
+        self.assertTrue((dest / "lib").is_symlink())
+        self.assertEqual((dest / "lib").readlink(), Path("usr/lib"))
+        self.assertTrue(
+            (dest / "usr/lib/systemd/system/marock-agentd.service")
+            .is_file())
+        wants = (dest / "usr/lib/systemd/system"
+                 / "multi-user.target.wants/marock-agentd.service")
+        self.assertTrue(wants.is_symlink())
+        self.assertEqual(wants.readlink(),
+                         Path("../marock-agentd.service"))
+        self.assertFalse(
+            (wants.parent / "marock-tor-rotate.service").is_symlink())
+        self.assertEqual((dest / "etc/marock.conf").read_text(), "marock\n")
+        self.assertEqual((dest / "etc/hostname").read_text(), "stock\n")
+        self.assertTrue(
+            (dest / "usr/local/bin/marock-control").stat().st_mode & 0o111)
+
+    def test_hook_normalized_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run_hook(tmp, normalized=True)
+
+    def test_hook_unnormalized_tree_merges_through_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run_hook(tmp, normalized=False)
+
+    def test_hook_missing_src_fail_soft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "rootmnt"
+            dest.mkdir()
+            hook = Path(tmp) / "0060-marock-apps"
+            hook.write_text(HOOK.read_text().replace(
+                "src=/marock-rootfs", f"src={tmp}/absent"))
+            proc = subprocess.run(
+                ["sh", str(hook)], capture_output=True, text=True,
+                env={"PATH": "/usr/bin:/bin", "rootmnt": str(dest)},
+                timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class TestDryRuns(unittest.TestCase):

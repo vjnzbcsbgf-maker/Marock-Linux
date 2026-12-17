@@ -1,0 +1,25 @@
+Marock Linux
+Copyright (C) 2026 the Marock Linux contributors.
+
+Marock Linux's own code and documentation are licensed under the GNU
+General Public License, version 3 or (at your option) any later version
+(SPDX: GPL-3.0-or-later). The full license text is in the LICENSE file
+in this repository and at /usr/share/common-licenses/GPL-3 in the image.
+
+Marock Linux is an independent derivative work based on Tails
+(https://tails.net), Copyright (C) Tails developers, GPL-3.0-or-later,
+and built from Debian GNU/Linux packages under their own licenses.
+It includes Tor and Tor Browser, unmodified, under their upstream
+licenses, and non-free firmware blobs under vendor licenses,
+redistributed as-is.
+
+Marock Linux is not Tails and is not affiliated with or endorsed by
+the Tails project, The Tor Project, Inc., or Debian. "Tails" and
+"Tor" (and the Onion logo) are trademarks of The Tor Project, Inc.
+"Debian" is a trademark of Software in the Public Interest, Inc.
+
+Per-component licenses, attribution, third-party inventory and the
+written offer for corresponding source are in the LICENSES/ directory
+of this repository and in docs/product/licensing.md. Per-package
+copyright notices inside the image live in /usr/share/doc/<pkg>/copyright
+and must be preserved in any redistribution.

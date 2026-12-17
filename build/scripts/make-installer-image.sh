@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build the flashable Marock installer USB image (v0.2.0-experimental).
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+# Build the flashable Marock installer USB image (version: MAROCK_VERSION).
 #
 # GPT disk image, write with Rufus (DD mode) or balenaEtcher:
 #   p1 MAROCK-ESP   FAT32 256 MiB  upstream signed shim+GRUB (EFI tree from
@@ -26,7 +28,7 @@ Usage: make-installer-image.sh [--dry-run] [--force] [--input ISO]
 
   --input ISO    verified Tails ISO (default: .cache/<pinned Tails ISO>)
   --output IMG   default: build/out/marock-linux-<ver>-installer-amd64.img
-  --version VER  default: 0.2.0-experimental
+  --version VER  default: MAROCK_VERSION from build/config.env
 EOF
 }
 
@@ -37,7 +39,7 @@ source "${SCRIPT_DIR}/common.sh"
 
 INPUT="${MAROCK_CACHE_DIR}/${TAILS_ISO_FILENAME}"
 OUTPUT=""
-VERSION="0.2.0-experimental"
+VERSION="${MAROCK_VERSION}"
 FORCE=0
 parse_common_flags "$@"
 args=("${REMAINING_ARGS[@]}")
@@ -67,7 +69,7 @@ if [ "${DRY_RUN}" = "1" ]; then
     exit 0
 fi
 
-require_cmd xorriso mformat mcopy mmd jq sha256sum python3 cpio gzip truncate dd
+require_cmd xorriso mformat mcopy mmd jq sha256sum python3 truncate dd find sort
 [ -f "${INPUT}" ] || die "input ISO not found: ${INPUT} (run fetch-verify.sh first)"
 if [ -e "${OUTPUT}" ] && [ "${FORCE}" = "0" ]; then
     die "output exists: ${OUTPUT} (use --force)"
@@ -113,6 +115,20 @@ if [ -d "${APPS_ROOTFS}" ] \
     && [ -n "$(find "${APPS_ROOTFS}" -type f -print -quit)" ]; then
     mkdir -p "${STAGING}/overlay/marock-rootfs"
     cp -Rd --preserve=mode,timestamps "${APPS_ROOTFS}/." "${STAGING}/overlay/marock-rootfs/"
+    # Normalize to the usrmerge layout (lib/ -> usr/lib/, bin/ -> usr/bin/,
+    # sbin/ -> usr/sbin/) so the init-bottom hook installs the tree with
+    # one recursive cp -a per top-level entry instead of a per-file shell
+    # recursion at every boot (boot-speed; hook still merges through a
+    # destination symlink if an unnormalized tree ever slips through).
+    for merged in lib bin sbin; do
+        if [ -d "${STAGING}/overlay/marock-rootfs/${merged}" ] \
+            && [ ! -L "${STAGING}/overlay/marock-rootfs/${merged}" ]; then
+            mkdir -p "${STAGING}/overlay/marock-rootfs/usr/${merged}"
+            cp -a "${STAGING}/overlay/marock-rootfs/${merged}/." \
+                "${STAGING}/overlay/marock-rootfs/usr/${merged}/"
+            rm -rf "${STAGING}/overlay/marock-rootfs/${merged}"
+        fi
+    done
     # Wallpaper PNG is binary (snapshot pushes are text-only):
     # generate it deterministically at build time.
     mkdir -p "${STAGING}/overlay/marock-rootfs/usr/share/backgrounds"
@@ -187,10 +203,19 @@ chmod 755 "${STAGING}/overlay/usr/bin/marock-wizard" \
           "${STAGING}/overlay/scripts/init-premount/0050-marock" \
           "${STAGING}/overlay/scripts/init-bottom/0060-marock-apps" \
           "${STAGING}/overlay/usr/sbin/cryptsetup"
-find "${STAGING}/overlay" -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
-(cd "${STAGING}/overlay" && find . | LC_ALL=C sort \
-    | cpio -o -H newc --owner 0:0 --reproducible 2>/dev/null \
-    | gzip -9 -n) > "${STAGING}/overlay.cpio.gz"
+# Bundled shared libs must stay executable in the canonical-mode cpio
+# (host cp may land them 0644 under some umasks).
+find "${STAGING}/overlay/usr/lib/x86_64-linux-gnu" -maxdepth 1 -type f \
+    -exec chmod 755 {} +
+# -h: stamp symlinks themselves, not their targets (systemd .wants).
+find "${STAGING}/overlay" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+# Same deterministic builder as remaster.sh. GNU cpio --reproducible
+# still preserved staging modes and symlink mtimes, so the overlay hash
+# depended on checkout umask and build time; make-overlay-cpio.py
+# canonicalizes modes/mtimes/uid/gid/order (see its docstring).
+python3 "${SCRIPT_DIR}/make-overlay-cpio.py" \
+    "${STAGING}/overlay" "${STAGING}/overlay.cpio.gz" \
+    --prefix "" --epoch "${SOURCE_DATE_EPOCH}"
 cat "${STAGING}/live/initrd.img" "${STAGING}/overlay.cpio.gz" \
     > "${STAGING}/live/initrd-marock.img"
 mv "${STAGING}/live/initrd-marock.img" "${STAGING}/live/initrd.img"
@@ -299,6 +324,9 @@ prompt (GRUB cryptodisk) before the menu. Default entry is Normal Mode
 (upstream Tails behavior). Secure Boot is NOT claimed until the Marock
 MOK key is enrolled. Base: Tails ${TAILS_VERSION} sha256=${TAILS_ISO_SHA256}
 EOF
+python3 "${SCRIPT_DIR}/make-sbom.py" --root "${MAROCK_REPO_ROOT}" \
+    --out "${STAGING}/payload/marock/sbom.json"
+log "SBOM written to payload marock/sbom.json"
 jq -n -S --arg version "${VERSION}" --arg tails "${TAILS_VERSION}" \
     --arg source_sha256 "${input_sha256}" \
     --argjson epoch "${SOURCE_DATE_EPOCH}" \
@@ -311,14 +339,32 @@ jq -n -S --arg version "${VERSION}" --arg tails "${TAILS_VERSION}" \
       layout:"p1 ESP FAT32, p2 MAROCKLIVE FAT32, free space for wizard-provisioned LUKS2 BOOT+SYSTEM"}' \
     > "${STAGING}/payload/marock/manifest.json"
 find "${STAGING}/esp" "${STAGING}/live" "${STAGING}/payload" \
-    -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
+    -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 # --- FAT partition images via mtools -------------------------------------------
+# mtools honors SOURCE_DATE_EPOCH for created directory/file timestamps
+# (exported by config.env). Directory-entry ORDER is the remaining FAT
+# variable: mcopy -s walks readdir order, which differs per host, so
+# copy trees entry-by-entry in LC_ALL=C sorted order instead.
+copy_tree_sorted() {  # IMG SRC_DIR DEST_DIR(::/ or ::)
+    local img="$1" src="$2" dest="$3" entry rel
+    while IFS= read -r -d '' entry; do
+        rel="${entry#"${src}"/}"
+        if [ -d "${entry}" ]; then
+            mmd -i "${img}" "${dest}${rel}" 2>/dev/null || true
+        elif [ "${rel}" = "${rel%/*}" ]; then
+            mcopy -i "${img}" "${entry}" "${dest}"
+        else
+            mcopy -i "${img}" "${entry}" "${dest}${rel%/*}/"
+        fi
+    done < <(find "${src}" -mindepth 1 -print0 | LC_ALL=C sort -z)
+}
 log "disk: $(df -h . | tail -1)"
 log "building ESP FAT32 image (${ESP_MIB} MiB)"
 truncate -s "${ESP_MIB}M" "${STAGING}/esp.img"
 mformat -i "${STAGING}/esp.img" -F -v MAROCKESP -N 4d41524f ::
-mcopy -i "${STAGING}/esp.img" -s "${STAGING}/esp/EFI" ::/
+mmd -i "${STAGING}/esp.img" ::EFI
+copy_tree_sorted "${STAGING}/esp.img" "${STAGING}/esp/EFI" "::EFI/"
 log "building MAROCKLIVE FAT32 image (${LIVE_MIB} MiB)"
 truncate -s "${LIVE_MIB}M" "${STAGING}/live.img"
 mformat -i "${STAGING}/live.img" -F -v MAROCKLIVE -N 4d41524c ::
@@ -326,7 +372,8 @@ mmd -i "${STAGING}/live.img" ::live
 mcopy -i "${STAGING}/live.img" "${STAGING}/live/vmlinuz" ::live/
 mcopy -i "${STAGING}/live.img" "${STAGING}/live/initrd.img" ::live/
 mcopy -i "${STAGING}/live.img" "${STAGING}/live/filesystem.squashfs" ::live/
-mcopy -i "${STAGING}/live.img" -s "${STAGING}/payload/marock" ::/
+mmd -i "${STAGING}/live.img" ::marock
+copy_tree_sorted "${STAGING}/live.img" "${STAGING}/payload/marock" "::marock/"
 # Free staging copies before final assembly (CI disk budget).
 rm -rf "${STAGING}/live" "${STAGING}/esp" "${STAGING}/payload" "${STAGING}/modroot" "${STAGING}/overlay"
 

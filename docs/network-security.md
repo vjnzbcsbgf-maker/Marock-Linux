@@ -1,5 +1,10 @@
 # Marock Linux — Network Security Architecture
 
+> **Design/model document** (Tails 7.19 baseline; current base 7.19.1).
+> Present-tense statements describe the intended model; implementation
+> is experimental and not yet leak-/hardware-tested end to end. Current
+> state: `README.md` honest limits.
+
 Owner: Agent 15 (Network Architecture Engineer). Baseline: Tails 7.19
 (2026-12-08; Tor client 0.4.9.18, Tor Browser 16.0.4, kernel 6.12.121),
 per `docs/BASELINE.md`. This document defines the strict network model,

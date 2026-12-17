@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Red por App
+Name[en]=Marock App Network
+GenericName=Red por aplicación
 Comment=Qué apps usan Tor y cuáles quedan sin red
+Comment[en]=Choose which apps use Tor and which stay offline
 Exec=marock-control --page appnet
-Icon=network-wired
+Icon=marock-appnet
 Terminal=false
-Categories=System;Security;
-Keywords=marock;privacidad;cifrado;tor;
+StartupNotify=true
+StartupWMClass=marock-control
+Categories=System;Security;Network;
+Keywords=marock;red;apps;tor;sin-red;privacidad;

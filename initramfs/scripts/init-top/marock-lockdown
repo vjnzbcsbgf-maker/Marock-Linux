@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Defense in depth for Marock Secure Mode: if an earlier initramfs stage
 # fails, panic() must not offer an unauthenticated rescue shell.
 # Installed as scripts/init-top/marock-lockdown.

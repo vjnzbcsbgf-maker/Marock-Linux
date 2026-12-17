@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Anti-Stingray guard: rogue-network monitor loop.
 
-Every 30 s runs stingray.guard_check(): evil-twin / BSSID-pin /
+Every 60 s runs stingray.guard_check(): evil-twin / BSSID-pin /
 gateway-MAC / rogue-DHCP / LAN-DNS heuristics. On high or critical
 findings it writes /run/marock/alerts.json, logs to the journal,
 notifies the amnesia desktop session when reachable, and — only if
@@ -15,93 +17,170 @@ Honest scope: this cannot detect a cellular IMSI catcher (no SDR /
 modem radio on this laptop); it kills the WWAN surface and defends
 the Wi-Fi side. See stingray.py docstring.
 """
-import json
-import os
-import subprocess
 import sys
 import time
 
 sys.path.insert(0, "/usr/local/lib/marock")
 try:
+    import notify as marock_notify
     import stingray
 except Exception as exc:  # pragma: no cover - boot environment
     print("marock-stingray-guard: stingray module unavailable: %s" % exc,
           file=sys.stderr)
     sys.exit(0)
 
-INTERVAL = 30
+INTERVAL = 60  # full Wi-Fi scan each cycle: 60 s halves radio/battery cost vs 30 s, still catches evil-twin joins within a minute
 DISCONNECT_TYPES = ("connected_evil_twin", "gateway_mac_changed",
                     "rogue_dhcp", "security_changed")
+# Findings that must be seen in two consecutive cycles before they can
+# disconnect: a single spoofed ARP reply / transient lease must not be
+# a one-packet disconnect button. connected_evil_twin is persistent
+# joined state (not a transient packet), so it acts immediately.
+# gateway_mac_changed/rogue_dhcp are already confirmed across two
+# sightings inside stingray.guard_check(); confirming again here
+# would delay response to ~3 cycles. security_changed is scan-based.
+CONFIRM_TYPES = ("security_changed",)
+_pending = {}
+
+
+def _clean(text, limit=512):
+    return "".join(ch if (ord(ch) >= 0x20
+                          and not 0x7f <= ord(ch) <= 0x9f) else " "
+                   for ch in str(text))[:limit]
 
 
 def log(msg):
-    print("marock-stingray-guard: %s" % msg, flush=True)
+    # detail_es embeds attacker SSIDs: never let ESC/control sequences
+    # reach the journal/terminal.
+    print("marock-stingray-guard: %s" % _clean(msg), flush=True)
 
 
-def notify(title, body):
-    """Best-effort desktop notification to the amnesia session."""
-    bus = "/run/user/1000/bus"
-    if not os.path.exists(bus):
-        return
-    try:
-        subprocess.run(
-            ["runuser", "-u", "amnesia", "--", "env",
-             "DBUS_SESSION_BUS_ADDRESS=unix:path=%s" % bus,
-             "notify-send", "-u", "critical", title, body],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=10, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+def notify(title, body, key):
+    """Desktop notice via the unified helper (anti-spam cooldown).
+
+    key identifies the alert kind: repeats of the same key inside
+    the cooldown are suppressed and counted, never spammed — the
+    auto-disconnect notice below used to fire every 60 s cycle.
+    """
+    result = marock_notify.send(title, body, key=key,
+                                urgency="critical")
+    if result["suppressed"] not in (None, "cooldown", "global_cap"):
+        log("notificación no entregada (%s): %s"
+            % (result["suppressed"], title))
+    return result
 
 
 def write_alerts(findings):
-    try:
-        os.makedirs(os.path.dirname(stingray.ALERTS_PATH), exist_ok=True)
-        tmp = stingray.ALERTS_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"at": int(time.time()), "findings": findings},
-                      fh, ensure_ascii=False)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, stingray.ALERTS_PATH)
-    except OSError as exc:
-        log("no se pudo escribir alerts.json: %s" % exc)
+    # Unified alerts.json: replacing findings preserves alerts
+    # recorded by other guards (killswitch) and vice versa.
+    result = marock_notify.set_findings(
+        findings, alerts_path=stingray.ALERTS_PATH)
+    if not result["ok"]:
+        log("no se pudo escribir alerts.json: %s" % result["error"])
+
+
+def disconnect_candidates(findings, connection, pending):
+    """Findings allowed to force a disconnect, + next pending state.
+
+    Gating against attacker-forced disconnect (DoS): a finding about
+    some AP merely *seen* in a scan (e.g. security_changed from a
+    spoofed pinned BSSID nearby, which anyone can transmit) must never
+    disconnect the joined network. Only findings about the AP we are
+    actually joined to count, and transient ones need confirmation in
+    two consecutive cycles.
+    """
+    joined_bssid = ((connection or {}).get("bssid") or "").upper()
+    ready, next_pending = [], {}
+    for f in findings:
+        if f.get("type") not in DISCONNECT_TYPES:
+            continue
+        if not joined_bssid or \
+                (f.get("bssid") or "").upper() != joined_bssid:
+            continue
+        key = (f["type"], joined_bssid)
+        if f["type"] in CONFIRM_TYPES and key not in pending:
+            next_pending[key] = True
+            continue
+        ready.append(f)
+    return ready, next_pending
+
+
+_last_signature = None
+_last_notified = 0.0
+_cycle = 0
+RENOTIFY_SECONDS = 600  # same findings: re-alert at most every 10 min
 
 
 def one_cycle():
+    global _last_signature, _last_notified, _pending, _cycle
     conf = stingray.guard_config()
     if not conf.get("enabled", True):
+        _pending = {}
         return
-    result = stingray.guard_check()
+    _cycle += 1
+    # Cached NM scan most cycles; force a radio rescan every 5th
+    # (~5 min) so new evil twins are seen without constant scanning.
+    result = stingray.guard_check(rescan=(_cycle % 5 == 1))
     serious = [f for f in result["findings"]
                if f["severity"] in ("high", "critical")]
+    # Disconnect gating runs every cycle (not only on fresh alerts:
+    # a reconnect to the same suspect AP must disconnect again, and
+    # confirmation needs a second consecutive sighting).
+    suspect_joined, _pending = disconnect_candidates(
+        serious, result.get("connection"), _pending)
     if not serious:
+        if _last_signature is not None:
+            write_alerts([])  # clear stale alerts for the GUI
+        _last_signature = None
         return
-    write_alerts(serious)
-    for f in serious:
-        log("[%s] %s: %s" % (f["severity"], f["type"], f["detail_es"]))
-    worst = serious[0]
-    notify("Marock Anti-Stingray: red sospechosa",
-           worst["detail_es"])
-    suspect_joined = [f for f in serious
-                      if f["type"] in DISCONNECT_TYPES]
+    signature = tuple(sorted((f["type"], f.get("bssid", ""))
+                             for f in serious))
+    now = time.time()
+    fresh = signature != _last_signature
+    if fresh or now - _last_notified >= RENOTIFY_SECONDS:
+        write_alerts(serious)
+        for f in serious[:32]:
+            log("[%s] %s: %s" % (f["severity"], f["type"],
+                                  f["detail_es"]))
+        # Key = finding signature: a NEW suspect set notifies at
+        # once; the same set is held by the helper cooldown too.
+        notify("Marock Anti-Stingray: red sospechosa",
+               serious[0]["detail_es"],
+               key="stingray:findings:%s" % ",".join(
+                   "%s@%s" % pair for pair in signature))
+        _last_signature = signature
+        _last_notified = now
     if suspect_joined and conf.get("autodisconnect", True):
         res = stingray.disconnect_wifi(
             device=result["connection"].get("device"))
         log("auto-desconexión Wi-Fi: %s" % res)
+        # Disconnect still runs every cycle (reconnect = disconnect
+        # again) but the notice is cooldown-limited by key.
         notify("Marock Anti-Stingray: Wi-Fi desconectado",
                "Te uniste a un AP sospechoso (%s). Revisa la app "
                "Marock Anti-Stingray antes de reconectar."
+               % suspect_joined[0]["type"],
+               key="stingray:disconnected:%s"
                % suspect_joined[0]["type"])
 
 
 def main():
     log("iniciando monitor anti redes falsas (cada %ds)" % INTERVAL)
+    errors = 0
+    last_error = None
     while True:
+        sleep_for = INTERVAL
         try:
             one_cycle()
+            errors = 0
+            last_error = None
         except Exception as exc:  # fail-soft, never crash-loop the net
-            log("error en ciclo de guardia: %s" % exc)
-        time.sleep(INTERVAL)
+            errors += 1
+            if str(exc) != last_error:
+                log("error en ciclo de guardia: %s" % exc)
+                last_error = str(exc)
+            sleep_for = min(300, INTERVAL * 2 ** errors)
+        time.sleep(sleep_for)
 
 
 if __name__ == "__main__":

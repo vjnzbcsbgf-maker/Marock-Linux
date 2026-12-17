@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # check-tor-enforcement.sh — LOCAL-ONLY Tor enforcement checks for a booted
 # Marock/Tails system. Sends NO network traffic, writes nothing, needs no
 # root (root-only checks report SKIP). Run as user "amnesia".

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Secure Mode boot script for initramfs-tools.
 # Installed as /usr/share/initramfs-tools/scripts/marock (or
 # /etc/initramfs-tools/scripts/marock) and selected with boot=marock on the
@@ -35,12 +37,28 @@ MAROCK_CMD_UMOUNT=umount
 MAROCK_CMD_POWEROFF=poweroff
 MAROCK_CMD_SLEEP='sleep'
 MAROCK_CMD_SYNC='sync'
+MAROCK_CMD_SHA256SUM=sha256sum
+# Pin every path the library would otherwise take from the environment:
+# unknown cmdline parameters become init environment variables, so an
+# unpinned MAROCK_PUBKEY_PATH / MAROCK_SYSTEM_MOUNT / mapper dir could
+# redirect verification to attacker-chosen files.
+MAROCK_PUBKEY_PATH=/etc/marock/marock-release.pubkey.pem
+MAROCK_DEV_BY_UUID_DIR=/dev/disk/by-uuid
+MAROCK_DEV_BY_PARTLABEL_DIR=/dev/disk/by-partlabel
+MAROCK_SYSTEM_MOUNT=/lib/live/mount/medium
+MAROCK_LOWER_MOUNT=/lib/live/mount/rootfs/filesystem.squashfs
+MAROCK_OVERLAY_MOUNT=/run/marock/overlay
+MAROCK_STATE_DIR=/run/marock
+MAROCK_MAPPER_DIR=/dev/mapper
 MAROCK_ROOTMNT=${rootmnt:-/root}
 export MAROCK_FAIL_ACTION MAROCK_ALLOW_NONBLOCK MAROCK_CMDLINE_FILE \
     MAROCK_CONFIG_FILE MAROCK_ROOTMNT MAROCK_CMD_CRYPTSETUP \
     MAROCK_CMD_VERITYSETUP MAROCK_CMD_OPENSSL MAROCK_CMD_BLKID \
     MAROCK_CMD_LOSETUP MAROCK_CMD_MOUNT MAROCK_CMD_UMOUNT \
-    MAROCK_CMD_POWEROFF MAROCK_CMD_SLEEP MAROCK_CMD_SYNC
+    MAROCK_CMD_POWEROFF MAROCK_CMD_SLEEP MAROCK_CMD_SYNC \
+    MAROCK_CMD_SHA256SUM MAROCK_PUBKEY_PATH MAROCK_DEV_BY_UUID_DIR \
+    MAROCK_DEV_BY_PARTLABEL_DIR MAROCK_SYSTEM_MOUNT MAROCK_LOWER_MOUNT \
+    MAROCK_OVERLAY_MOUNT MAROCK_STATE_DIR MAROCK_MAPPER_DIR
 
 # shellcheck source=/dev/null
 . /lib/marock/marock-common.sh

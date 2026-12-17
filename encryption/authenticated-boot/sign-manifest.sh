@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Sign a Marock authenticated-boot manifest with an Ed25519 release key.
 #
 # Preferred backend: minisign (Ed25519, trusted comments, tiny verifier).

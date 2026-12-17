@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Cámara y Micrófono
-Comment=Activar o desactivar cámara y micrófono a nivel sistema
+Name[en]=Marock Camera & Microphone
+GenericName=Privacidad de sensores
+Comment=Activar o desactivar cámara, micrófono, GPS y Bluetooth a nivel sistema
+Comment[en]=Enable or disable camera and microphone at system level
 Exec=marock-control --page privacy
-Icon=camera-web
+Icon=marock-privacy
 Terminal=false
+StartupNotify=true
+StartupWMClass=marock-control
 Categories=System;Security;
-Keywords=marock;privacidad;cifrado;tor;
+Keywords=marock;cámara;micrófono;gps;bluetooth;privacidad;

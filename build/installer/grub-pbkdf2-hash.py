@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Generate/verify a GRUB password_pbkdf2 hash without grub-mkpasswd-pbkdf2.
 
 Format (GRUB grub-core/lib/pbkdf2.c):

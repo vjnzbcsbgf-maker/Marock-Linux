@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Espacio Persistente (Marock)
+Name[en]=Persistent Storage (Marock)
+GenericName=Persistencia cifrada
 Comment=Persistencia cifrada LUKS2 de Marock (sustituye a la de Tails)
+Comment[en]=Marock LUKS2 encrypted persistence (replaces the Tails one)
 Exec=marock-control --page persistence
-Icon=drive-removable-media
+Icon=marock-persistence
 Terminal=false
+StartupNotify=true
+StartupWMClass=marock-control
 Categories=System;Security;
-Keywords=marock;privacidad;cifrado;tor;
+Keywords=marock;persistencia;luks2;cifrado;tails;

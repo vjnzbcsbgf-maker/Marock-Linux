@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+# Marock amnesia: /var/tmp is RAM too — nothing session-shaped may
+# survive on disk by hiding in the "persistent temp" directory.
+[Unit]
+Description=Marock amnesic /var/tmp (tmpfs, nosuid,nodev,noexec)
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target
+
+[Mount]
+What=tmpfs
+Where=/var/tmp
+Type=tmpfs
+Options=mode=1777,strictatime,nosuid,nodev,noexec,size=25%
+
+[Install]
+WantedBy=local-fs.target

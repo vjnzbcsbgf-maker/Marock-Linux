@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Tamper tests for the Marock boot-integrity manifest verifier (Agent 09).
 # Builds a synthetic installed-USB layout in a temp dir with an ephemeral
 # Ed25519 key, then proves each tampering class is rejected (fail closed)

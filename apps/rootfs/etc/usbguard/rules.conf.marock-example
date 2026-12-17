@@ -1,27 +1,19 @@
-# Marock USBGuard baseline -- EXAMPLE, deliberately NOT installed as
-# rules.conf. Tails already ships and manages its own USBGuard policy;
-# silently overriding it could break the boot USB, keyboards, or the
-# Tails first-boot device allowlisting. Integration step (needs a
-# physical Lenovo test): merge these rules into the Tails-managed
-# policy, or point USBGuard at this file only in Secure Mode after
-# verifying HID + boot stick still work.
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+# SUPERSEDED — do not install this file, and do not resurrect its
+# old contents. The active policy now lives next to it:
+#   usbguard-daemon.conf  (present-at-boot allow, inserted block,
+#                          implicit block, root-only IPC)
+#   rules.conf            (pure hubs only; everything else implicit
+#                          block, approvable per device/session)
+# Rationale, approval workflow and honest limits:
+#   docs/product/usbguard.md
 #
-# Intent: allow HID and mass storage (already-present classes needed
-# to use the machine), block everything else by default, and let the
-# Marock privacy switch block video-class (camera) devices at runtime.
-# USBGuard rule syntax: allow/block/reject with interface conditions.
-# Interface class ids: 03=HID, 08=mass storage, 0e=video (camera),
-# 01=audio, e0=wireless, 02/0a=CDC networking.
-
-allow with-interface equals { 03:*:* }
-allow with-interface equals { 08:*:* }
-# Cameras are blocked by default; privacy.py camera ON allows the
-# specific device at runtime.
-block with-interface equals { 0e:*:* }
-# USB network adapters / phone tethering: would bypass Tor-only
-# egress assumptions; block.
-block with-interface equals { e0:*:* }
-block with-interface equals { 02:*:* }
-block with-interface equals { 0a:*:* }
-# Default deny for anything not matched above.
-block
+# Why the old example was removed: it allowed HID (03) and mass
+# storage (08) by interface class. That re-opens exactly the attacks
+# USBGuard exists to stop — a BadUSB keyboard is class 03, an
+# exfiltration stick is class 08 — and it was weaker than stock
+# Tails, which already ships usbguard with implicit block. Real
+# keyboards/mice/USB-WiFi keep working by being present at boot
+# (PresentDevicePolicy=allow) or by one explicit session approval
+# after hot-plug; no class-wide allow is needed or acceptable.

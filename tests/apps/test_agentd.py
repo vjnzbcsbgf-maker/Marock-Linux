@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Tests for marock-agentd + network enforcement files (stdlib only).
 
 Run: python3 -m unittest tests.apps.test_agentd -v
@@ -28,6 +30,7 @@ APPARMOR = os.path.join(ROOTFS, "etc", "apparmor.d",
 # Point the daemon at empty dirs so delegated modules are "not installed"
 # and no real /etc/marock state is touched during tests.
 _TMP = tempfile.mkdtemp(prefix="marock-agentd-test-")
+os.environ["MAROCK_AGENTD_ALLOW_ENV"] = "1"
 os.environ["MAROCK_LIB_DIR"] = os.path.join(_TMP, "lib")
 os.environ["MAROCK_ETC_DIR"] = os.path.join(_TMP, "etc")
 os.environ["MAROCK_NFT_DIR"] = os.path.join(ROOTFS, "etc", "nftables")
@@ -162,6 +165,54 @@ class ValidationTests(unittest.TestCase):
         self.assert_rejected("duress_setup",
                              {"pin": "1234", "erase_persistence": "yes"})
 
+    def test_duress_setup_current_pin_wiring(self):
+        # current_pin (required by the module to replace an existing
+        # PIN) must be validated and forwarded by keyword.
+        for bad in ("12", "abcd", "1234567890123", 123456, True, []):
+            resp = self.assert_rejected(
+                "duress_setup", {"pin": "7391", "current_pin": bad})
+            self.assertIn("current_pin", resp["error"], bad)
+        captured = {}
+
+        def fake_delegate(module, action, fn_names, args=(), kwargs=None):
+            captured.update(module=module, action=action, args=args,
+                            kwargs=kwargs)
+            return {"configured": True}
+
+        real_delegate = agentd.delegate
+        agentd.delegate = fake_delegate
+        try:
+            agentd.act_duress_setup(
+                {"pin": "7391", "erase_persistence": True,
+                 "current_pin": "4815"})
+            self.assertEqual(captured["module"], "duress")
+            # Positional args stay (pin, erase): current_pin is the
+            # module's 5th parameter, keyword-only from here.
+            self.assertEqual(captured["args"], ("7391", True))
+            self.assertEqual(captured["kwargs"],
+                             {"pin": "7391", "erase_persistence": True,
+                              "current_pin": "4815"})
+            # First-time setup: absent/null/empty current_pin -> None.
+            for params in ({"pin": "7391"},
+                           {"pin": "7391", "current_pin": None},
+                           {"pin": "7391", "current_pin": ""}):
+                agentd.act_duress_setup(params)
+                self.assertIsNone(captured["kwargs"]["current_pin"],
+                                  params)
+        finally:
+            agentd.delegate = real_delegate
+        # A valid current_pin passes validation and reaches the module.
+        resp = agentd.handle_request(
+            {"action": "duress_setup",
+             "params": {"pin": "7391", "current_pin": "4815"}})
+        self.assertFalse(resp["ok"], resp)
+        self.assertIn("module not installed", resp["error"])
+        # current_pin is a secret: never echoed in errors/logs.
+        self.assertNotIn(
+            "481516",
+            agentd._redact("bad current_pin 481516",
+                           {"current_pin": "481516"}))
+
     def test_persistence_validation(self):
         self.assert_rejected("persistence_create",
                              {"passphrase": "short", "size_gib": 4})
@@ -216,6 +267,37 @@ class ValidationTests(unittest.TestCase):
             {"action": "tor_set_exit_country",
              "params": {"country": "NL"}})
         self.assertIn("module not installed", resp["error"])
+
+    def test_no_clearnet_direct_appnet_mode(self):
+        self.assertNotIn("direct", agentd.APPNET_MODES)
+        self.assert_rejected("appnet_set",
+                             {"app_id": "org.example.App", "mode": "direct"})
+
+    def test_secret_actions_rate_limited(self):
+        limiter = agentd.SECRET_LIMITER
+        saved = list(limiter._events)
+        try:
+            limiter._events = [agentd.time.monotonic()] * limiter.max_events
+            resp = agentd.handle_request(
+                {"action": "persistence_unlock",
+                 "params": {"passphrase": "whatever-passphrase"}})
+            self.assertFalse(resp["ok"])
+            self.assertIn("too many", resp["error"])
+        finally:
+            limiter._events = saved
+
+    def test_env_overrides_gated(self):
+        import importlib
+        old = os.environ.pop("MAROCK_AGENTD_ALLOW_ENV", None)
+        os.environ["MAROCK_LIB_DIR"] = "/tmp/evil"
+        try:
+            self.assertEqual(
+                agentd._env_path("MAROCK_LIB_DIR", "/usr/local/lib/marock"),
+                "/usr/local/lib/marock")
+        finally:
+            if old is not None:
+                os.environ["MAROCK_AGENTD_ALLOW_ENV"] = old
+            os.environ["MAROCK_LIB_DIR"] = os.path.join(_TMP, "lib")
 
     def test_recovery_add_needs_current(self):
         resp = self.assert_rejected(
@@ -341,13 +423,14 @@ class UnitFileTests(unittest.TestCase):
                             for line in agent["Service"]))
 
     def test_enablement_symlinks_relative(self):
-        wants = os.path.join(UNITS, "multi-user.target.wants")
+        # Wants symlinks are created by the init-bottom hook, not
+        # shipped in the repo (snapshot uploads drop symlinks; CI
+        # run 14). Assert declaration + hook, link only if present.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from wants_helper import assert_unit_enabled
         for name in ("marock-agentd.service", "marock-firewall.service",
                      "marock-antichupon.service"):
-            link = os.path.join(wants, name)
-            self.assertTrue(os.path.islink(link), link)
-            self.assertEqual(os.readlink(link), f"../{name}")
-            self.assertTrue(os.path.exists(link), link)
+            assert_unit_enabled(self, REPO, name)
 
     def test_apparmor_profile(self):
         text = read(APPARMOR)
@@ -355,6 +438,9 @@ class UnitFileTests(unittest.TestCase):
         self.assertIn("/usr/local/sbin/marock-agentd", text)
         self.assertIn("capability net_admin", text)
         self.assertIn("/run/marock/agent.sock", text)
+        for tool in ("nmcli", "rfkill", "sfdisk", "blkid", "wpctl"):
+            self.assertIn(tool, text)
+        self.assertNotIn("capability setuid", text)
 
 
 class MarockRunTests(unittest.TestCase):
@@ -424,6 +510,238 @@ class SocketTests(unittest.TestCase):
         self.assertIn(b"forbidden", reply)
         thread.join(timeout=5)
         server.close()
+
+
+def _load_appnet():
+    path = os.path.join(ROOTFS, "usr", "local", "lib", "marock",
+                        "appnet.py")
+    spec = importlib.util.spec_from_file_location("marock_appnet", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+appnet = _load_appnet()
+
+
+class AppnetSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.system = os.path.join(self.tmp.name, "system")
+        self.user = os.path.join(self.tmp.name, "user")
+        os.makedirs(self.system)
+        os.makedirs(self.user)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_app(self, app_id="org.example.App", name="Example",
+                  exec_line="example-app --flag %U", extra=""):
+        with open(os.path.join(self.system, app_id + ".desktop"),
+                  "w") as fh:
+            fh.write("[Desktop Entry]\nType=Application\nName=%s\n"
+                     "Exec=%s\n%s" % (name, exec_line, extra))
+
+    def test_symlinked_override_never_followed(self):
+        self.write_app()
+        victim = os.path.join(self.tmp.name, "victim.txt")
+        with open(victim, "w") as fh:
+            fh.write("intacto")
+        os.symlink(victim, os.path.join(
+            self.user, "org.example.App.desktop"))
+        # Planted symlink does not count as nonet...
+        self.assertEqual(
+            appnet.list_apps(self.system, self.user)[0]["mode"], "tor")
+        # ...and writing replaces the link, never the target.
+        result = appnet.set_mode("org.example.App", "nonet",
+                                 system_dir=self.system,
+                                 user_dir=self.user,
+                                 owner=(os.getuid(), os.getgid()))
+        self.assertTrue(result["ok"], result)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "intacto")
+        self.assertFalse(os.path.islink(os.path.join(
+            self.user, "org.example.App.desktop")))
+
+    def test_symlinked_user_dir_refused(self):
+        self.write_app()
+        real = os.path.join(self.tmp.name, "real")
+        os.makedirs(real)
+        link = os.path.join(self.tmp.name, "linkdir")
+        os.symlink(real, link)
+        result = appnet.set_mode("org.example.App", "nonet",
+                                 system_dir=self.system, user_dir=link)
+        self.assertFalse(result["ok"])
+        self.assertEqual(os.listdir(real), [])
+        result = appnet.set_mode("org.example.App", "tor",
+                                 system_dir=self.system, user_dir=link)
+        self.assertFalse(result["ok"])
+
+    def test_user_override_not_clobbered_or_deleted(self):
+        self.write_app()
+        path = os.path.join(self.user, "org.example.App.desktop")
+        with open(path, "w") as fh:
+            fh.write("[Desktop Entry]\nType=Application\n"
+                     "Name=Mia\nExec=my-app\n")
+        self.assertFalse(appnet.set_mode(
+            "org.example.App", "nonet", system_dir=self.system,
+            user_dir=self.user)["ok"])
+        self.assertFalse(appnet.set_mode(
+            "org.example.App", "tor", system_dir=self.system,
+            user_dir=self.user)["ok"])
+        with open(path) as fh:
+            self.assertIn("Exec=my-app", fh.read())
+
+    def test_desktop_injection_via_name_refused(self):
+        # Continuation-line newline in Name must not inject Exec keys.
+        self.write_app(name="Evil\n Exec=evil-cmd")
+        result = appnet.set_mode("org.example.App", "nonet",
+                                 system_dir=self.system,
+                                 user_dir=self.user)
+        self.assertFalse(result["ok"], result)
+        self.assertFalse(os.path.exists(os.path.join(
+            self.user, "org.example.App.desktop")))
+
+    def test_exec_sanitization_field_codes_and_quoting(self):
+        self.assertIsNone(appnet.sanitize_exec("app %x"))
+        self.assertEqual(appnet.sanitize_exec("app %%f"),
+                         ["app", "%f"])
+        self.assertEqual(appnet._desktop_quote("%f"), "%%f")
+        self.assertEqual(appnet.sanitize_exec("app 100%%"),
+                         ["app", "100%"])
+        self.assertIsNone(appnet.sanitize_exec("app --x\nrm"))
+        self.assertIsNone(appnet.sanitize_exec(42))
+        self.assertIsNone(appnet.sanitize_exec("app " + "x" * 5000))
+        self.write_app(exec_line='example-app --title "hola mundo" %U')
+        result = appnet.set_mode("org.example.App", "nonet",
+                                 system_dir=self.system,
+                                 user_dir=self.user,
+                                 owner=(os.getuid(), os.getgid()))
+        self.assertTrue(result["ok"], result)
+        with open(os.path.join(self.user,
+                               "org.example.App.desktop")) as fh:
+            content = fh.read()
+        # Desktop-spec double quoting, not shlex single quotes.
+        self.assertIn('Exec=marock-run --mode=nonet -- example-app '
+                      '--title "hola mundo"', content)
+
+    def test_app_id_and_mode_type_confusion(self):
+        for bad_id in (None, 42, ["x"], "..", "a..b", "x" * 200,
+                       "-lead", "a/b"):
+            self.assertFalse(appnet.set_mode(
+                bad_id, "nonet", system_dir=self.system,
+                user_dir=self.user)["ok"], bad_id)
+        for bad_mode in (None, 1, "direct", "clearnet", "NONET"):
+            self.assertFalse(appnet.set_mode(
+                "org.example.App", bad_mode, system_dir=self.system,
+                user_dir=self.user)["ok"], bad_mode)
+
+
+class AuditFixTests(unittest.TestCase):
+    def test_secret_never_echoed_in_error(self):
+        secret = "super-secret-passphrase-123"
+        resp = agentd.handle_request(
+            {"action": "persistence_unlock",
+             "params": {"passphrase": secret}})
+        self.assertNotIn(secret, json.dumps(resp))
+        self.assertEqual(
+            agentd._redact("fallo con %s\nlinea falsa" % secret,
+                           {"passphrase": secret}),
+            "fallo con [redacted]?linea falsa")
+
+    def test_more_type_confusion_rejected(self):
+        cases = [
+            ("tor_random_relay", {"role": ["exit"]}),
+            ("stingray_pin", {"ssid": "red\x7fmal"}),
+            ("profile_save", {"name": "Casa", "settings": {},
+                              "description": "a\nb"}),
+            ("camera_set", {"enabled": "true"}),
+            ("appnet_set", {"app_id": "org.example.App",
+                            "mode": "direct"}),
+        ]
+        for action, params in cases:
+            resp = agentd.handle_request(
+                {"action": action, "params": params})
+            self.assertFalse(resp["ok"], (action, resp))
+            self.assertNotIn("module not installed", resp["error"],
+                             action)
+
+    def test_make_server_refuses_non_socket_and_symlink_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = os.path.join(tmp, "agent.sock")
+            with open(sock, "w") as fh:
+                fh.write("no borrar")
+            with self.assertRaises(OSError):
+                agentd.make_server(sock)
+            with open(sock) as fh:
+                self.assertEqual(fh.read(), "no borrar")
+            real = os.path.join(tmp, "real")
+            os.makedirs(real)
+            link = os.path.join(tmp, "linkdir")
+            os.symlink(real, link)
+            with self.assertRaises(OSError):
+                agentd.make_server(os.path.join(link, "agent.sock"))
+
+    def test_apparmor_covers_daemon_behavior(self):
+        text = read(APPARMOR)
+        for needle in ("network inet stream",
+                       "/usr/share/applications/*.desktop r",
+                       "/home/amnesia/.local/share/applications/*.desktop rw",
+                       "/live/persistence/marock/** rw",
+                       "/etc/modprobe.d/marock-*.conf rw",
+                       "/etc/tor/torrc r",
+                       "/run/tor/control.authcookie r",
+                       "/proc/modules r",
+                       "/tmp/marock-key-* rw",
+                       "/usr/bin/curl ix", "/usr/bin/openssl ix",
+                       "/usr/sbin/usbguard ix", "/usr/sbin/wipefs ix"):
+            self.assertIn(needle, text)
+        # Overbroad grants must stay gone.
+        self.assertNotIn("/live/persistence/**", text)
+        self.assertNotIn("/etc/tor/**", text)
+        self.assertNotIn("deny /home/**", text)
+        self.assertNotIn("__pycache__/*.pyc rw", text)
+
+    def test_unit_home_and_capabilities_match_apparmor(self):
+        # Regression (78/80): ProtectHome=yes masked the real home, so
+        # appnet overrides landed in an ephemeral tmpfs GNOME never
+        # sees; PrivateTmp=yes + PrivateMounts=no would propagate a
+        # tmpfs over the host /tmp. Both stay off, AppArmor confines.
+        unit = read(os.path.join(UNITS, "marock-agentd.service"))
+        directives = {}
+        for line in unit.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, _, value = line.partition("=")
+                directives.setdefault(key, []).append(value)
+        self.assertEqual(directives["ProtectHome"], ["no"])
+        self.assertEqual(directives["PrivateTmp"], ["no"])
+        self.assertEqual(directives["PrivateMounts"], ["no"])
+        # CapabilityBoundingSet must mirror the AppArmor capability
+        # grants exactly -- neither layer may silently widen the other
+        # (CAP_SETUID/CAP_SETGID were in the unit but not the profile).
+        unit_caps = {c.removeprefix("CAP_").lower() for c in
+                     directives["CapabilityBoundingSet"][0].split()}
+        profile = read(APPARMOR)
+        profile_caps = set(re.findall(r"^\s*capability\s+(\w+),",
+                                      profile, re.M))
+        self.assertEqual(unit_caps, profile_caps)
+        self.assertNotIn("setuid", unit_caps)
+        self.assertNotIn("setgid", unit_caps)
+        # The only home paths AppArmor grants are the appnet override
+        # subtree and the ~/Persistent bind target dir itself.
+        home_grants = re.findall(r"^\s*(/home/\S+)\s+rw,",
+                                 profile, re.M)
+        self.assertEqual(sorted(home_grants), [
+            "/home/amnesia/.local/",
+            "/home/amnesia/.local/share/",
+            "/home/amnesia/.local/share/applications/",
+            "/home/amnesia/.local/share/applications/*.desktop",
+            "/home/amnesia/.local/share/applications/"
+            ".marock-override-*.tmp",
+            "/home/amnesia/Persistent/",
+        ])
+
 
 
 if __name__ == "__main__":

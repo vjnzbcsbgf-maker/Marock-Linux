@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # CI contract wrapper (.github/workflows/build-marock.yml):
 #   build/fetch-tails.sh --version "$TAILS_VERSION" --out .cache/
 # Downloads the official Tails ISO into --out and verifies SHA-256

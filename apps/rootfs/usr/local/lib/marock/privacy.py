@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock privacy kill switches: camera and microphone, system level.
 
 Camera OFF is a real kernel-level kill: the uvcvideo module is unloaded,
@@ -37,10 +39,14 @@ again; independent from the killswitch panic.
 No side effects on import. Stdlib only.
 """
 
+import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
+import time
 
 CAMERA_CONF = "marock-camera.conf"
 MIC_CONF = "marock-mic.conf"
@@ -66,6 +72,11 @@ def _default_runner(cmd, input_bytes=None):
         return (127, "", str(exc))
 
 
+def _require_bool(value, name="enabled"):
+    if not isinstance(value, bool):
+        raise ValueError("%s debe ser booleano" % name)
+
+
 def _loaded_modules(proc_modules):
     try:
         with open(proc_modules, "r", encoding="utf-8", errors="replace") as fh:
@@ -74,12 +85,52 @@ def _loaded_modules(proc_modules):
         return set()
 
 
+def _atomic_write_text(path, content, mode=0o644):
+    """Write via O_EXCL random tmp + replace: never follow a
+    planted symlink at the target (root writing blacklist/dconf/
+    state files must not truncate an attacker-chosen file)."""
+    directory = os.path.dirname(path)
+    if directory:
+        if os.path.islink(directory):
+            raise OSError("directory is a symlink: %s" % directory)
+        os.makedirs(directory, exist_ok=True)
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), secrets.token_hex(8))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0), mode)
+    try:
+        os.fchmod(fd, mode)
+        data = content.encode("utf-8")
+        while data:
+            data = data[os.write(fd, data):]
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp, path)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _is_regular(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _write_blacklist(path, module):
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("# Managed by Marock privacy switch; do not edit.\n")
-        fh.write("blacklist %s\n" % module)
-        fh.write("install %s /bin/false\n" % module)
-    os.chmod(path, 0o644)
+    if module not in ("uvcvideo", "snd-usb-audio"):
+        raise ValueError("module not allowlisted: %r" % module)
+    _atomic_write_text(
+        path,
+        "# Managed by Marock privacy switch; do not edit.\n"
+        "blacklist %s\n"
+        "install %s /bin/false\n" % (module, module))
 
 
 def _remove_file(path):
@@ -106,6 +157,7 @@ def _usbguard_video_devices(runner):
 
 def camera_set(enabled, runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
                proc_modules=DEFAULT_PROC_MODULES, which=shutil.which):
+    _require_bool(enabled)
     runner = runner or _default_runner
     actions, errors = [], []
     conf = os.path.join(modprobe_dir, CAMERA_CONF)
@@ -119,6 +171,8 @@ def camera_set(enabled, runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
             errors.append("modprobe uvcvideo failed: %s" % err.strip())
         if which("usbguard"):
             ids = _usbguard_video_devices(runner)
+            if ids is None:
+                errors.append("usbguard present but list-devices failed")
             for dev in ids or []:
                 rc, _, err = runner(["usbguard", "allow-device", dev])
                 if rc == 0:
@@ -161,6 +215,7 @@ def camera_set(enabled, runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
 
 def mic_set(enabled, runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
             proc_modules=DEFAULT_PROC_MODULES, which=shutil.which):
+    _require_bool(enabled)
     runner = runner or _default_runner
     actions, errors = [], []
     conf = os.path.join(modprobe_dir, MIC_CONF)
@@ -172,14 +227,18 @@ def mic_set(enabled, runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
             actions.append("loaded snd-usb-audio")
         else:
             errors.append("modprobe snd-usb-audio failed: %s" % err.strip())
+        unmuted = False
         for cmd in (["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
                     ["amixer", "set", "Capture", "cap"]):
             if which(cmd[0]):
                 rc, _, err = runner(cmd)
                 if rc == 0:
+                    unmuted = True
                     actions.append("ran %s" % " ".join(cmd))
                 else:
                     errors.append("%s failed: %s" % (cmd[0], err.strip()))
+        if not unmuted:
+            errors.append("no capture unmute tool succeeded (wpctl/amixer)")
     else:
         # Capture mute first (covers internal HDA mic), then USB-audio kill.
         muted = False
@@ -192,6 +251,23 @@ def mic_set(enabled, runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
                     actions.append("ran %s" % " ".join(cmd))
                 else:
                     errors.append("%s failed: %s" % (cmd[0], err.strip()))
+        # Mute every PipeWire/Pulse source, not just the default:
+        # a second mic must not stay live.
+        if which("pactl"):
+            rc, out, _ = runner(["pactl", "list", "sources", "short"])
+            if rc == 0:
+                for line in out.splitlines():
+                    parts = line.split()
+                    if parts and parts[0].isdigit():
+                        rc2, _, err2 = runner(
+                            ["pactl", "set-source-mute", parts[0], "1"])
+                        if rc2 == 0:
+                            muted = True
+                            actions.append("pactl mute source %s"
+                                           % parts[0])
+                        else:
+                            errors.append("pactl mute %s: %s"
+                                          % (parts[0], err2.strip()))
         if not muted:
             errors.append("no capture mute tool succeeded (wpctl/amixer)")
         try:
@@ -219,9 +295,10 @@ def state(runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
           proc_modules=DEFAULT_PROC_MODULES, which=shutil.which):
     runner = runner or _default_runner
     loaded = _loaded_modules(proc_modules)
-    camera_blacklisted = os.path.exists(os.path.join(modprobe_dir,
-                                                     CAMERA_CONF))
-    mic_blacklisted = os.path.exists(os.path.join(modprobe_dir, MIC_CONF))
+    # Regular file only: a planted symlink must not fake "blacklisted".
+    camera_blacklisted = _is_regular(os.path.join(modprobe_dir,
+                                                  CAMERA_CONF))
+    mic_blacklisted = _is_regular(os.path.join(modprobe_dir, MIC_CONF))
     mic_muted = None
     if which("wpctl"):
         rc, out, _ = runner(["wpctl", "get-volume",
@@ -230,12 +307,15 @@ def state(runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
             mic_muted = "[MUTED]" in out
     return {
         "camera": {
-            "enabled": ("uvcvideo" in loaded) and not camera_blacklisted,
+            # Loaded module means the camera is usable NOW, even if a
+            # blacklist is pending reboot (unload can fail when in use).
+            "enabled": "uvcvideo" in loaded,
             "module_loaded": "uvcvideo" in loaded,
             "blacklisted": camera_blacklisted,
         },
         "mic": {
-            "enabled": (mic_muted is False) and not mic_blacklisted,
+            "enabled": mic_muted is False,
+            "mute_known": mic_muted is not None,
             "capture_muted": mic_muted,
             "usb_audio_loaded": "snd_usb_audio" in loaded,
             "usb_audio_blacklisted": mic_blacklisted,
@@ -265,6 +345,7 @@ def gps_set(enabled, runner=None, dconf_dir=DEFAULT_DCONF_DIR,
     iio-sensor-proxy (sensors) and sets GNOME location default off in
     the dconf system db. ON reverses. No real GPS chip on the Lenovo;
     this kills OS geolocation (Wi-Fi/IP based)."""
+    _require_bool(enabled)
     runner = runner or _default_runner
     actions, errors = [], []
     conf = os.path.join(dconf_dir, LOCATION_CONF)
@@ -289,15 +370,16 @@ def gps_set(enabled, runner=None, dconf_dir=DEFAULT_DCONF_DIR,
             else:
                 errors.append("mask %s: %s" % (unit, err.strip()))
         try:
-            os.makedirs(dconf_dir, exist_ok=True)
-            with open(conf, "w", encoding="utf-8") as fh:
-                fh.write("# Managed by Marock privacy switch.\n")
-                fh.write("[org/gnome/system/location]\n")
-                fh.write("enabled=false\n")
-            os.chmod(conf, 0o644)
+            _atomic_write_text(
+                conf,
+                "# Managed by Marock privacy switch.\n"
+                "[org/gnome/system/location]\n"
+                "enabled=false\n")
             actions.append("wrote location-off dconf %s" % conf)
         except OSError as exc:
             errors.append("cannot write %s: %s" % (conf, exc))
+    if not which("dconf"):
+        errors.append("dconf not present; location default not compiled")
     if which("dconf"):
         rc, _, err = runner(["dconf", "update"])
         if rc == 0:
@@ -314,15 +396,20 @@ def bluetooth_set(enabled, runner=None, which=shutil.which):
     """Bluetooth kill switch. OFF: rfkill block + mask
     bluetooth.service (no radio, no beacon scanning/advertising).
     ON reverses."""
+    _require_bool(enabled)
     runner = runner or _default_runner
     actions, errors = [], []
     if enabled:
         # Explicit modprobe works despite the Marock blacklist (which
         # only stops automatic modalias loading at boot).
+        loaded_any = False
         for module in ("btusb", "hci_uart", "bluetooth"):
             rc, _, err = runner(["modprobe", module])
             if rc == 0:
+                loaded_any = True
                 actions.append("modprobe %s" % module)
+        if not loaded_any:
+            errors.append("no Bluetooth kernel module could be loaded")
         rc, _, err = _systemctl(runner, "unmask", "bluetooth.service")
         if rc == 0:
             actions.append("unmasked bluetooth.service")
@@ -383,7 +470,7 @@ def _wifi_mac_randomization(nm_conf_paths, nm_conf_dirs):
     for path in paths:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
+                text = fh.read(262144)
         except OSError:
             continue
         for key in ("wifi.scan-rand-mac-address",
@@ -410,7 +497,11 @@ def tracking_status(runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
                  proc_modules=proc_modules, which=which)
     gps_units = {unit: _unit_state(runner, unit)
                  for unit in LOCATION_UNITS}
-    gps_enabled = not all(u["masked"] for u in gps_units.values())
+    gps_enabled = any(
+        u["is_active"] == "active" or
+        (u["is_enabled"] not in (None, "masked", "not-found")
+         and not u["masked"])
+        for u in gps_units.values())
     bt_unit = _unit_state(runner, "bluetooth.service")
     bt_soft_blocked = None
     if which("rfkill"):
@@ -445,7 +536,7 @@ def tracking_status(runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
         "gps": {"enabled": gps_enabled, "units": gps_units,
                 "limit": "no GPS chip; geoclue Wi-Fi/IP geolocation "
                          "+ iio-sensor-proxy"},
-        "bluetooth": {"enabled": not bt_unit["masked"]
+        "bluetooth": {"enabled": bt_unit["is_active"] == "active"
                       and bt_soft_blocked is not True,
                       "unit": bt_unit, "soft_blocked": bt_soft_blocked},
         "wifi_mac_randomization": _wifi_mac_randomization(
@@ -475,21 +566,54 @@ def ethernet_interfaces(sys_net=SYS_CLASS_NET):
     for name in names:
         if not (name.startswith("en") or name.startswith("eth")):
             continue
+        # Kernel iface names are restricted; anything else (a
+        # planted entry in a fake sysfs, an option-like name) must
+        # never reach `ip link set dev <name>` argv.
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name) \
+                or name.startswith("-"):
+            continue
         if os.path.isdir(os.path.join(sys_net, name, "wireless")):
             continue
         ifaces.append(name)
     return ifaces
 
 
+def _network_killed_ifaces(state_path):
+    """Recorded ifaces from the state file, or None if unknown."""
+    if not _is_regular(state_path):
+        return None
+    try:
+        fd = os.open(state_path, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if os.fstat(fd).st_size > 65536:
+                return None
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                fd = None
+                data = json.load(fh)
+        finally:
+            if fd is not None:
+                os.close(fd)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("ifaces"), list):
+        return [n for n in data["ifaces"]
+                if isinstance(n, str)
+                and re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", n)
+                and not n.startswith("-")]
+    return None
+
+
 def network_kill_state(state_path=NETWORK_KILLED_PATH,
                        sys_net=SYS_CLASS_NET):
-    return {"ok": True, "killed": os.path.exists(state_path),
+    return {"ok": True, "killed": _is_regular(state_path),
             "ethernet": ethernet_interfaces(sys_net)}
 
 
 def network_kill_set(killed, runner=None,
                      state_path=NETWORK_KILLED_PATH,
-                     sys_net=SYS_CLASS_NET):
+                     sys_net=SYS_CLASS_NET,
+                     killswitch_triggered="/run/marock/killswitch.triggered"):
     """One-button kill/restore of Wi-Fi + Ethernet.
 
     Kill: rfkill block wlan, NetworkManager networking off, and
@@ -512,28 +636,46 @@ def network_kill_set(killed, runner=None,
             errors.append("%s: %s" % (label, err.strip() or rc))
 
     ifaces = ethernet_interfaces(sys_net)
+    core_ok = []
     if killed:
+        before = len(errors)
         run(["rfkill", "block", "wlan"], "rfkill block wlan")
         run(["nmcli", "networking", "off"],
             "NetworkManager networking off")
+        core_ok.append(len(errors) == before)
         for iface in ifaces:
             run(["ip", "link", "set", "dev", iface, "down"],
                 "Ethernet %s down" % iface)
-        try:
-            os.makedirs(os.path.dirname(state_path), exist_ok=True)
-            with open(state_path, "w", encoding="utf-8") as fh:
-                fh.write("killed\n")
-            os.chmod(state_path, 0o644)
-        except OSError as exc:
-            errors.append("estado network-killed: %s" % exc)
+        if core_ok and core_ok[0]:
+            try:
+                # Record exactly which ifaces we downed so restore
+                # reverses that set, not whatever is plugged in
+                # later. Atomic+no-follow: no symlink truncation.
+                _atomic_write_text(
+                    state_path,
+                    json.dumps({"killed": True, "ifaces": ifaces,
+                                "ts": int(time.time())}) + "\n")
+            except OSError as exc:
+                errors.append("estado network-killed: %s" % exc)
+        else:
+            errors.append("kill parcial: estado no marcado como killed")
     else:
+        if _is_regular(killswitch_triggered):
+            errors.append("killswitch activado: restaura primero el "
+                          "killswitch, no solo la red")
+            return {"ok": False, "killed": True, "ethernet": ifaces,
+                    "actions": actions, "errors": errors}
+        recorded = _network_killed_ifaces(state_path)
+        restore_ifaces = [n for n in (recorded if recorded is not None
+                                      else ifaces) if n in ifaces]
+        for iface in restore_ifaces:
+            run(["ip", "link", "set", "dev", iface, "up"],
+                "Ethernet %s up" % iface)
         run(["rfkill", "unblock", "wlan"], "rfkill unblock wlan")
         run(["nmcli", "networking", "on"],
             "NetworkManager networking on")
-        for iface in ifaces:
-            run(["ip", "link", "set", "dev", iface, "up"],
-                "Ethernet %s up" % iface)
-        _remove_file(state_path)
+        if not errors:
+            _remove_file(state_path)
     return {"ok": not errors, "killed": killed,
             "ethernet": ifaces, "actions": actions,
             "errors": errors}

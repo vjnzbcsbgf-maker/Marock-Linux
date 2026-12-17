@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Tor — Mapa de Relays
+Name[en]=Marock Tor — Relay Map
+GenericName=Mapa de relays Tor
 Comment=Mapa 3D de relays Tor, rotación de circuitos y utilidades
+Comment[en]=3D Tor relay map, circuit rotation and utilities
 Exec=marock-tor
-Icon=network-vpn
+Icon=marock-tor
 Terminal=false
+StartupNotify=true
+StartupWMClass=marock-tor
 Categories=System;Security;Network;
-Keywords=marock;tor;relays;privacidad;anonimato;
+Keywords=marock;tor;relays;circuitos;privacidad;anonimato;bridges;

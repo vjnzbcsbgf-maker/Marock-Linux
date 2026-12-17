@@ -1,5 +1,10 @@
 # Marock Linux — Privacy Model
 
+> **Design/model document** (Tails 7.19 baseline; current base 7.19.1).
+> Present-tense statements describe the intended model; implementation
+> is experimental and not yet leak-/hardware-tested end to end. Current
+> state: `README.md` honest limits.
+
 Agent 19 (Privacy Fingerprinting Researcher), phase 1–3.
 Baseline: `docs/BASELINE.md` (Tails 7.19, Tor Browser 16.0.4, Tor client
 0.4.9.18, Linux 6.12.121). Companion detail: `privacy/fingerprinting.md`.

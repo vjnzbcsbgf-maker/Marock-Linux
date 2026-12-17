@@ -1,4 +1,6 @@
 #!/usr/sbin/nft -f
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock enterprise firewall -- egress enforcement layer (inet family).
 #
 # DO NOT LOAD THIS FILE RAW. The define lines below are rewritten at apply
@@ -6,9 +8,13 @@
 #   TOR_UID    resolved from the live debian-tor account, never guessed.
 #              The placeholder 0 would let root egress; both loaders refuse
 #              to apply the file until a real uid is substituted.
-#   MODE_*     verdict-map keys: 100 = accept in THIS chain only (Tails'
-#              own Tor default-deny firewall still applies afterwards),
-#              101 = drop and count.
+#   MODE_*     100 = count and continue (Tails' own Tor default-deny
+#              firewall still applies afterwards), 101 = drop + count
+#              in fw_blocked. Implemented as mark-set + mark==101 drop
+#              + mark reset, NEVER a verdict map: a vmap accept would
+#              terminate the chain early (skipping later category
+#              counters) and a stale/preset packet mark could match
+#              the map on an unrelated packet.
 #
 # Modes (persisted in /etc/marock/firewall.mode, session tmpfs):
 #   normal    All MODE_* = 100. This layer only counts; egress behaviour
@@ -48,94 +54,150 @@ table inet marock_firewall {
 	counter fw_lan { }
 	counter fw_icmp { }
 	counter fw_final { }
+	counter fw_blocked { }
 	counter fw_in_total { }
 	counter fw_in_final { }
 
 	set lan_v4 {
 		type ipv4_addr
 		flags interval
-		elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
-			     169.254.0.0/16, 100.64.0.0/10 }
+		# auto-merge: 240.0.0.0/4 already contains
+		# 255.255.255.255/32; without it nft rejects the
+		# whole file with "conflicting intervals specified".
+		auto-merge
+		elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10,
+			     127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
+			     192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24,
+			     192.168.0.0/16, 198.18.0.0/15,
+			     198.51.100.0/24, 203.0.113.0/24,
+			     224.0.0.0/4, 240.0.0.0/4,
+			     255.255.255.255/32 }
 	}
 
 	set lan_v6 {
 		type ipv6_addr
 		flags interval
-		elements = { fe80::/10, fc00::/7, ff00::/8 }
+		auto-merge
+		elements = { ::/128, ::ffff:0:0/96, 64:ff9b::/96,
+			     100::/64, 2001::/32, 2001:db8::/32,
+			     2002::/16, fc00::/7, fe80::/10, ff00::/8 }
 	}
 
-	map mode_verdict {
-		type integer : verdict
-		elements = { 100 : accept, 101 : drop }
-	}
 
 	chain output {
 		type filter hook output priority -5; policy drop;
 
+		# Never trust an inherited packet mark (mangle hooks run
+		# before filter): start from a known value.
+		meta mark set 0
 		counter name fw_out_total
 
 		# Loopback always works (Tor SOCKS, local services).
 		oifname "lo" counter accept
-		ip daddr 127.0.0.0/8 counter accept
-		ip6 daddr ::1 counter accept
+		# No unscoped 127.0.0.0/8 / ::1 accept: a loopback
+		# destination routed off lo is martian/spoofed, and the
+		# LAN category below counts/drops it in secure+.
 
-		# Replies to connections we initiated.
-		ct state established,related counter accept
-		ct state invalid counter drop
+		ct state invalid counter name fw_blocked drop
 
 		# DHCP client: needed to get/renew a lease in every mode.
-		udp sport 68 udp dport 67 counter accept
+		# Before the LAN check because DHCP is broadcast/LAN by
+		# design; rogue-DHCP detection is Anti-Stingray's job.
+		meta skuid 0 udp sport 68 udp dport 67 counter accept
 
-		# Cleartext DNS / DNS-over-TLS: resolution goes through Tor.
-		udp dport { 53, 853 } meta mark set $MODE_DNS counter name fw_dns
-		meta mark vmap @mode_verdict
-		tcp dport { 53, 853 } meta mark set $MODE_DNS counter name fw_dns
-		meta mark vmap @mode_verdict
+		# Category checks run BEFORE established/related and the
+		# Tor-uid accept, so switching to secure/lockdown also
+		# cuts pre-existing direct flows and Tor cannot be used
+		# as a LAN/DNS/IPv6 side channel. Each category counts,
+		# drops only when its MODE_* is 101, then resets the mark
+		# so later categories still count the same packet.
+		# Cleartext DNS / DNS-over-TLS / DNS-over-QUIC (853/udp)
+		# / mDNS / LLMNR: resolution goes through Tor.
+		# (DoH on 443 cannot be port-blocked; see docs.)
+		udp dport { 53, 853, 5353, 5355 } counter name fw_dns meta mark set $MODE_DNS
+		tcp dport { 53, 853 } counter name fw_dns meta mark set $MODE_DNS
+		meta mark 101 counter name fw_blocked drop
+		meta mark set 0
 
 		# IPv6 egress: Tails' model is Tor over IPv4.
-		meta nfproto ipv6 meta mark set $MODE_IPV6 counter name fw_ipv6
-		meta mark vmap @mode_verdict
+		meta nfproto ipv6 counter name fw_ipv6 meta mark set $MODE_IPV6
+		meta mark 101 counter name fw_blocked drop
+		meta mark set 0
 
-		# LAN destinations (routers, printers, other hosts).
-		ip daddr @lan_v4 meta mark set $MODE_LAN counter name fw_lan
-		meta mark vmap @mode_verdict
-		ip6 daddr @lan_v6 meta mark set $MODE_LAN counter name fw_lan
-		meta mark vmap @mode_verdict
+		# LAN / multicast / broadcast destinations (routers,
+		# printers, mDNS/SSDP discovery, other hosts).
+		ip daddr @lan_v4 counter name fw_lan meta mark set $MODE_LAN
+		ip6 daddr @lan_v6 counter name fw_lan meta mark set $MODE_LAN
+		meta mark 101 counter name fw_blocked drop
+		meta mark set 0
 
-		# ICMP echo and friends (dropped only in lockdown).
-		ip protocol icmp meta mark set $MODE_ICMP counter name fw_icmp
-		meta mark vmap @mode_verdict
-		ip6 nexthdr icmpv6 meta mark set $MODE_ICMP counter name fw_icmp
-		meta mark vmap @mode_verdict
+		# ICMP (counted always; dropped here only in lockdown,
+		# and by the final rule in secure for non-Tor uids).
+		ip protocol icmp counter name fw_icmp meta mark set $MODE_ICMP
+		ip6 nexthdr icmpv6 counter name fw_icmp meta mark set $MODE_ICMP
+		meta mark 101 counter name fw_blocked drop
+		meta mark set 0
 
-		# Tor itself may egress to its guards/relays. This is what
-		# keeps Tor bootstrap working in secure/lockdown.
-		meta skuid $TOR_UID counter name fw_out_tor accept
+		# Replies only for flows this table marked as Tor egress
+		# (ct mark set on the Tor-uid accept below). A blanket
+		# established/related accept would let a clearnet flow
+		# started in normal mode survive switching to secure;
+		# unmarked established traffic falls through to the
+		# final rule (counted in normal, dropped in secure+).
+		ct state established,related ct mark 0x4d52 counter accept
 
-		# Everything else: normal counts and passes to Tails' chain,
-		# secure/lockdown drop and count.
-		meta mark set $MODE_FINAL counter name fw_final
-		meta mark vmap @mode_verdict
+		# Tor itself may egress to its guards/relays/bridges on
+		# public addresses. This keeps Tor bootstrap working in
+		# secure/lockdown. Bridges on LAN addresses are blocked
+		# in secure+ by design; use normal mode for those.
+		meta skuid $TOR_UID counter name fw_out_tor ct mark set 0x4d52 accept
+
+		# Everything else: normal counts and passes to Tails'
+		# chain, secure/lockdown drop and count as blocked.
+		counter name fw_final meta mark set $MODE_FINAL
+		meta mark 101 counter name fw_blocked drop
+		accept
 	}
 
 	chain input {
 		type filter hook input priority -5; policy drop;
 
+		meta mark set 0
 		counter name fw_in_total
 
 		iifname "lo" counter accept
-		ct state established,related counter accept
-		ct state invalid counter drop
+		ct state invalid counter name fw_blocked drop
 
-		# DHCP replies.
+		# Anti-spoofing: loopback/unspecified sources off lo are
+		# never legitimate, in any mode.
+		iifname != "lo" ip saddr 127.0.0.0/8 counter name fw_blocked drop
+		iifname != "lo" ip saddr 0.0.0.0/8 counter name fw_blocked drop
+		iifname != "lo" ip6 saddr ::1/128 counter name fw_blocked drop
+
+		# DHCP replies (before established gating: unicast
+		# renewal replies match conntrack as established).
 		udp sport 67 udp dport 68 counter accept
 
-		meta mark set $MODE_FINAL counter name fw_in_final
-		meta mark vmap @mode_verdict
+		# Inbound for Tor-marked flows, plus related ICMP errors
+		# (path-MTU) for flows we initiated.
+		ct state established,related ct mark 0x4d52 counter accept
+		meta l4proto icmp ct state related counter accept
+
+		# Other established inbound (e.g. a clearnet flow from
+		# normal mode): counted in normal, cut in secure+.
+		ct state established,related counter meta mark set $MODE_FINAL
+		meta mark 101 counter name fw_blocked drop
+		meta mark set 0
+
+		# New inbound: normal passes to Tails' chain (which
+		# drops unsolicited inbound), secure/lockdown drop here.
+		counter name fw_in_final meta mark set $MODE_FINAL
+		meta mark 101 counter name fw_blocked drop
+		accept
 	}
 
 	chain forward {
 		type filter hook forward priority -5; policy drop;
-		counter drop
+		counter name fw_blocked drop
 	}
 }

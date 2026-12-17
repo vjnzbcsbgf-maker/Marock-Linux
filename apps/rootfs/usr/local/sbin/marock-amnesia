@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+"""Marock amnesia enforcer: no swap/zram, no hibernate/suspend, no core
+dumps, best-effort RAM overwrite at shutdown.
+
+  marock-amnesia apply   boot-time: swapoff -a, mask swap/hibernate/
+                         suspend/coredump/zram units, restrict
+                         /sys/power/disk. Exit 1 if swap stays active
+                         (visible unit failure; boot itself continues).
+  marock-amnesia wipe    shutdown-time (ExecStop): drop caches, then
+                         allocate+touch zero pages over most of the
+                         free RAM so freed session pages are overwritten
+                         before poweroff. Time-bounded, fail-soft.
+  marock-amnesia status  print swap/hibernate/core state (read-only).
+
+Honest limit: a userspace fill overwrites *free* pages only. Kernel
+memory (LUKS keys, page tables) and other processes' still-resident
+pages are not wiped by this; init_on_free=1 (kernel cmdline) covers
+freed kernel objects. This reduces cold-boot/remanence exposure, it
+does not prove RAM is clean. See docs/product/amnesia.md.
+
+Stdlib only, no shell, every step fail-soft except swap-still-active.
+"""
+import mmap
+import os
+import subprocess
+import sys
+import time
+
+MASK_UNITS = (
+    "swap.target",
+    "hibernate.target",
+    "hybrid-sleep.target",
+    "suspend-then-hibernate.target",
+    "suspend.target",
+    "systemd-coredump.socket",
+    "systemd-coredump@.service",
+    "systemd-zram-setup@.service",
+)
+
+WIPE_RESERVE_BYTES = 512 * 1024 * 1024   # keep headroom so shutdown lives
+WIPE_MAX_BYTES = 32 * 1024 * 1024 * 1024
+WIPE_TIME_BUDGET_SEC = 15.0
+CHUNK = 64 * 1024 * 1024
+
+
+def log(msg):
+    print(f"marock-amnesia: {msg}", file=sys.stderr, flush=True)
+
+
+def parse_meminfo(text):
+    """MemAvailable in bytes from /proc/meminfo content, or None."""
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) * 1024
+    return None
+
+
+def parse_swaps_active(text):
+    """Active swap devices from /proc/swaps content (header excluded)."""
+    lines = [l for l in text.splitlines() if l.strip()]
+    return [l.split()[0] for l in lines[1:] if l.split()]
+
+
+def wipe_target_bytes(mem_available, reserve=WIPE_RESERVE_BYTES,
+                      cap=WIPE_MAX_BYTES):
+    if not mem_available:
+        return 0
+    return max(0, min(mem_available - reserve, cap))
+
+
+def read_file(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def run(argv):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True,
+                              timeout=20).returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"{argv[0]} failed: {exc}")
+        return 1
+
+
+def apply():
+    # 1. No swap: vm.swappiness=0 only discourages; actually turn it off
+    #    (a swap partition on the internal disk must never receive
+    #    session pages) and mask the target so nothing re-activates it.
+    run(["/usr/sbin/swapoff", "-a"])
+    # 2. No hibernate/suspend/coredump/zram units this session. The
+    #    rootfs is amnesic, so runtime masks are exactly session-scoped.
+    for unit in MASK_UNITS:
+        if run(["/bin/systemctl", "mask", "--runtime", unit]) != 0:
+            log(f"could not mask {unit} (continuing)")
+    # 3. Restrict hibernate mode to plain shutdown where supported.
+    disk = read_file("/sys/power/disk")
+    if "shutdown" in disk and "[shutdown]" not in disk:
+        try:
+            with open("/sys/power/disk", "w", encoding="utf-8") as fh:
+                fh.write("shutdown")
+        except OSError as exc:
+            log(f"/sys/power/disk not writable: {exc}")
+    active = parse_swaps_active(read_file("/proc/swaps"))
+    if active:
+        log(f"ERROR: swap still active: {', '.join(active)}")
+        return 1
+    log("swap off, hibernate/suspend/coredump/zram masked")
+    return 0
+
+
+def wipe(max_mib=None):
+    # Free pagecache/dentries/inodes first so their pages join the pool
+    # the fill below overwrites.
+    try:
+        with open("/proc/sys/vm/drop_caches", "w", encoding="utf-8") as fh:
+            fh.write("3")
+    except OSError as exc:
+        log(f"drop_caches not writable: {exc}")
+    available = parse_meminfo(read_file("/proc/meminfo"))
+    target = wipe_target_bytes(available)
+    if max_mib is not None:
+        target = min(target, max_mib * 1024 * 1024)
+    if target <= 0:
+        log("no free RAM to overwrite (or MemAvailable unknown)")
+        return 0
+    deadline = time.monotonic() + WIPE_TIME_BUDGET_SEC
+    done = 0
+    zeros = bytes(CHUNK)
+    held = []
+    try:
+        while done < target and time.monotonic() < deadline:
+            size = min(CHUNK, target - done)
+            buf = mmap.mmap(-1, size, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                            mmap.PROT_READ | mmap.PROT_WRITE)
+            # Slice-assign zeros: touches every page (faults it in and
+            # overwrites whatever freed session data it held). Mappings
+            # are HELD until the end: releasing early would let the
+            # next chunk reuse the same just-zeroed pages and leave
+            # the rest of free RAM untouched.
+            buf[:] = zeros[:size]
+            held.append(buf)
+            done += size
+    except (OSError, MemoryError) as exc:
+        log(f"wipe stopped early after {done // (1024 * 1024)} MiB: {exc}")
+    finally:
+        for buf in held:
+            buf.close()
+    log(f"overwrote {done // (1024 * 1024)} MiB of free RAM with zeros")
+    return 0
+
+
+def status():
+    active = parse_swaps_active(read_file("/proc/swaps"))
+    print(f"swap active: {', '.join(active) if active else 'none'}")
+    print(f"power state: {read_file('/sys/power/state').strip() or 'unknown'}")
+    print(f"core pattern: "
+          f"{read_file('/proc/sys/kernel/core_pattern').strip() or 'unknown'}")
+    avail = parse_meminfo(read_file("/proc/meminfo"))
+    print(f"mem available MiB: {avail // (1024 * 1024) if avail else 'unknown'}")
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[1]
+    if cmd == "apply":
+        return apply()
+    if cmd == "wipe":
+        max_mib = None
+        if "--max-mib" in argv:
+            idx = argv.index("--max-mib")
+            try:
+                max_mib = int(argv[idx + 1])
+            except (IndexError, ValueError):
+                log("--max-mib needs an integer")
+                return 2
+        return wipe(max_mib)
+    if cmd == "status":
+        return status()
+    log(f"unknown command: {cmd}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

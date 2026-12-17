@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Tests for Marock Killswitch backend + GUI --help + nft/desktop."""
 import importlib.util
 import json
@@ -17,9 +19,6 @@ DESKTOP = os.path.join(
 GUARD = os.path.join(ROOT, "apps/rootfs/usr/local/sbin/marock-killswitch-guard")
 UNIT = os.path.join(
     ROOT, "apps/rootfs/lib/systemd/system/marock-killswitch-guard.service")
-WANTS = os.path.join(
-    ROOT, "apps/rootfs/lib/systemd/system/multi-user.target.wants/"
-          "marock-killswitch-guard.service")
 
 
 def load_module():
@@ -30,9 +29,13 @@ def load_module():
 
 
 class FakeRunner:
+    """Models the nft table lifecycle: -f creates it, delete
+    removes it, list fails when absent (restore verifies)."""
+
     def __init__(self, fail_prefixes=()):
         self.calls = []
         self.fail_prefixes = fail_prefixes
+        self.nft_table = False
 
     def __call__(self, cmd):
         self.calls.append(list(cmd))
@@ -41,6 +44,15 @@ class FakeRunner:
                 return (1, "", "boom")
         if cmd[:2] == ["pgrep", "-x"]:
             return (0, "4242\n", "")
+        if cmd[:2] == ["nft", "-f"]:
+            self.nft_table = True
+        elif cmd[:2] == ["nft", "delete"]:
+            if not self.nft_table:
+                return (1, "", "No such file or directory")
+            self.nft_table = False
+        elif cmd[:2] == ["nft", "list"]:
+            return (0, "table inet marock_killswitch {}\n", "") \
+                if self.nft_table else (1, "", "No such file")
         return (0, "", "")
 
 
@@ -96,8 +108,9 @@ class KillswitchTests(unittest.TestCase):
         self.ks.panic(runner=runner, conf_path=self.conf,
                       triggered_path=self.triggered)
         runner.calls.clear()
-        result = self.ks.restore(runner=runner,
-                                 triggered_path=self.triggered)
+        result = self.ks.restore(
+            runner=runner, triggered_path=self.triggered,
+            network_killed_path=os.path.join(self.tmp, "nk"))
         self.assertTrue(result["ok"])
         cmds = [" ".join(c) for c in runner.calls]
         self.assertIn("nft delete table inet marock_killswitch", cmds)
@@ -168,9 +181,12 @@ class KillswitchTests(unittest.TestCase):
         with open(UNIT) as fh:
             self.assertIn("ExecStart=/usr/local/sbin/"
                           "marock-killswitch-guard", fh.read())
-        self.assertTrue(os.path.islink(WANTS))
-        self.assertEqual(os.readlink(WANTS),
-                         "../marock-killswitch-guard.service")
+        # Enablement via WantedBy + init-bottom hook (wants symlinks
+        # are not shipped in the repo; see wants_helper).
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from wants_helper import assert_unit_enabled
+        assert_unit_enabled(self, os.path.abspath(ROOT),
+                            "marock-killswitch-guard.service")
         compile(open(GUARD).read(), GUARD, "exec")
 
     def test_gui_help_without_gtk(self):
@@ -266,7 +282,9 @@ class EncryptedLogTests(unittest.TestCase):
         self.assertTrue(decision["was_armed"])
         self.assertTrue(decision["should_auto_activate"])
         runner = FakeRunner()
-        applied = ks3.apply_boot_decision(runner=runner, now=9000)
+        applied = ks3.apply_boot_decision(
+            runner=runner, now=9000,
+            triggered_path=os.path.join(self.tmp, "trig"))
         self.assertTrue(applied["activated"])
         cmds = [" ".join(c) for c in runner.calls]
         self.assertIn("rfkill block wlan", cmds)
@@ -308,8 +326,171 @@ class EncryptedLogTests(unittest.TestCase):
         self.assertIn("ExecStop=/usr/local/sbin/"
                       "marock-killswitch-log-write", text)
         self.assertIn("Before=shutdown.target", text)
-        wants = os.path.join(
-            ROOT, "apps/rootfs/lib/systemd/system/"
-                  "multi-user.target.wants/"
-                  "marock-killswitch-log.service")
-        self.assertTrue(os.path.islink(wants))
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from wants_helper import assert_unit_enabled
+        assert_unit_enabled(self, os.path.abspath(ROOT),
+                            "marock-killswitch-log.service")
+
+
+class KillswitchSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.trig = os.path.join(self.tmp.name, "triggered")
+        self.conf = os.path.join(self.tmp.name, "ks.conf")
+        self.ks = load_module()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_restore_noop_when_not_triggered(self):
+        runner = FakeRunner()
+        out = self.ks.restore(
+            runner=runner, triggered_path=self.trig,
+            network_killed_path=os.path.join(self.tmp.name, "nk"))
+        self.assertFalse(out["ok"])
+        # Only the nft-table existence probe ran; nothing restored.
+        self.assertEqual([c[:2] for c in runner.calls],
+                         [["nft", "list"]])
+
+    def test_panic_idempotent_and_restore_prior_state(self):
+        runner = FakeRunner()
+        first = self.ks.panic(runner=runner, conf_path=self.conf,
+                              triggered_path=self.trig)
+        self.assertTrue(first["triggered"])
+        calls = len(runner.calls)
+        again = self.ks.panic(runner=runner, conf_path=self.conf,
+                              triggered_path=self.trig)
+        self.assertTrue(again.get("already"))
+        self.assertEqual(len(runner.calls), calls)
+        nk = os.path.join(self.tmp.name, "nk")
+        out = self.ks.restore(runner=runner,
+                              triggered_path=self.trig,
+                              network_killed_path=nk)
+        self.assertTrue(out["ok"], out)
+        # Second restore is a no-op (table gone, state gone).
+        self.assertFalse(self.ks.restore(
+            runner=runner, triggered_path=self.trig,
+            network_killed_path=nk)["ok"])
+
+    def test_unknown_uptime_never_triggers(self):
+        conf = {"enabled": True, "trigger_on_tor_down": True}
+        health = {"running": False, "bootstrap": None}
+        trig, _ = self.ks.should_trigger(conf, health, None, 0, 10000)
+        self.assertFalse(trig)
+
+
+class AuditRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.ks = load_module()
+        self.tmp = tempfile.mkdtemp()
+        self.conf = os.path.join(self.tmp, "killswitch.conf")
+        self.trig = os.path.join(self.tmp, "killswitch.triggered")
+        self.nk = os.path.join(self.tmp, "network-killed")
+        self.ks.PERSISTENCE_CONF_PATH = os.path.join(
+            self.tmp, "no-persistence", "killswitch.conf")
+        self.passphrase = "contraseña-del-log-123"
+
+    def test_spoofed_triggered_file_ignored(self):
+        # World-readable triggered file must not convince panic
+        # the network is already cut.
+        with open(self.trig, "w") as fh:
+            json.dump({"since": 1, "errors": []}, fh)
+        os.chmod(self.trig, 0o644)
+        runner = FakeRunner()
+        result = self.ks.panic(runner=runner, conf_path=self.conf,
+                               triggered_path=self.trig)
+        self.assertTrue(result["triggered"])
+        self.assertNotIn("already", result)
+        cmds = [" ".join(c) for c in runner.calls]
+        self.assertIn("rfkill block wlan", cmds)
+        # Symlink variant likewise.
+        os.unlink(self.trig)
+        victim = os.path.join(self.tmp, "victim")
+        with open(victim, "w") as fh:
+            json.dump({"since": 1, "errors": []}, fh)
+        os.chmod(victim, 0o600)
+        os.symlink(victim, self.trig)
+        self.assertIsNone(self.ks.triggered_info(self.trig))
+
+    def test_restore_keeps_state_when_nft_delete_fails(self):
+        runner = FakeRunner()
+        self.ks.panic(runner=runner, conf_path=self.conf,
+                      triggered_path=self.trig)
+        runner.fail_prefixes = [("nft", "delete")]
+        result = self.ks.restore(runner=runner,
+                                 triggered_path=self.trig,
+                                 network_killed_path=self.nk)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["triggered"])
+        self.assertTrue(os.path.exists(self.trig))
+
+    def test_restore_respects_privacy_network_kill(self):
+        runner = FakeRunner()
+        self.ks.panic(runner=runner, conf_path=self.conf,
+                      triggered_path=self.trig)
+        with open(self.nk, "w") as fh:
+            fh.write('{"killed": true, "ifaces": []}\n')
+        runner.calls.clear()
+        result = self.ks.restore(runner=runner,
+                                 triggered_path=self.trig,
+                                 network_killed_path=self.nk)
+        self.assertTrue(result["ok"], result)
+        cmds = [" ".join(c) for c in runner.calls]
+        self.assertIn("nft delete table inet marock_killswitch",
+                      cmds)
+        self.assertNotIn("rfkill unblock wlan", cmds)
+        self.assertNotIn("nmcli networking on", cmds)
+
+    def test_key_file_tmp_symlink_not_followed(self):
+        log = os.path.join(self.tmp, "killswitch.log.enc")
+        key = os.path.join(self.tmp, "killswitch-log.key")
+        victim = os.path.join(self.tmp, "victim")
+        with open(victim, "w") as fh:
+            fh.write("precious\n")
+        os.symlink(victim, key + ".tmp")
+        self.ks.log_setup(self.passphrase, log_path=log,
+                          key_path=key, now=1000)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "precious\n")
+        self.assertEqual(stat.S_IMODE(os.stat(key).st_mode), 0o600)
+        # A world-readable planted key file is not trusted.
+        os.chmod(key, 0o644)
+        keys, _salt = self.ks._load_key_file(key)
+        self.assertIsNone(keys)
+
+    def test_setup_refuses_empty_existing_log(self):
+        log = os.path.join(self.tmp, "killswitch.log.enc")
+        key = os.path.join(self.tmp, "killswitch-log.key")
+        with open(log, "w") as fh:
+            fh.write("{}")
+        with self.assertRaises(ValueError):
+            self.ks.log_setup(self.passphrase, log_path=log,
+                              key_path=key, now=1000)
+
+    def test_first_session_armed_unclean_autoactivates(self):
+        log = {"state": {"enabled": True, "triggered": False},
+               "last_shutdown": None, "session_clean": False,
+               "armed_since": 500, "events": [{"ts": 500}],
+               "total_armed_seconds": 0, "trigger_count": 0,
+               "boot_count": 0}
+        decision = self.ks.boot_decision(log, now=1000)
+        self.assertTrue(decision["should_auto_activate"])
+
+    def test_apply_without_unlock_decision_never_panics(self):
+        log = os.path.join(self.tmp, "killswitch.log.enc")
+        key = os.path.join(self.tmp, "killswitch-log.key")
+        self.ks.log_setup(self.passphrase, log_path=log,
+                          key_path=key, now=1000)
+        self.ks.record_event("armed", now=1010)
+        runner = FakeRunner()
+        applied = self.ks.apply_boot_decision(
+            runner=runner, now=1020, triggered_path=self.trig)
+        self.assertFalse(applied["activated"])
+        self.assertEqual(runner.calls, [])
+
+    def test_decrypt_rejects_non_dict_envelope(self):
+        with self.assertRaises(ValueError):
+            self.ks.decrypt_log(["not", "a", "dict"],
+                                self.passphrase)
+        with self.assertRaises(ValueError):
+            self.ks.decrypt_log({}, None)

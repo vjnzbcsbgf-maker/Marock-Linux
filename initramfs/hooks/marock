@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # initramfs-tools build hook for Marock Secure Mode.
 # Installed as /etc/initramfs-tools/hooks/marock (or the Tails source-overlay
 # equivalent). Runs on the BUILD host inside update-initramfs/live-build.
@@ -22,7 +24,7 @@ esac
 MAROCK_HOST_ETC=${MAROCK_HOST_ETC:-/etc/marock}
 MAROCK_HOST_LIB=${MAROCK_HOST_LIB:-/lib/marock}
 
-for _bin in cryptsetup veritysetup openssl blkid losetup; do
+for _bin in cryptsetup veritysetup openssl blkid losetup sha256sum; do
     _path=$(command -v "$_bin" || true)
     if [ -z "$_path" ]; then
         echo "marock hook: required binary missing on build host: $_bin" >&2
@@ -33,7 +35,7 @@ done
 
 # Kernel modules: device-mapper crypto/verity, squashfs, overlay, loop,
 # ext4 (system volume), AES/XTS + SHA-256 for LUKS2/verity.
-for _mod in dm-mod dm-crypt dm-verity squashfs overlay loop ext4 \
+for _mod in dm-mod dm-bufio dm-crypt dm-verity squashfs overlay loop ext4 \
     aesni-intel xts sha256_generic; do
     manual_add_modules "$_mod" || true
 done
@@ -48,6 +50,18 @@ fi
 
 if [ -f "$MAROCK_HOST_ETC/initramfs.conf" ]; then
     cp "$MAROCK_HOST_ETC/initramfs.conf" "$DESTDIR/etc/marock/"
+elif [ "${MAROCK_ALLOW_UNPINNED_BUILD:-0}" = 1 ]; then
+    echo "marock hook: WARNING building without pinned initramfs.conf" >&2
+else
+    echo "marock hook: pinned config missing:" >&2
+    echo "  $MAROCK_HOST_ETC/initramfs.conf" >&2
+    echo "  (it carries PINNED_UUID and the MIN_SECURITY_VERSION" >&2
+    echo "   anti-rollback floor; set MAROCK_ALLOW_UNPINNED_BUILD=1" >&2
+    echo "   only for throwaway prototypes)" >&2
+    exit 1
+fi
+if [ -f "$MAROCK_HOST_LIB/marock-verity-gate.sh" ]; then
+    cp "$MAROCK_HOST_LIB/marock-verity-gate.sh" "$DESTDIR/lib/marock/"
 fi
 
 if [ -f "$MAROCK_HOST_ETC/marock-release.pubkey.pem" ]; then

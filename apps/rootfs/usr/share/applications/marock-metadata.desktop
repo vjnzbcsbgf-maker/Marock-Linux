@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+[Desktop Entry]
+Type=Application
+Name=Marock Metadatos
+Name[en]=Marock Metadata
+GenericName=Limpieza de metadatos
+GenericName[en]=Metadata cleaner
+Comment=Inspecciona y limpia metadatos (EXIF/GPS, autor, fechas) antes de compartir archivos
+Comment[en]=Inspect and clean metadata (EXIF/GPS, author, dates) before sharing files
+Exec=marock-metadata
+Icon=marock-metadata
+Terminal=false
+StartupNotify=true
+StartupWMClass=marock-metadata
+Categories=System;Security;Utility;
+Keywords=marock;metadatos;metadata;exif;gps;privacidad;limpiar;mat2;

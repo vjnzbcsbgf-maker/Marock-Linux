@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Anti-Stingray: enterprise rogue-network defense for a laptop.
 
 HONEST SCOPE. A Lenovo laptop without an SDR or a cellular modem
@@ -28,10 +30,13 @@ for tests: runner(cmd) -> (returncode, stdout, stderr). Every public
 function returns a dict; no side effects on import. Stdlib only.
 """
 
+import ipaddress
 import json
 import os
 import re
+import stat
 import subprocess
+import tempfile
 import time
 
 PINS_PATH = "/etc/marock/wifi-pins.json"
@@ -46,12 +51,54 @@ RESOLV_CONF = "/etc/resolv.conf"
 PROC_MODULES = "/proc/modules"
 PROC_CMDLINE = "/proc/cmdline"
 
-CELLULAR_MODULES = ("qmi_wwan", "cdc_mbim", "cdc_ncm", "option",
-                    "usb_wwan", "qcserial")
+# USB + PCIe (MHI) modem drivers. cdc_ncm also drives some USB
+# Ethernet/tethering dongles: killing it is deliberate (see conf).
+CELLULAR_MODULES = ("qmi_wwan", "cdc_mbim", "cdc_ncm", "cdc_wdm",
+                    "option", "usb_wwan", "qcserial",
+                    "mhi_wwan_mbim", "mhi_wwan_ctrl", "rmnet")
 
 DEFAULT_CONF = {"enabled": True, "autodisconnect": True}
 
 SEVERITIES = ("info", "low", "medium", "high", "critical")
+
+_MAX_APS = 512
+_MAX_FINDINGS = 256
+_MAX_JSON_BYTES = 1024 * 1024
+_BSSID_RE = re.compile(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}")
+_DEVICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
+
+
+def _sanitize_text(value, limit=256):
+    """Strip C0/C1/DEL controls (incl. ESC: terminal/log injection via
+    attacker-chosen SSIDs and USB descriptors) and cap length."""
+    text = "".join(ch if (ord(ch) >= 0x20 and not 0x7f <= ord(ch) <= 0x9f)
+                   else " " for ch in str(value))
+    return text[:limit]
+
+
+def _sanitize_ssid(value):
+    # Applied at every boundary (scan, current connection, pin input)
+    # so comparisons stay consistent for odd-but-legit SSIDs.
+    return _sanitize_text(value, 64).strip()
+
+
+def _valid_bssid(value):
+    return isinstance(value, str) and bool(_BSSID_RE.fullmatch(value))
+
+
+def _valid_ip(value):
+    try:
+        ipaddress.ip_address(str(value))
+        return True
+    except ValueError:
+        return False
+
+
+def _clamp_int(value, lo, hi, default=0):
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
 
 
 def _default_runner(cmd, input_bytes=None):
@@ -67,8 +114,11 @@ def _default_runner(cmd, input_bytes=None):
 
 
 def _finding(ftype, severity, ssid, bssid, detail_es):
-    return {"type": ftype, "severity": severity, "ssid": ssid or "",
-            "bssid": (bssid or "").upper(), "detail_es": detail_es}
+    return {"type": ftype, "severity": severity,
+            "ssid": _sanitize_ssid(ssid or ""),
+            "bssid": (bssid or "").upper()
+            if _valid_bssid(bssid or "") else "",
+            "detail_es": _sanitize_text(detail_es, 512)}
 
 
 def _norm_security(sec):
@@ -83,21 +133,40 @@ def _norm_security(sec):
             tokens.append(tok)
     if "WPA" in s and not any(t.startswith("WPA") for t in tokens):
         tokens.insert(0, "WPA")
-    return " ".join(tokens) if tokens else s
+    # Never echo an unrecognized raw security string back into
+    # findings/logs/GUI: it is AP-controlled text.
+    return " ".join(tokens) if tokens else "UNKNOWN"
 
 
 def _security_rank(sec_norm):
     if sec_norm == "OPEN":
         return 0
-    if "WEP" in sec_norm:
-        return 1
+    # WEP token alongside WPA (mixed/transition or parser noise) must
+    # not drag a WPA2/WPA3 AP down to WEP rank.
     if "WPA3" in sec_norm or "SAE" in sec_norm:
         return 4
     if "WPA2" in sec_norm:
         return 3
     if "WPA" in sec_norm:
         return 2
+    if "WEP" in sec_norm:
+        return 1
     return 2
+
+
+def _pin_bssids(pin):
+    """All BSSIDs a pin covers (mesh/multi-AP aware, back-compatible
+    with legacy single-"bssid" pins)."""
+    out = []
+    if isinstance(pin, dict):
+        raw = pin.get("bssids")
+        for b in (raw[:128] if isinstance(raw, list) else []):
+            if _valid_bssid(b) and b.upper() not in out:
+                out.append(b.upper())
+        if _valid_bssid(pin.get("bssid")) and \
+                pin["bssid"].upper() not in out:
+            out.insert(0, pin["bssid"].upper())
+    return out
 
 
 # ---------------------------------------------------------------- scan
@@ -123,25 +192,23 @@ def _split_nmcli_terse(line):
 
 def parse_nmcli_scan(text):
     aps = []
-    for line in text.splitlines():
+    for line in str(text).splitlines()[:4096]:
+        if len(aps) >= _MAX_APS:
+            break
         if not line.strip():
             continue
         f = _split_nmcli_terse(line)
         if len(f) < 5:
             continue
         ssid, bssid, signal, security, chan = f[:5]
-        try:
-            signal_i = int(signal)
-        except ValueError:
-            signal_i = 0
-        try:
-            chan_i = int(chan)
-        except ValueError:
-            chan_i = 0
+        if not _valid_bssid(bssid):
+            continue
+        ssid = _sanitize_ssid(ssid)
         aps.append({"ssid": ssid, "bssid": bssid.upper(),
-                    "signal": signal_i,
+                    "signal": _clamp_int(signal, 0, 100),
                     "security": _norm_security(security),
-                    "channel": chan_i, "hidden": ssid == ""})
+                    "channel": _clamp_int(chan, 0, 233),
+                    "hidden": ssid == ""})
     return aps
 
 
@@ -161,7 +228,7 @@ def parse_iw_scan(text):
     """Parse `iw dev <if> scan` output (fallback when nmcli absent)."""
     aps = []
     cur = None
-    for raw in text.splitlines():
+    for raw in str(text).splitlines()[:20000]:
         line = raw.strip()
         m = re.match(r"BSS ([0-9a-fA-F:]{17})", line)
         if m:
@@ -169,12 +236,12 @@ def parse_iw_scan(text):
                 aps.append(cur)
             cur = {"ssid": "", "bssid": m.group(1).upper(), "signal": 0,
                    "security": "OPEN", "channel": 0, "hidden": True,
-                   "_sec": []}
+                   "_sec": [], "_privacy": False}
             continue
         if cur is None:
             continue
         if line.startswith("SSID:"):
-            cur["ssid"] = line[5:].strip()
+            cur["ssid"] = _sanitize_ssid(line[5:])
             cur["hidden"] = cur["ssid"] == ""
         elif line.startswith("signal:"):
             m = re.search(r"(-?\d+(?:\.\d+)?)\s*dBm", line)
@@ -189,36 +256,54 @@ def parse_iw_scan(text):
             cur["_sec"].append("WPA2" if line.startswith("RSN") else "WPA")
         elif "SAE" in line:
             cur["_sec"].append("WPA3 SAE")
-        elif "WEP" in line or "Privacy" in line and "capability" in line:
-            cur["_sec"].append("WEP")
+        elif line.startswith("capability:") and "Privacy" in line:
+            # "Privacy" capability is set on ANY encrypted AP (WPA
+            # included); it only implies WEP when no RSN/WPA element
+            # is present. Treating it as WEP flagged every WPA AP.
+            cur["_privacy"] = True
     if cur:
         aps.append(cur)
+    aps = aps[:_MAX_APS]
     for ap in aps:
         if ap["_sec"]:
             ap["security"] = _norm_security(" ".join(ap["_sec"]))
+        elif ap.pop("_privacy", False):
+            ap["security"] = "WEP"
+        ap.pop("_privacy", None)
         del ap["_sec"]
     return aps
 
 
-def scan(runner=None):
-    """Scan visible APs. Returns {ok, aps, source, errors}."""
+def scan(runner=None, rescan=True):
+    """Scan visible APs. Returns {ok, aps, source, errors}.
+
+    rescan=False reads NetworkManager's cache: the 30 s guard loop
+    must not force a radio rescan every cycle (battery, roaming
+    disruption, MAC-randomization churn); it rescans periodically.
+    """
     runner = runner or _default_runner
     errors = []
     rc, out, err = runner(
         ["nmcli", "-t", "-f", "SSID,BSSID,SIGNAL,SECURITY,CHAN",
-         "dev", "wifi", "list", "--rescan", "yes"])
+         "dev", "wifi", "list", "--rescan",
+         "yes" if rescan else "no"])
     if rc == 0 and out.strip():
         return {"ok": True, "aps": parse_nmcli_scan(out),
                 "source": "nmcli", "errors": errors}
-    errors.append("nmcli scan falló: %s" % (err.strip() or rc))
+    errors.append("nmcli scan falló: %s"
+                  % _sanitize_text(err.strip() or rc, 200))
     rc, out, err = runner(["iw", "dev"])
-    ifaces = re.findall(r"Interface\s+(\S+)", out or "")
+    # Interface names go back into argv: allowlist shape only, so a
+    # crafted name cannot become an iw option.
+    ifaces = [i for i in re.findall(r"Interface\s+(\S+)", out or "")
+              if _DEVICE_RE.fullmatch(i)][:16]
     for iface in ifaces:
         rc, out, err = runner(["iw", "dev", iface, "scan"])
         if rc == 0 and "BSS " in out:
             return {"ok": True, "aps": parse_iw_scan(out),
                     "source": "iw", "errors": errors}
-        errors.append("iw scan %s falló: %s" % (iface, err.strip() or rc))
+        errors.append("iw scan %s falló: %s"
+                      % (iface, _sanitize_text(err.strip() or rc, 200)))
     return {"ok": False, "aps": [], "source": None, "errors": errors}
 
 
@@ -228,8 +313,35 @@ def analyze(aps, pinned=None):
     """Heuristic rogue-AP analysis. pinned: {ssid: {bssid, security}}.
 
     Returns findings list sorted by severity (critical first)."""
-    pinned = pinned or {}
+    pinned = pinned if isinstance(pinned, dict) else {}
     findings = []
+    # Normalize untrusted AP dicts once; drop malformed entries instead
+    # of crashing the guard loop or echoing raw attacker text.
+    clean = []
+    for ap in list(aps or [])[:_MAX_APS]:
+        if not isinstance(ap, dict) or not _valid_bssid(ap.get("bssid")):
+            continue
+        clean.append({
+            "ssid": _sanitize_ssid(ap.get("ssid") or ""),
+            "bssid": ap["bssid"].upper(),
+            "signal": _clamp_int(ap.get("signal"), 0, 100),
+            "security": _norm_security(ap.get("security")),
+            "channel": _clamp_int(ap.get("channel"), 0, 233),
+            "hidden": bool(ap.get("hidden")) or not ap.get("ssid"),
+        })
+    # Dedupe repeated rows for one BSSID (nmcli merged scans) keeping
+    # the strongest; remember channel conflicts before deduping.
+    channel_conflicts = {}
+    deduped = {}
+    for ap in clean:
+        prev = deduped.get(ap["bssid"])
+        if prev is not None and prev["channel"] and ap["channel"] \
+                and prev["channel"] != ap["channel"]:
+            channel_conflicts[ap["bssid"]] = (
+                prev["channel"], ap["channel"], ap["ssid"])
+        if prev is None or ap["signal"] > prev["signal"]:
+            deduped[ap["bssid"]] = ap
+    aps = list(deduped.values())
     by_ssid = {}
     for ap in aps:
         if ap.get("ssid"):
@@ -242,40 +354,90 @@ def analyze(aps, pinned=None):
         if len(bssids) > 1 and len(ranks) > 1:
             worst = min(group, key=lambda a: _security_rank(a["security"]))
             best = max(group, key=lambda a: _security_rank(a["security"]))
-            sev = "critical" if worst["security"] == "OPEN" else "high"
-            findings.append(_finding(
-                "evil_twin", sev, ssid, worst["bssid"],
-                "«%s» aparece en %d BSSID con seguridad inconsistente "
-                "(%s en %s frente a %s en %s): patrón clásico de "
-                "evil twin / red falsa." % (
-                    ssid, len(bssids), worst["security"], worst["bssid"],
-                    best["security"], best["bssid"])))
+            gap = _security_rank(best["security"]) - \
+                _security_rank(worst["security"])
+            pinned_ssid = ssid in pinned
+            if gap == 1 and _security_rank(worst["security"]) >= 2:
+                # WPA2/WPA3 transition mode and band-steered mesh
+                # (2.4 GHz WPA2 + 5 GHz WPA3, same SSID) are normal
+                # enterprise/home deployments, not an evil twin.
+                findings.append(_finding(
+                    "security_transition", "info", ssid, worst["bssid"],
+                    "«%s» mezcla %s y %s entre sus APs: típico de "
+                    "modo transición WPA2/WPA3 o mesh, no necesariamente "
+                    "una red falsa." % (ssid, worst["security"],
+                                        best["security"])))
+            else:
+                # Open/WEP clone of a secured SSID. Critical only for
+                # a pinned (trusted) SSID; unpinned dual open+secured
+                # SSIDs exist legitimately (guest portals), so high.
+                sev = "critical" if (worst["security"] == "OPEN"
+                                     and pinned_ssid) else "high"
+                findings.append(_finding(
+                    "evil_twin", sev, ssid, worst["bssid"],
+                    "«%s» aparece en %d BSSID con seguridad inconsistente "
+                    "(%s en %s frente a %s en %s): patrón clásico de "
+                    "evil twin / red falsa." % (
+                        ssid, len(bssids), worst["security"],
+                        worst["bssid"], best["security"],
+                        best["bssid"])))
         elif len(bssids) > 1:
             signals = sorted(a["signal"] for a in group)
             if signals and signals[-1] - signals[0] >= 55:
                 strong = max(group, key=lambda a: a["signal"])
+                ouis = {a["bssid"][:8] for a in group}
+                # A near mesh node is legitimately far stronger than a
+                # far one. Only escalate when the strong AP is also a
+                # different vendor (OUI) from the rest of the group.
+                foreign = len(ouis) > 1 and sum(
+                    1 for a in group
+                    if a["bssid"][:8] == strong["bssid"][:8]) == 1
                 findings.append(_finding(
-                    "signal_jump", "medium", ssid, strong["bssid"],
+                    "signal_jump", "medium" if foreign else "low",
+                    ssid, strong["bssid"],
                     "«%s» tiene un BSSID con señal anómalamente más "
-                    "fuerte (%d%%) que el resto: posible AP falso "
-                    "cercano." % (ssid, strong["signal"])))
+                    "fuerte (%d%%) que el resto%s." % (
+                        ssid, strong["signal"],
+                        " y de otro fabricante: posible AP falso cercano"
+                        if foreign else
+                        ": normal si es un nodo mesh cercano")))
         pin = pinned.get(ssid)
-        if pin:
+        pin_bssids = _pin_bssids(pin)
+        if pin_bssids:
+            pin_rank = _security_rank(_norm_security(
+                pin.get("security")))
             for ap in group:
-                if ap["bssid"] != pin.get("bssid", "").upper():
+                if ap["bssid"] not in pin_bssids:
+                    # Unknown BSSID for a pinned SSID: high only if
+                    # its security is weaker than pinned. Same-or-
+                    # stronger security is commonly a new/replaced
+                    # mesh node: medium, re-pin to bless it.
+                    weaker = _security_rank(ap["security"]) < pin_rank
                     findings.append(_finding(
-                        "bssid_not_pinned", "high", ssid, ap["bssid"],
-                        "«%s» se anuncia desde %s, pero el BSSID fijado "
-                        "es %s: no te unas a este AP." % (
-                            ssid, ap["bssid"], pin.get("bssid"))))
-                elif _norm_security(pin.get("security")) != ap["security"]:
+                        "bssid_not_pinned",
+                        "high" if weaker else "medium",
+                        ssid, ap["bssid"],
+                        "«%s» se anuncia desde %s, no está en los "
+                        "BSSID fijados (%s)%s." % (
+                            ssid, ap["bssid"], ", ".join(pin_bssids),
+                            ": seguridad más débil que la fijada, no te "
+                            "unas" if weaker else
+                            ": puede ser un nodo mesh nuevo; vuelve a "
+                            "fijar la red si es tuyo")))
+                elif _security_rank(ap["security"]) < pin_rank:
                     findings.append(_finding(
                         "security_changed", "critical", ssid, ap["bssid"],
-                        "El AP fijado de «%s» cambió su seguridad de %s "
+                        "El AP fijado de «%s» bajó su seguridad de %s "
                         "a %s: posible suplantación." % (
                             ssid, pin.get("security"), ap["security"])))
 
     hidden = [a for a in aps if a.get("hidden")]
+    known_oui_chan = {}
+    for ssid, group in by_ssid.items():
+        for a in group:
+            if a["channel"]:
+                known_oui_chan.setdefault(
+                    (a["channel"], a["bssid"][:8]), ssid)
     for ap in aps:
         sec = ap["security"]
         if sec == "OPEN" and ap.get("ssid"):
@@ -287,66 +449,128 @@ def analyze(aps, pinned=None):
                     ap["ssid"], ap["bssid"],
                     " con nombre de una red fijada: probable clon"
                     if known else "")))
-        if "WEP" in sec or "TKIP" in sec:
+        if _security_rank(sec) == 1 or \
+                ("TKIP" in sec and "CCMP" not in sec):
             findings.append(_finding(
                 "weak_crypto", "medium", ap.get("ssid"), ap["bssid"],
                 "Cifrado débil (%s) en «%s»: WEP/TKIP se rompen en "
                 "minutos." % (sec, ap.get("ssid") or "(oculta)")))
-    for h in hidden:
-        # A hidden AP sharing the OUI/channel of a known SSID clone.
-        for ssid, group in by_ssid.items():
-            if any(a["channel"] == h["channel"] and a["channel"]
-                   and a["bssid"][:8] == h["bssid"][:8] for a in group):
-                findings.append(_finding(
-                    "hidden_ssid_clone", "medium", ssid, h["bssid"],
-                    "AP oculto %s en el mismo canal y fabricante que "
-                    "«%s»: posible clon sigiloso." % (h["bssid"], ssid)))
-                break
-    # Channel anomaly: same BSSID seen on two channels in one scan.
-    seen = {}
-    for ap in aps:
-        prev = seen.setdefault(ap["bssid"], ap["channel"])
-        if prev and ap["channel"] and prev != ap["channel"]:
+        elif "TKIP" in sec:
             findings.append(_finding(
-                "channel_anomaly", "medium", ap.get("ssid"), ap["bssid"],
-                "El BSSID %s aparece en dos canales (%d y %d) a la "
-                "vez: comportamiento anómalo." % (
-                    ap["bssid"], prev, ap["channel"])))
+                "weak_crypto", "low", ap.get("ssid"), ap["bssid"],
+                "«%s» aún anuncia TKIP junto a CCMP (%s): compatibilidad "
+                "heredada, conviene desactivar TKIP en el AP."
+                % (ap.get("ssid") or "(oculta)", sec)))
+    for h in hidden:
+        # Hidden same-OUI/same-channel APs are usually mesh backhaul
+        # or a hidden guest SSID on the same router: low, and only
+        # worth surfacing for pinned SSIDs or when the hidden AP is
+        # much stronger than the known one.
+        ssid = known_oui_chan.get((h["channel"], h["bssid"][:8]))
+        if ssid and (ssid in pinned or h["signal"] >= 85):
+            findings.append(_finding(
+                "hidden_ssid_clone", "low", ssid, h["bssid"],
+                "AP oculto %s en el mismo canal y fabricante que "
+                "«%s»: suele ser backhaul mesh o SSID invitado oculto; "
+                "vigílalo si no reconoces el equipo."
+                % (h["bssid"], ssid)))
+    # Same BSSID on two channels in one scan: usually a DFS channel
+    # switch or merged scan rows, rarely spoofing. Low.
+    for bssid, (ch1, ch2, ssid) in channel_conflicts.items():
+        findings.append(_finding(
+            "channel_anomaly", "low", ssid, bssid,
+            "El BSSID %s aparece en dos canales (%d y %d) en un "
+            "escaneo: suele ser cambio DFS o filas fusionadas."
+            % (bssid, ch1, ch2)))
 
     order = {s: i for i, s in enumerate(reversed(SEVERITIES))}
     findings.sort(key=lambda f: order.get(f["severity"], 99))
-    return findings
+    # Attacker APs must not be able to flood alerts/logs/GUI unbounded.
+    return findings[:_MAX_FINDINGS]
 
 
 # ---------------------------------------------------------------- pins
 
 def _read_json(path, default):
+    """Capped, regular-file-only JSON read. Corrupt/huge/deeply-nested
+    content yields default instead of crashing or OOMing the daemon."""
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return default
+            chunks, total = [], 0
+            while total <= _MAX_JSON_BYTES:
+                chunk = os.read(fd, min(65536,
+                                        _MAX_JSON_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > _MAX_JSON_BYTES:
+                return default
+        finally:
+            os.close(fd)
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
         return default
 
 
 def _write_json_0600(path, data):
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=1, sort_keys=True)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    """Atomic 0600 write via mkstemp (O_EXCL, unpredictable name).
+
+    The old predictable path+'.tmp' followed symlinks (root truncating
+    the target) and was briefly world-readable before chmod, and kept
+    a pre-existing tmp file's permissions.
+    """
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".marock-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1,
+                      sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def list_pins(pins_path=PINS_PATH):
+    """Validated pins only: a corrupt/hostile pin file must not crash
+    analyze()/guard_check() or inject text via bssid/security fields."""
     pins = _read_json(pins_path, {})
-    return pins if isinstance(pins, dict) else {}
+    if not isinstance(pins, dict):
+        return {}
+    clean = {}
+    for ssid, pin in list(pins.items())[:256]:
+        if not isinstance(ssid, str) or not isinstance(pin, dict):
+            continue
+        ssid = _sanitize_ssid(ssid)
+        if not ssid or not _valid_bssid(pin.get("bssid")):
+            continue
+        clean[ssid] = {
+            "bssid": pin["bssid"].upper(),
+            "bssids": _pin_bssids(pin)[:64],
+            "security": _norm_security(pin.get("security")),
+            "channel": _clamp_int(pin.get("channel"), 0, 233),
+            "pinned_at": _clamp_int(pin.get("pinned_at"), 0, 2 ** 40),
+        }
+    return clean
 
 
 def pin_ssid(ssid, aps=None, runner=None, pins_path=PINS_PATH,
              persistence_path=PINS_PERSISTENCE_PATH):
     """Pin ssid to its currently strongest AP BSSID+security."""
+    if not isinstance(ssid, str):
+        return {"ok": False, "error": "SSID inválido"}
+    ssid = _sanitize_ssid(ssid)
     if not ssid or len(ssid) > 64:
         return {"ok": False, "error": "SSID inválido"}
     if aps is None:
@@ -355,14 +579,40 @@ def pin_ssid(ssid, aps=None, runner=None, pins_path=PINS_PATH,
             return {"ok": False, "error": "escaneo falló",
                     "errors": res["errors"]}
         aps = res["aps"]
-    candidates = [a for a in aps if a.get("ssid") == ssid]
+    candidates = [a for a in (aps or [])
+                  if isinstance(a, dict)
+                  and _sanitize_ssid(a.get("ssid") or "") == ssid
+                  and _valid_bssid(a.get("bssid"))]
     if not candidates:
         return {"ok": False,
                 "error": "«%s» no se ve en el escaneo actual" % ssid}
-    best = max(candidates, key=lambda a: a["signal"])
+    # Prefer the strongest security present, then signal: pinning by
+    # signal alone can bless an open evil twin sitting next to you.
+    best_rank = max(_security_rank(_norm_security(a.get("security")))
+                    for a in candidates)
+    trusted = [a for a in candidates
+               if _security_rank(_norm_security(a.get("security")))
+               == best_rank]
+    best = max(trusted,
+               key=lambda a: _clamp_int(a.get("signal"), 0, 100))
     pins = list_pins(pins_path)
-    pins[ssid] = {"bssid": best["bssid"], "security": best["security"],
-                  "channel": best["channel"], "pinned_at": int(time.time())}
+    # Mesh/multi-AP: pin every BSSID announcing this SSID at the best
+    # security, so roaming between your own nodes is not an alert.
+    pins[ssid] = {"bssid": best["bssid"].upper(),
+                  "bssids": sorted({a["bssid"].upper()
+                                    for a in trusted})[:64],
+                  "security": _norm_security(best.get("security")),
+                  "channel": _clamp_int(best.get("channel"), 0, 233),
+                  "pinned_at": int(time.time())}
+    # Pinning the strongest AP while a twin is present can pin the
+    # attacker: surface that instead of silently blessing it.
+    warning = None
+    if len({a["bssid"].upper() for a in candidates}) > 1 and \
+            len({_norm_security(a.get("security"))
+                 for a in candidates}) > 1:
+        warning = ("«%s» se anuncia desde varios BSSID con seguridad "
+                   "distinta (posible evil twin): se fijaron los de "
+                   "mayor seguridad, verifica que sean tus AP" % ssid)
     _write_json_0600(pins_path, pins)
     copied = False
     if os.path.isdir(os.path.dirname(persistence_path)):
@@ -372,11 +622,14 @@ def pin_ssid(ssid, aps=None, runner=None, pins_path=PINS_PATH,
         except OSError:
             pass
     return {"ok": True, "pin": pins[ssid], "ssid": ssid,
-            "persistence_copy": copied}
+            "persistence_copy": copied, "warning": warning}
 
 
 def unpin_ssid(ssid, pins_path=PINS_PATH,
                persistence_path=PINS_PERSISTENCE_PATH):
+    if not isinstance(ssid, str):
+        return {"ok": False, "error": "SSID inválido"}
+    ssid = _sanitize_ssid(ssid)
     pins = list_pins(pins_path)
     existed = pins.pop(ssid, None) is not None
     _write_json_0600(pins_path, pins)
@@ -393,26 +646,29 @@ def unpin_ssid(ssid, pins_path=PINS_PATH,
 def parse_arp_table(text):
     """{ip: mac} from /proc/net/arp content."""
     table = {}
-    for line in text.splitlines()[1:]:
+    for line in str(text).splitlines()[1:4096]:
         parts = line.split()
-        if len(parts) >= 4 and re.match(r"[0-9a-fA-F:]{17}$", parts[3]):
+        if (len(parts) >= 4 and _valid_ip(parts[0])
+                and _valid_bssid(parts[3])):
             if parts[3] != "00:00:00:00:00:00":
                 table[parts[0]] = parts[3].upper()
     return table
 
 
 def parse_resolv_conf(text):
-    return re.findall(r"^\s*nameserver\s+(\S+)", text, re.M)
+    return [ns for ns in re.findall(r"^\s*nameserver\s+(\S+)",
+                                    str(text)[:65536], re.M)
+            if _valid_ip(ns)][:16]
 
 
 def parse_dhcp_options(text):
     """Parse nmcli DHCP4.OPTION lines -> {key: value}."""
     opts = {}
-    for line in text.splitlines():
+    for line in str(text).splitlines()[:256]:
         m = re.search(r"dhcp4_option_(\w+)\s*=\s*(.+)$", line) or \
             re.search(r"(\w+)\s*=\s*(.+)$", line.strip())
         if m:
-            opts[m.group(1)] = m.group(2).strip()
+            opts[m.group(1)] = _sanitize_text(m.group(2).strip(), 128)
     return opts
 
 
@@ -429,8 +685,10 @@ def current_connection(runner=None):
     for line in out.splitlines():
         f = _split_nmcli_terse(line)
         if len(f) >= 4 and f[1] == "wifi" and f[2] == "connected":
+            if not _DEVICE_RE.fullmatch(f[0]):
+                return conn
             conn["device"] = f[0]
-            conn_name = f[3]
+            conn_name = _sanitize_text(f[3], 128)
             break
     else:
         return conn
@@ -441,28 +699,32 @@ def current_connection(runner=None):
         for line in out.splitlines():
             f = _split_nmcli_terse(line)
             if len(f) >= 5 and f[0] == "*":
-                conn["ssid"] = f[1]
-                conn["bssid"] = f[2].upper()
+                conn["ssid"] = _sanitize_ssid(f[1])
+                conn["bssid"] = f[2].upper() \
+                    if _valid_bssid(f[2]) else None
                 conn["security"] = _norm_security(f[4])
-                try:
-                    conn["signal"] = int(f[3])
-                except ValueError:
-                    pass
+                conn["signal"] = _clamp_int(f[3], 0, 100)
                 break
+    # A connection named like an option (attacker SSID) must not be
+    # parsed as an nmcli flag: skip the lookup for such names rather
+    # than guessing nmcli's "--" support.
+    if conn_name.startswith("-"):
+        return conn
     rc, out, _ = runner(["nmcli", "-t", "-f",
                          "IP4.GATEWAY,IP4.DNS,DHCP4.OPTION",
                          "connection", "show", conn_name])
     if rc == 0:
         for line in out.splitlines():
             if line.startswith("IP4.GATEWAY:"):
-                conn["gateway"] = line.split(":", 1)[1].strip() or None
+                val = line.split(":", 1)[1].strip()
+                conn["gateway"] = val if _valid_ip(val) else None
             elif line.startswith("IP4.DNS"):
                 val = line.split(":", 1)[1].strip() if ":" in line else ""
-                if val:
+                if _valid_ip(val) and len(conn["dns"]) < 16:
                     conn["dns"].append(val)
             elif "dhcp_server_identifier" in line:
                 m = re.search(r"=\s*(\S+)", line)
-                if m:
+                if m and _valid_ip(m.group(1)):
                     conn["dhcp_server"] = m.group(1)
     return conn
 
@@ -487,32 +749,49 @@ def _tor_only_dns_expected(firewall_mode_path=FIREWALL_MODE_PATH,
 def guard_check(runner=None, pins_path=PINS_PATH, state_path=STATE_PATH,
                 arp_path=PROC_NET_ARP, resolv_path=RESOLV_CONF,
                 firewall_mode_path=FIREWALL_MODE_PATH,
-                proc_cmdline=PROC_CMDLINE, aps=None):
+                proc_cmdline=PROC_CMDLINE, aps=None, rescan=False):
     """Full rogue-network check of the joined connection + surroundings."""
     runner = runner or _default_runner
     findings = []
     conn = current_connection(runner=runner)
     pins = list_pins(pins_path)
     if aps is None:
-        res = scan(runner=runner)
+        res = scan(runner=runner, rescan=rescan)
         aps = res["aps"] if res["ok"] else []
         if not res["ok"]:
             findings.append(_finding(
                 "scan_failed", "info", conn.get("ssid"), conn.get("bssid"),
                 "No se pudo escanear el entorno Wi-Fi: %s"
-                % "; ".join(res["errors"])))
+                % _sanitize_text("; ".join(res["errors"]), 200)))
     findings.extend(analyze(aps, pinned=pins))
 
     if conn.get("ssid"):
         pin = pins.get(conn["ssid"])
-        if pin and conn.get("bssid") and \
-                conn["bssid"] != pin.get("bssid", "").upper():
-            findings.append(_finding(
-                "connected_evil_twin", "critical", conn["ssid"],
-                conn["bssid"],
-                "ESTÁS CONECTADO a «%s» en %s, pero el BSSID fijado es "
-                "%s: probable evil twin. Desconectando es lo seguro."
-                % (conn["ssid"], conn["bssid"], pin.get("bssid"))))
+        pin_bssids = _pin_bssids(pin)
+        if pin_bssids and conn.get("bssid") and \
+                conn["bssid"] not in pin_bssids:
+            weaker = _security_rank(conn.get("security") or "") < \
+                _security_rank(_norm_security(pin.get("security")))
+            if weaker:
+                findings.append(_finding(
+                    "connected_evil_twin", "critical", conn["ssid"],
+                    conn["bssid"],
+                    "ESTÁS CONECTADO a «%s» en %s con seguridad más "
+                    "débil que la fijada y BSSID no fijado (%s): "
+                    "probable evil twin. Desconectando es lo seguro."
+                    % (conn["ssid"], conn["bssid"],
+                       ", ".join(pin_bssids))))
+            else:
+                # Same/stronger security, unknown BSSID: new mesh
+                # node or replaced AP is the common case. Warn,
+                # do not auto-disconnect a working trusted-sec link.
+                findings.append(_finding(
+                    "connected_unpinned_bssid", "medium", conn["ssid"],
+                    conn["bssid"],
+                    "Conectado a «%s» en %s, BSSID no fijado pero con "
+                    "seguridad igual o mejor que la fijada: si es un "
+                    "nodo mesh nuevo, vuelve a fijar la red."
+                    % (conn["ssid"], conn["bssid"])))
         # Gateway MAC / DHCP server first-seen tracking (ARP/DHCP rogue).
         arp = {}
         try:
@@ -523,27 +802,87 @@ def guard_check(runner=None, pins_path=PINS_PATH, state_path=STATE_PATH,
         if conn.get("gateway"):
             conn["gateway_mac"] = arp.get(conn["gateway"])
         state = _read_json(state_path, {})
+        if not isinstance(state, dict):
+            state = {}
+        # Bound state growth and never trust stored MAC/IP text.
+        if len(state) > 128:
+            state = dict(list(state.items())[-128:])
         key = "%s|%s" % (conn["ssid"], conn.get("bssid") or "")
         prev = state.get(key, {})
-        if prev.get("gateway_mac") and conn.get("gateway_mac") and \
-                prev["gateway_mac"] != conn["gateway_mac"]:
-            findings.append(_finding(
-                "gateway_mac_changed", "critical", conn["ssid"],
-                conn.get("bssid"),
-                "La MAC del gateway cambió de %s a %s en la misma red: "
-                "patrón de ARP spoofing / gateway falso."
-                % (prev["gateway_mac"], conn["gateway_mac"])))
-        if prev.get("dhcp_server") and conn.get("dhcp_server") and \
-                prev["dhcp_server"] != conn["dhcp_server"]:
-            findings.append(_finding(
-                "rogue_dhcp", "high", conn["ssid"], conn.get("bssid"),
-                "El servidor DHCP cambió de %s a %s: posible servidor "
-                "DHCP falso." % (prev["dhcp_server"],
-                                  conn["dhcp_server"])))
-        state[key] = {"gateway_mac": conn.get("gateway_mac"),
-                      "dhcp_server": conn.get("dhcp_server"),
-                      "gateway": conn.get("gateway"),
-                      "seen_at": int(time.time())}
+        if not isinstance(prev, dict):
+            prev = {}
+        if not _valid_bssid(prev.get("gateway_mac") or ""):
+            prev.pop("gateway_mac", None)
+        if not _valid_ip(prev.get("dhcp_server") or ""):
+            prev.pop("dhcp_server", None)
+        # Gateway-MAC / DHCP changes need TWO consecutive sightings
+        # before escalating: a single sample is commonly a router
+        # reboot, mesh failover, virtual-MAC change or stale ARP.
+        # The baseline is NOT overwritten by an unconfirmed candidate
+        # (the old code did, so confirmation could never happen and
+        # a one-off spoof became the new trusted baseline).
+        # Whitelist state keys: never carry arbitrary stored content
+        # forward into the next state file.
+        new_state = {k: prev[k] for k in (
+            "gateway_mac", "dhcp_server",
+            "gateway_mac_candidate", "gateway_mac_candidate_count",
+            "dhcp_server_candidate", "dhcp_server_candidate_count")
+            if k in prev}
+        for field, ftype, label in (
+                ("gateway_mac", "gateway_mac_changed",
+                 "La MAC del gateway"),
+                ("dhcp_server", "rogue_dhcp",
+                 "El servidor DHCP")):
+            cur = conn.get(field)
+            base = prev.get(field)
+            cand_key = field + "_candidate"
+            count_key = field + "_candidate_count"
+            if not cur:
+                continue
+            if not base:
+                new_state[field] = cur
+                new_state.pop(cand_key, None)
+                new_state.pop(count_key, None)
+            elif cur == base:
+                new_state.pop(cand_key, None)
+                new_state.pop(count_key, None)
+            else:
+                count = _clamp_int(prev.get(count_key), 0, 99) + 1 \
+                    if prev.get(cand_key) == cur else 1
+                if count >= 2:
+                    findings.append(_finding(
+                        ftype,
+                        "critical" if field == "gateway_mac" else "high",
+                        conn["ssid"], conn.get("bssid"),
+                        "%s cambió de %s a %s en la misma red "
+                        "(confirmado en dos comprobaciones): patrón de "
+                        "%s." % (label, base, cur,
+                                 "ARP spoofing / gateway falso"
+                                 if field == "gateway_mac"
+                                 else "servidor DHCP falso")))
+                    new_state[field] = cur
+                    new_state.pop(cand_key, None)
+                    new_state.pop(count_key, None)
+                else:
+                    findings.append(_finding(
+                        ftype + "_unconfirmed", "medium", conn["ssid"],
+                        conn.get("bssid"),
+                        "%s parece haber cambiado de %s a %s; puede "
+                        "ser reinicio/failover del router. Se "
+                        "confirmará en la siguiente comprobación "
+                        "antes de desconectar." % (label, base, cur)))
+                    new_state[cand_key] = cur
+                    new_state[count_key] = count
+        new_state["gateway"] = conn.get("gateway")
+        new_state["seen_at"] = int(time.time())
+        state[key] = new_state
+        # Prune stale networks so state stays bounded and a returning
+        # SSID does not inherit a months-old baseline.
+        cutoff = int(time.time()) - 30 * 86400
+        state = {k: v for k, v in state.items()
+                 if not isinstance(v, dict)
+                 or _clamp_int(v.get("seen_at"), 0, 2 ** 40) >= cutoff
+                 or k == key}
         try:
             _write_json_0600(state_path, state)
         except OSError:
@@ -558,18 +897,23 @@ def guard_check(runner=None, pins_path=PINS_PATH, state_path=STATE_PATH,
             except OSError:
                 pass
         conn["dns"] = dns
-        lan_dns = [d for d in dns
-                   if not d.startswith("127.") and d != "::1"]
+        lan_dns = [d for d in dns if _valid_ip(d)
+                   and not d.startswith("127.") and d != "::1"]
         if lan_dns and _tor_only_dns_expected(firewall_mode_path,
                                               proc_cmdline):
+            # Every home/enterprise LAN offers LAN DNS; that alone
+            # is expected, not rogue. The firewall already drops it.
+            # Informational only, so secure mode is not permanently
+            # in high-alert (which trained users to ignore alerts).
             findings.append(_finding(
-                "lan_dns", "high", conn["ssid"], conn.get("bssid"),
-                "La red ofrece DNS de LAN (%s) pero la política Marock "
-                "es DNS solo vía Tor: el cortafuegos lo bloquea; un "
-                "DNS falso es señal de red rogue."
+                "lan_dns", "info", conn["ssid"], conn.get("bssid"),
+                "La red ofrece DNS de LAN (%s); la política Marock es "
+                "DNS solo vía Tor y el cortafuegos lo bloquea. Es lo "
+                "normal en una LAN, no una señal de red falsa."
                 % ", ".join(lan_dns)))
     order = {s: i for i, s in enumerate(reversed(SEVERITIES))}
     findings.sort(key=lambda f: order.get(f["severity"], 99))
+    findings = findings[:_MAX_FINDINGS]
     worst = findings[0]["severity"] if findings else "info"
     return {"ok": worst not in ("high", "critical"),
             "worst_severity": worst, "findings": findings,
@@ -581,7 +925,8 @@ def guard_check(runner=None, pins_path=PINS_PATH, state_path=STATE_PATH,
 def _loaded_modules(proc_modules=PROC_MODULES):
     try:
         with open(proc_modules, encoding="utf-8", errors="replace") as fh:
-            return {line.split()[0] for line in fh if line.strip()}
+            return {line.split()[0] for line in list(fh)[:4096]
+                    if line.strip()}
     except OSError:
         return set()
 
@@ -599,9 +944,11 @@ def cellular_status(runner=None, cellular_conf=CELLULAR_CONF,
     if rc2 == 0:
         modems = re.findall(r"/Modem/\d+", out2 or "")
     rc3, out3, _ = runner(["lsusb"])
-    usb_modems = [ln.strip() for ln in (out3 or "").splitlines()
+    # lsusb text includes attacker-controlled USB descriptors.
+    usb_modems = [_sanitize_text(ln.strip(), 128)
+                  for ln in (out3 or "").splitlines()[:256]
                   if re.search(r"modem|wwan|qmi|mbim|huawei|zte|"
-                               r"sierra|quectel|telit", ln, re.I)]
+                               r"sierra|quectel|telit", ln, re.I)][:32]
     return {"ok": True, "blacklist_present": os.path.exists(cellular_conf),
             "loaded_cellular_modules": loaded,
             "wwan_rfkill_blocked": wwan_blocked,
@@ -615,15 +962,22 @@ def cellular_kill(runner=None, proc_modules=PROC_MODULES):
     """rfkill-block WWAN, mask ModemManager, unload cellular drivers."""
     runner = runner or _default_runner
     actions, errors = [], []
-    for cmd, label in (
-            (["rfkill", "block", "wwan"], "rfkill block wwan"),
+    for cmd, label, benign in (
+            (["rfkill", "block", "wwan"], "rfkill block wwan",
+             ("no such device", "no wwan", "cannot find")),
             (["systemctl", "mask", "--now", "ModemManager.service"],
-             "ModemManager enmascarado")):
+             "ModemManager enmascarado",
+             ("not found", "no such file", "does not exist"))):
         rc, _, err = runner(cmd)
         if rc == 0:
             actions.append(label)
+        elif any(b in (err or "").lower() for b in benign):
+            # No WWAN radio / no ModemManager installed: the surface
+            # is already absent, not a kill failure.
+            actions.append(label + " (sin dispositivo/servicio)")
         else:
-            errors.append("%s: %s" % (label, err.strip() or rc))
+            errors.append("%s: %s" % (label, _sanitize_text(
+                err.strip() or rc, 200)))
     loaded = _loaded_modules(proc_modules)
     for mod in CELLULAR_MODULES:
         if mod in loaded:
@@ -631,7 +985,8 @@ def cellular_kill(runner=None, proc_modules=PROC_MODULES):
             if rc == 0:
                 actions.append("módulo %s descargado" % mod)
             else:
-                errors.append("modprobe -r %s: %s" % (mod, err.strip()))
+                errors.append("modprobe -r %s: %s" % (mod, _sanitize_text(
+                    err.strip() or rc, 200)))
     return {"ok": not errors, "actions": actions, "errors": errors}
 
 
@@ -648,11 +1003,17 @@ def guard_config(conf_path=CONF_PATH):
 
 
 def guard_set(enabled=None, autodisconnect=None, conf_path=CONF_PATH):
+    # Strict bools: bool("false") is True, so truthiness coercion here
+    # would silently enable the guard/autodisconnect.
+    for value in (enabled, autodisconnect):
+        if value is not None and not isinstance(value, bool):
+            return {"ok": False,
+                    "error": "enabled/autodisconnect deben ser booleanos"}
     conf = guard_config(conf_path)
     if enabled is not None:
-        conf["enabled"] = bool(enabled)
+        conf["enabled"] = enabled
     if autodisconnect is not None:
-        conf["autodisconnect"] = bool(autodisconnect)
+        conf["autodisconnect"] = autodisconnect
     _write_json_0600(conf_path, conf)
     return {"ok": True, "config": conf}
 
@@ -663,9 +1024,13 @@ def disconnect_wifi(runner=None, device=None):
         device = current_connection(runner=runner).get("device")
     if not device:
         return {"ok": False, "error": "sin dispositivo Wi-Fi conectado"}
+    if not isinstance(device, str) or not _DEVICE_RE.fullmatch(device):
+        return {"ok": False, "error": "dispositivo Wi-Fi inválido"}
+    # device is allowlist-validated above (never starts with "-").
     rc, _, err = runner(["nmcli", "dev", "disconnect", device])
     return {"ok": rc == 0, "device": device,
-            "error": None if rc == 0 else (err.strip() or str(rc))}
+            "error": None if rc == 0 else
+            _sanitize_text(err.strip() or str(rc), 200)}
 
 
 def status(runner=None):
@@ -675,14 +1040,18 @@ def status(runner=None):
             "connection": current_connection(runner=runner),
             "cellular": cellular_status(runner=runner),
             "pins": list_pins(),
-            "alerts": _read_json(ALERTS_PATH, [])}
+            "alerts": (lambda a: a if isinstance(a, (list, dict))
+                       else [])(_read_json(ALERTS_PATH, []))}
 
 
 # ------------------------------------------------------- daemon actions
 
 def handle(action, params=None, runner=None):
     """Dispatcher for marock-agentd wiring. Returns {ok, data|error}."""
-    params = params or {}
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return {"ok": False, "error": "parámetros inválidos"}
     try:
         if action == "stingray_scan":
             res = scan(runner=runner)
@@ -693,16 +1062,17 @@ def handle(action, params=None, runner=None):
         if action == "stingray_guard_check":
             return {"ok": True, "data": guard_check(runner=runner)}
         if action == "stingray_pin":
-            res = pin_ssid(str(params.get("ssid", "")), runner=runner)
+            res = pin_ssid(params.get("ssid", ""), runner=runner)
             return {"ok": res["ok"], "data": res,
                     "error": res.get("error")}
         if action == "stingray_unpin":
-            res = unpin_ssid(str(params.get("ssid", "")))
+            res = unpin_ssid(params.get("ssid", ""))
             return {"ok": True, "data": res}
         if action == "stingray_guard_set":
             res = guard_set(params.get("enabled"),
                             params.get("autodisconnect"))
-            return {"ok": True, "data": res}
+            return {"ok": res["ok"], "data": res,
+                    "error": res.get("error")}
         if action == "cellular_status":
             return {"ok": True,
                     "data": cellular_status(runner=runner)}
@@ -711,4 +1081,5 @@ def handle(action, params=None, runner=None):
             return {"ok": res["ok"], "data": res}
         return {"ok": False, "error": "acción desconocida: %s" % action}
     except Exception as exc:  # daemon must never die on our behalf
-        return {"ok": False, "error": "stingray: %s" % exc}
+        return {"ok": False,
+                "error": _sanitize_text("stingray: %s" % exc, 512)}

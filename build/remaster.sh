@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # CI contract wrapper (.github/workflows/build-marock.yml):
 #   build/remaster.sh --tails-iso .cache/$TAILS_ISO_FILENAME \
 #                     --channel experimental --out build/out/

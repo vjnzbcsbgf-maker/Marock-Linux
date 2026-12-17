@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — hardware security verification (Agent 23).
 # Read-only: inspects IOMMU, kernel cmdline, USBGuard, module blacklist,
 # lockdown and USB authorization state. Changes nothing.

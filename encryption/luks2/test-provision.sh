@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — disposable-image test for provision-system-partition.sh.
 # Creates a throwaway file image in /tmp, formats it LUKS2 with a random
 # passphrase that is never printed, and verifies: dry-run writes nothing,

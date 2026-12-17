@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Simulation test for marock-overlay.sh in temp dirs.
 # Uses a user+mount namespace (unshare -rm) so real tmpfs+OverlayFS mounts
 # happen without touching the host. Falls back to plan-only checks with a

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Verify a padded squashfs image against its dm-verity hash tree and an
 # EXPECTED root hash obtained from the SIGNED manifest (never from the same
 # untrusted medium alone). Exit 0 only if every data block verifies.

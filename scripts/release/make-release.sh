@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # make-release.sh — generate SHA256SUMS + release-metadata.json for a Marock ISO.
 # Agent 29 (Release Engineer). The ISO itself is never copied into git; only
 # the small text artifacts are written to --out.

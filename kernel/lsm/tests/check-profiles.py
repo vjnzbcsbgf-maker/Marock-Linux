@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Static checks for Marock AppArmor delta profiles (Agent 21).
 
 Runs anywhere; does NOT replace apparmor_parser on the target image.

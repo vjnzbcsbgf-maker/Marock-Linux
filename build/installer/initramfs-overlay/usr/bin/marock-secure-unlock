@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Secure Mode initramfs unlock: SYSTEM LUKS2 via the random keyfile
 # that GRUB loaded from inside the encrypted BOOT partition as an extra
 # initrd cpio (/marock/system.keyfile). Single password was typed once at
@@ -49,7 +51,7 @@ done
 [ -n "${system_dev}" ] || die "SYSTEM partition ${system_uuid} not found"
 
 say "Marock Secure: unlocking SYSTEM partition..."
-cryptsetup open --key-file /marock/system.keyfile "${system_dev}" \
+cryptsetup open --key-file /marock/system.keyfile --keyfile-size 64 "${system_dev}" \
     marock-system || die "SYSTEM unlock failed"
 shred -u /marock/system.keyfile 2>/dev/null || rm -f /marock/system.keyfile
 say "Marock Secure: SYSTEM unlocked at /dev/mapper/marock-system."

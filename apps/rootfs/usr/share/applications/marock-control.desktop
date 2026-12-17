@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Control Center
-Comment=Panel de privacidad y cifrado de Marock Linux
+Name[en]=Marock Control Center
+GenericName=Panel de privacidad
+Comment=Panel de privacidad y cifrado de Marock Linux: estado, puntuación y ajustes
+Comment[en]=Marock Linux privacy and encryption panel
 Exec=marock-control --page dashboard
-Icon=security-high
+Icon=marock-control
 Terminal=false
+StartupNotify=true
+StartupWMClass=marock-control
 Categories=System;Security;
-Keywords=marock;privacidad;cifrado;tor;
+Keywords=marock;privacidad;cifrado;tor;panel;dashboard;puntuación;

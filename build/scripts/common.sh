@@ -1,8 +1,21 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Shared helpers for Marock Linux build scripts. Sourced, not executed.
 # shellcheck shell=bash
 
 set -euo pipefail
+
+# Deterministic build environment (reproducibility): every build script
+# that sources this file gets the same locale collation (sort/find order),
+# timezone (date/touch/FAT timestamps), Python hash seed (set/dict order
+# in generators) and umask (modes of staged files), regardless of the
+# builder's shell. SOURCE_DATE_EPOCH itself is pinned in config.env and
+# mtools/xorriso honor it for embedded timestamps.
+export LC_ALL=C
+export TZ=UTC
+export PYTHONHASHSEED=0
+umask 022
 
 # Resolve repo root from this file's location: build/scripts/common.sh
 _common_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

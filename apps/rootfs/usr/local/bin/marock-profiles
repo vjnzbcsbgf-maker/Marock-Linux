@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Perfiles — multiperfil de seguridad en un toque (GUI Gtk3).
 
 Perfiles integrados (Normal, Blindado, Lockdown, Anti-ISP, Ubicación
@@ -21,6 +23,7 @@ import argparse
 import json
 import socket
 import sys
+import threading
 
 SOCKET_PATH = "/run/marock/agent.sock"
 
@@ -29,6 +32,11 @@ BRIDGE_MODES = ("off", "obfs4", "snowflake", "meek")
 BOOL_FIELDS = (("camera", "Cámara"), ("microphone", "Micrófono"),
                ("gps", "GPS / ubicación"), ("bluetooth", "Bluetooth"),
                ("random_exit", "Salida Tor aleatoria"))
+
+FIREWALL_ES = {"normal": "normal", "secure": "seguro",
+               "lockdown": "lockdown (máximo)"}
+BRIDGES_ES = {"off": "desactivados", "obfs4": "obfs4",
+              "snowflake": "Snowflake", "meek": "meek"}
 
 
 class AgentError(Exception):
@@ -48,6 +56,9 @@ def agent_call(action, params=None, timeout=60):
                 if not chunk:
                     break
                 buf += chunk
+                if len(buf) > 1_000_000:
+                    raise AgentError("Respuesta del agente demasiado "
+                                     "grande")
     except (OSError, socket.timeout) as exc:
         raise AgentError(
             "No se pudo contactar al agente de Marock (%s): %s. "
@@ -56,33 +67,55 @@ def agent_call(action, params=None, timeout=60):
         resp = json.loads(buf.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
         raise AgentError("Respuesta inválida del agente: %s" % exc)
+    if not isinstance(resp, dict):
+        raise AgentError("Respuesta inválida del agente: no es un objeto")
     if not resp.get("ok"):
         raise AgentError(resp.get("error") or "Error desconocido del agente")
     return resp.get("data") or {}
 
 
+def _fmt_value(key, value):
+    if key == "firewall":
+        return FIREWALL_ES.get(value, str(value or "?"))
+    if key == "tor_bridges":
+        return BRIDGES_ES.get(value, str(value or "?"))
+    if key == "tor_rotation_minutes":
+        return ("automática" if not value
+                else "cada %s min" % value)
+    if key == "tor_exit_country":
+        return value or "automático"
+    return "activado" if value else "desactivado"
+
+
+# (clave, etiqueta) en el orden en que se muestran los ajustes.
+SETTING_LABELS = (("firewall", "Cortafuegos"),
+                  ("camera", "Cámara"),
+                  ("microphone", "Micrófono"),
+                  ("gps", "GPS / ubicación"),
+                  ("bluetooth", "Bluetooth"),
+                  ("tor_rotation_minutes", "Rotación Tor"),
+                  ("tor_bridges", "Puentes Tor"),
+                  ("tor_exit_country", "País de salida Tor"),
+                  ("random_exit", "Salida Tor aleatoria"))
+
+
+def settings_lines(s):
+    """Ajustes como lista legible, uno por línea."""
+    if not isinstance(s, dict):
+        s = {}
+    return ["%s: %s" % (label, _fmt_value(key, s.get(key)))
+            for key, label in SETTING_LABELS]
+
+
 def settings_summary(s):
-    def onoff(v):
-        return "ON" if v else "OFF"
-    parts = ["Cortafuegos: %s" % s.get("firewall", "?"),
-             "Cámara %s" % onoff(s.get("camera")),
-             "Mic %s" % onoff(s.get("microphone")),
-             "GPS %s" % onoff(s.get("gps")),
-             "BT %s" % onoff(s.get("bluetooth")),
-             "Rotación Tor: %s min" % s.get("tor_rotation_minutes", 0),
-             "Puentes: %s" % s.get("tor_bridges", "off")]
-    if s.get("tor_exit_country"):
-        parts.append("Salida: %s" % s["tor_exit_country"])
-    if s.get("random_exit"):
-        parts.append("Salida aleatoria")
-    return " · ".join(parts)
+    return " · ".join(settings_lines(s))
 
 
 def run_gui():
     try:
         import gi
         gi.require_version("Gtk", "3.0")
-        from gi.repository import Gtk, Gdk
+        from gi.repository import Gtk, Gdk, GLib
     except Exception as exc:
         sys.stderr.write(
             "Marock Perfiles necesita Gtk 3 (python3-gi), no "
@@ -90,19 +123,36 @@ def run_gui():
         return 2
 
     css = b"""
-    window { background-color: #000000; }
-    label, button, entry, combobox, checkbutton, spinbutton { color: #ffffff; }
-    button { background-color: #1a1a1a; border: 1px solid #444444;
+    * { background-image: none; }
+    window, dialog, notebook, scrolledwindow, viewport, stack,
+    headerbar, messagedialog { background-color: #000000; color: #ffffff; }
+    window, dialog { background-color: #000000; color: #ffffff; }
+    headerbar { background-color: #111111; color: #ffffff;
+                border-bottom: 1px solid #333333; }
+    headerbar .title { font-size: 15px; }
+    headerbar .subtitle { color: #9e9e9e; font-size: 11px; }
+    label, checkbutton { color: #ffffff; }
+    button { background-image: none; background-color: #111111;
+             color: #ffffff; border: 1px solid #333333;
              border-radius: 6px; padding: 6px 14px; }
-    button:hover { background-color: #2a2a2a; }
-    entry, spinbutton { background-color: #111111; border: 1px solid #444444; }
-    .title { font-size: 24px; font-weight: bold; }
-    .subtitle { color: #aaaaaa; }
-    .warn { color: #ffaa33; }
-    .ok { color: #55ff88; font-weight: bold; }
-    .card { background-color: #0d0d0d; border: 1px solid #333333;
-            border-radius: 8px; padding: 10px; }
-    .card-active { border: 2px solid #55ff88; }
+    button:hover { border-color: #00e5ff; color: #00e5ff; }
+    button:disabled { color: #9e9e9e; border-color: #333333; }
+    entry, spinbutton, combobox button {
+        background-color: #111111; color: #ffffff;
+        border: 1px solid #333333; border-radius: 6px; }
+    spinner { color: #00e5ff; }
+    .title { font-size: 20px; font-weight: bold; color: #ffffff; }
+    .subtitle { color: #9e9e9e; }
+    .accent { color: #00e5ff; }
+    .ok { color: #3ddc84; font-weight: bold; }
+    .warn { color: #ffb300; }
+    .danger { color: #ff5252; font-weight: bold; }
+    .card { background-color: #111111; border: 1px solid #333333;
+            border-radius: 8px; padding: 12px; }
+    .card-active { border: 2px solid #00e5ff; }
+    .badge { color: #3ddc84; border: 1px solid #00e5ff;
+             border-radius: 8px; padding: 2px 8px; font-weight: bold; }
+    .profile-name { font-size: 15px; font-weight: bold; }
     """
     provider = Gtk.CssProvider()
     provider.load_from_data(css)
@@ -112,34 +162,52 @@ def run_gui():
 
     class App(Gtk.Window):
         def __init__(self):
-            super().__init__(title="Marock Perfiles")
-            self.set_default_size(860, 720)
+            super().__init__(title="ML · Marock Perfiles")
+            self.set_default_size(880, 720)
+            self.set_position(Gtk.WindowPosition.CENTER)
+            self.set_icon_name("preferences-system")
             self.profiles = {}
             self.current = None
+            self.busy = False
+            self._controls = []
+            self.action_btns = []
 
-            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            header = Gtk.HeaderBar(title="ML · Marock Perfiles",
+                                   subtitle="Perfiles de seguridad")
+            header.set_show_close_button(True)
+            self.spinner = Gtk.Spinner()
+            self.spinner.set_no_show_all(True)
+            self.spinner.set_tooltip_text(
+                "Esperando respuesta del agente de Marock…")
+            header.pack_start(self.spinner)
+            self.refresh_btn = Gtk.Button.new_with_mnemonic("_Actualizar")
+            self.refresh_btn.set_tooltip_text(
+                "Volver a leer los perfiles desde el agente (Alt+A)")
+            self.refresh_btn.connect("clicked",
+                                     lambda *_: self.refresh())
+            header.pack_end(self.refresh_btn)
+            self.set_titlebar(header)
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            root.set_border_width(12)
             self.add(root)
-            header = Gtk.Box(spacing=10)
-            title = Gtk.Label(label="🎭 Marock Perfiles")
-            title.get_style_context().add_class("title")
-            header.pack_start(title, False, False, 8)
-            self.status_label = Gtk.Label(label="Cargando…")
+
+            self.status_label = Gtk.Label(label="Cargando perfiles…")
+            self.status_label.set_xalign(0)
+            self.status_label.set_line_wrap(True)
             self.status_label.get_style_context().add_class("subtitle")
-            header.pack_start(self.status_label, False, False, 8)
-            refresh = Gtk.Button(label="↻ Actualizar")
-            refresh.connect("clicked", lambda *_: self.refresh())
-            header.pack_end(refresh, False, False, 8)
-            root.pack_start(header, False, False, 4)
+            root.pack_start(self.status_label, False, False, 0)
 
             notes = Gtk.Label(label=(
-                "⚠ Perfiles personalizados: solo de sesión salvo que la "
-                "persistencia cifrada esté desbloqueada. Anti-ISP "
-                "necesita puentes de la pantalla de bienvenida. "
-                "Rotación frecuente/ubicación aleatoria puede reducir "
-                "tu anonimato."))
+                "⚠ Los perfiles personalizados solo duran la sesión, "
+                "salvo que la persistencia cifrada esté desbloqueada. "
+                "Anti-ISP necesita puentes configurados en la pantalla "
+                "de bienvenida. La rotación frecuente o la ubicación "
+                "aleatoria puede reducir tu anonimato."))
             notes.set_line_wrap(True)
+            notes.set_xalign(0)
             notes.get_style_context().add_class("warn")
-            root.pack_start(notes, False, False, 4)
+            root.pack_start(notes, False, False, 0)
 
             scrolled = Gtk.ScrolledWindow()
             scrolled.set_policy(Gtk.PolicyType.NEVER,
@@ -147,92 +215,232 @@ def run_gui():
             self.cards = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
                                  spacing=8)
             scrolled.add(self.cards)
-            root.pack_start(scrolled, True, True, 4)
+            root.pack_start(scrolled, True, True, 0)
+            self._show_placeholder(
+                "Cargando perfiles…",
+                "Consultando al agente de Marock; un momento.")
 
             actions = Gtk.Box(spacing=8)
-            for label, handler in (
-                    ("➕ Nuevo perfil", self.on_new),
-                    ("💾 Guardar estado actual", self.on_save_current),
-                    ("⬆ Exportar JSON", self.on_export),
-                    ("⬇ Importar JSON", self.on_import)):
-                btn = Gtk.Button(label=label)
+            for label, handler, tip in (
+                    ("_Nuevo perfil", self.on_new,
+                     "Crear un perfil personalizado (Alt+N)"),
+                    ("_Guardar estado actual", self.on_save_current,
+                     "Guardar la configuración actual como perfil "
+                     "(Alt+G)"),
+                    ("_Exportar JSON", self.on_export,
+                     "Exportar los perfiles personalizados a un "
+                     "archivo JSON (Alt+E)"),
+                    ("_Importar JSON", self.on_import,
+                     "Importar perfiles personalizados desde un "
+                     "archivo JSON (Alt+I)")):
+                btn = Gtk.Button.new_with_mnemonic(label)
+                btn.set_tooltip_text(tip)
                 btn.connect("clicked", handler)
-                actions.pack_start(btn, False, False, 4)
-            root.pack_start(actions, False, False, 6)
+                actions.pack_start(btn, False, False, 0)
+                self.action_btns.append(btn)
+            root.pack_start(actions, False, False, 0)
+            self._sync_controls()
             self.refresh()
 
-        # -- helpers -------------------------------------------------
-        def error_dialog(self, message):
+        # -- estado / asincronía -------------------------------------
+        def _sync_controls(self):
+            for btn in [self.refresh_btn] + self.action_btns \
+                    + self._controls:
+                btn.set_sensitive(not self.busy)
+
+        def _set_busy(self, busy, text=None):
+            self.busy = busy
+            if busy:
+                self.spinner.start()
+                self.spinner.show()
+                if text:
+                    self.status_label.set_text(text)
+            else:
+                self.spinner.stop()
+                self.spinner.hide()
+            self._sync_controls()
+
+        def _run_async(self, work, on_ok, busy_text, on_error=None):
+            """Ejecuta work() en un hilo; la UI sigue respondiendo."""
+            if self.busy:
+                return
+            self._set_busy(True, busy_text)
+
+            def finish_ok(data):
+                self._set_busy(False)
+                on_ok(data)
+                return False
+
+            def finish_err(exc):
+                self._set_busy(False)
+                if on_error is not None:
+                    on_error(exc)
+                else:
+                    self.error_dialog(exc)
+                return False
+
+            def worker():
+                try:
+                    data = work()
+                except Exception as exc:  # AgentError y errores de E/S
+                    GLib.idle_add(finish_err, exc)
+                else:
+                    GLib.idle_add(finish_ok, data)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        # -- diálogos -------------------------------------------------
+        def error_dialog(self, message, hint=None):
             dlg = Gtk.MessageDialog(
                 transient_for=self, modal=True,
                 message_type=Gtk.MessageType.ERROR,
-                buttons=Gtk.ButtonsType.OK, text=str(message))
+                buttons=Gtk.ButtonsType.OK,
+                text="Algo no salió bien")
+            dlg.set_title("Marock — Error")
+            dlg.format_secondary_text(
+                "%s\n\n%s" % (message, hint or (
+                    "Comprueba que el agente de Marock "
+                    "(marock-agentd) esté en marcha y pulsa "
+                    "«Actualizar» para reintentarlo.")))
             dlg.run()
             dlg.destroy()
 
-        def confirm(self, text):
+        def info_dialog(self, text, secondary=""):
+            dlg = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.INFO,
+                buttons=Gtk.ButtonsType.OK, text=text)
+            dlg.set_title("Marock Perfiles")
+            if secondary:
+                dlg.format_secondary_text(secondary)
+            dlg.run()
+            dlg.destroy()
+
+        def confirm(self, text, secondary=""):
             dlg = Gtk.MessageDialog(
                 transient_for=self, modal=True,
                 message_type=Gtk.MessageType.QUESTION,
                 buttons=Gtk.ButtonsType.OK_CANCEL, text=text)
+            dlg.set_title("Marock — Confirmar")
+            if secondary:
+                dlg.format_secondary_text(secondary)
             ok = dlg.run() == Gtk.ResponseType.OK
             dlg.destroy()
             return ok
 
-        def refresh(self):
-            try:
-                data = agent_call("profile_list")
-            except AgentError as exc:
-                self.status_label.set_text("Sin conexión con el agente")
-                self.error_dialog(exc)
-                return
-            self.profiles = data.get("profiles") or {}
-            self.current = data.get("current")
-            persisted = data.get("persistence_available")
-            self.status_label.set_text(
-                "Activo: %s · Persistencia: %s"
-                % (self.current or "ninguno",
-                   "desbloqueada (perfiles se guardan)" if persisted
-                   else "bloqueada (perfiles de sesión)"))
+        # -- lista de perfiles ----------------------------------------
+        def _show_placeholder(self, title, subtitle, danger=False):
             for child in self.cards.get_children():
                 self.cards.remove(child)
-            for name in sorted(self.profiles,
-                               key=lambda n: (not self.profiles[n].get(
-                                   "builtin"), n)):
-                self.cards.pack_start(self._card(name), False, False, 0)
+            self._controls = []
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            box.get_style_context().add_class("card")
+            label = Gtk.Label(label=title)
+            label.set_xalign(0)
+            label.get_style_context().add_class(
+                "danger" if danger else "accent")
+            box.pack_start(label, False, False, 0)
+            sub = Gtk.Label(label=subtitle)
+            sub.set_xalign(0)
+            sub.set_line_wrap(True)
+            sub.get_style_context().add_class("subtitle")
+            box.pack_start(sub, False, False, 0)
+            self.cards.pack_start(box, False, False, 0)
             self.cards.show_all()
+            self._sync_controls()
+
+        def refresh(self):
+            def on_ok(data):
+                raw = data.get("profiles")
+                self.profiles = {
+                    str(n): e for n, e in raw.items()
+                    if isinstance(e, dict)} if isinstance(raw, dict) \
+                    else {}
+                self.current = data.get("current")
+                persisted = data.get("persistence_available")
+                self.status_label.set_text(
+                    "Perfil activo: %s · Persistencia cifrada: %s"
+                    % (self.current or "ninguno",
+                       "desbloqueada (los perfiles se guardan)"
+                       if persisted else
+                       "bloqueada (perfiles solo de sesión)"))
+                if not self.profiles:
+                    self._show_placeholder(
+                        "Sin perfiles",
+                        "El agente no devolvió ningún perfil. Pulsa "
+                        "«Actualizar» o crea uno con «Nuevo perfil».")
+                    return
+                for child in self.cards.get_children():
+                    self.cards.remove(child)
+                self._controls = []
+                for name in sorted(self.profiles,
+                                   key=lambda n: (not self.profiles[n]
+                                                  .get("builtin"), n)):
+                    self.cards.pack_start(self._card(name),
+                                          False, False, 0)
+                self.cards.show_all()
+                self._sync_controls()
+
+            def on_error(exc):
+                self.status_label.set_text(
+                    "Sin conexión con el agente de Marock")
+                self._show_placeholder(
+                    "No se pudieron cargar los perfiles",
+                    "%s\n\nComprueba que marock-agentd esté en marcha "
+                    "y pulsa «Actualizar»." % exc, danger=True)
+                self.error_dialog(exc)
+
+            self._run_async(lambda: agent_call("profile_list"), on_ok,
+                            "Cargando perfiles…", on_error=on_error)
 
         def _card(self, name):
             entry = self.profiles[name]
+            active = name == self.current
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             box.get_style_context().add_class("card")
-            if name == self.current:
+            if active:
                 box.get_style_context().add_class("card-active")
             head = Gtk.Box(spacing=8)
-            label = Gtk.Label(label=name + ("  ● ACTIVO"
-                                            if name == self.current
-                                            else ""))
-            if name == self.current:
-                label.get_style_context().add_class("ok")
+            label = Gtk.Label(label=name)
+            label.get_style_context().add_class("profile-name")
+            if active:
+                label.get_style_context().add_class("accent")
             head.pack_start(label, False, False, 0)
-            kind = Gtk.Label(label="integrado" if entry.get("builtin")
-                             else "personalizado")
+            if active:
+                badge = Gtk.Label(label="● ACTIVO")
+                badge.get_style_context().add_class("badge")
+                badge.set_tooltip_text(
+                    "Este es el perfil aplicado ahora mismo")
+                head.pack_start(badge, False, False, 0)
+            kind = Gtk.Label(label="Integrado" if entry.get("builtin")
+                             else "Personalizado")
             kind.get_style_context().add_class("subtitle")
             head.pack_start(kind, False, False, 0)
             apply_btn = Gtk.Button(label="Aplicar")
+            apply_btn.get_accessible().set_name(
+                "Aplicar perfil %s" % name)
+            apply_btn.set_tooltip_text(
+                "Aplicar el perfil «%s» de inmediato" % name)
             apply_btn.connect("clicked",
                               lambda *_a, n=name: self.on_apply(n))
             head.pack_end(apply_btn, False, False, 0)
+            self._controls.append(apply_btn)
             if not entry.get("builtin"):
                 del_btn = Gtk.Button(label="Borrar")
+                del_btn.get_accessible().set_name(
+                    "Borrar perfil %s" % name)
+                del_btn.set_tooltip_text(
+                    "Borrar el perfil personalizado «%s»" % name)
                 del_btn.connect("clicked",
                                 lambda *_a, n=name: self.on_delete(n))
                 head.pack_end(del_btn, False, False, 0)
+                self._controls.append(del_btn)
             box.pack_start(head, False, False, 0)
-            desc = Gtk.Label(label=entry.get("description") or "")
-            desc.set_line_wrap(True)
-            desc.set_xalign(0)
-            box.pack_start(desc, False, False, 0)
+            if entry.get("description"):
+                desc = Gtk.Label(label=entry["description"])
+                desc.set_line_wrap(True)
+                desc.set_xalign(0)
+                box.pack_start(desc, False, False, 0)
             summary = Gtk.Label(
                 label=settings_summary(entry.get("settings") or {}))
             summary.set_line_wrap(True)
@@ -241,106 +449,198 @@ def run_gui():
             box.pack_start(summary, False, False, 0)
             return box
 
-        # -- actions -------------------------------------------------
+        def _changes_text(self, name, entry):
+            """Qué cambiará al aplicar, frente al perfil activo."""
+            new = entry.get("settings")
+            if not isinstance(new, dict):
+                new = {}
+            current = (self.profiles.get(self.current) or {}).get(
+                "settings") if self.current else None
+            if not isinstance(current, dict):
+                current = None
+            lines = []
+            if current and self.current != name:
+                for key, label in SETTING_LABELS:
+                    if current.get(key) != new.get(key):
+                        lines.append("• %s: %s → %s" % (
+                            label, _fmt_value(key, current.get(key)),
+                            _fmt_value(key, new.get(key))))
+                head = ("Cambios respecto al perfil activo «%s»:"
+                        % self.current)
+                if not lines:
+                    return (head + "\n• Sin cambios: los ajustes son "
+                            "idénticos a los del perfil activo.")
+                return head + "\n" + "\n".join(lines)
+            if self.current == name:
+                head = "Este perfil ya está activo; se reaplicará:"
+            else:
+                head = "Se aplicarán estos ajustes:"
+            return head + "\n" + "\n".join(
+                "• " + line for line in settings_lines(new))
+
+        # -- acciones -------------------------------------------------
         def on_apply(self, name):
             entry = self.profiles.get(name) or {}
-            if not self.confirm(
-                    "¿Aplicar el perfil «%s»?\n\n%s\n\n%s"
-                    % (name, entry.get("description") or "",
-                       settings_summary(entry.get("settings") or {}))):
+            secondary = self._changes_text(name, entry)
+            if entry.get("description"):
+                secondary = entry["description"] + "\n\n" + secondary
+            if not self.confirm("¿Aplicar el perfil «%s»?" % name,
+                                secondary):
                 return
-            try:
-                data = agent_call("profile_apply", {"name": name},
-                                  timeout=180)
-            except AgentError as exc:
-                self.error_dialog(exc)
-                return
-            errors = data.get("errors") or []
-            if errors:
-                self.error_dialog(
-                    "Perfil aplicado con errores:\n" + "\n".join(
-                        "• %s: %s" % (e.get("step"), e.get("error"))
-                        for e in errors))
-            self.refresh()
+
+            def on_ok(data):
+                errors = data.get("errors") or []
+                if errors:
+                    self.error_dialog(
+                        "El perfil se aplicó con errores:\n"
+                        + "\n".join("• %s: %s" % (e.get("step"),
+                                                  e.get("error"))
+                                    for e in errors),
+                        hint="Revisa los pasos que fallaron y vuelve "
+                             "a aplicar el perfil.")
+                self.refresh()
+
+            self._run_async(
+                lambda: agent_call("profile_apply", {"name": name},
+                                   timeout=180),
+                on_ok, "Aplicando el perfil «%s»…" % name)
 
         def on_delete(self, name):
-            if not self.confirm("¿Borrar el perfil «%s»?" % name):
+            extra = (" Es el perfil activo: los ajustes seguirán "
+                     "aplicados, pero dejará de figurar como activo."
+                     if name == self.current else "")
+            if not self.confirm(
+                    "¿Borrar el perfil «%s»?" % name,
+                    "Se eliminará el perfil personalizado. Esta acción "
+                    "no se puede deshacer." + extra):
                 return
-            try:
-                agent_call("profile_delete", {"name": name})
-            except AgentError as exc:
-                self.error_dialog(exc)
-                return
-            self.refresh()
+            self._run_async(
+                lambda: agent_call("profile_delete", {"name": name}),
+                lambda _data: self.refresh(),
+                "Borrando el perfil «%s»…" % name)
 
         def on_save_current(self, *_a):
             name = self._ask_name("Guardar estado actual como perfil")
             if not name:
                 return
-            try:
-                agent_call("profile_save_current", {"name": name})
-            except AgentError as exc:
-                self.error_dialog(exc)
+            existing = self.profiles.get(name)
+            if existing and existing.get("builtin"):
+                self.error_dialog(
+                    "«%s» es un perfil integrado." % name,
+                    hint="Elige otro nombre para tu perfil.")
                 return
-            self.refresh()
+            if existing and not self.confirm(
+                    "¿Sobrescribir el perfil «%s»?" % name,
+                    "Ya existe un perfil personalizado con ese nombre; "
+                    "se reemplazará por el estado actual."):
+                return
+            self._run_async(
+                lambda: agent_call("profile_save_current",
+                                   {"name": name}),
+                lambda _data: self.refresh(),
+                "Guardando el estado actual como «%s»…" % name)
 
         def _ask_name(self, title):
             dlg = Gtk.Dialog(title=title, transient_for=self, modal=True)
-            dlg.add_buttons("Cancelar", Gtk.ResponseType.CANCEL,
-                            "Guardar", Gtk.ResponseType.OK)
+            dlg.add_buttons("_Cancelar", Gtk.ResponseType.CANCEL,
+                            "_Guardar", Gtk.ResponseType.OK)
+            dlg.set_default_response(Gtk.ResponseType.OK)
             entry = Gtk.Entry()
             entry.set_placeholder_text("Nombre del perfil")
+            entry.get_accessible().set_name("Nombre del perfil")
+            entry.set_tooltip_text("Nombre con el que se guardará "
+                                   "el perfil")
+            entry.set_activates_default(True)
             dlg.get_content_area().pack_start(entry, False, False, 8)
             dlg.show_all()
             ok = dlg.run() == Gtk.ResponseType.OK
             name = entry.get_text().strip() if ok else ""
             dlg.destroy()
+            if ok and not name:
+                self.error_dialog(
+                    "El nombre del perfil está vacío.",
+                    hint="Escribe un nombre y vuelve a intentarlo.")
+                return None
             return name or None
 
         def on_new(self, *_a):
             dlg = Gtk.Dialog(title="Nuevo perfil personalizado",
                              transient_for=self, modal=True)
-            dlg.add_buttons("Cancelar", Gtk.ResponseType.CANCEL,
-                            "Crear", Gtk.ResponseType.OK)
+            dlg.add_buttons("_Cancelar", Gtk.ResponseType.CANCEL,
+                            "C_rear", Gtk.ResponseType.OK)
+            dlg.set_default_response(Gtk.ResponseType.OK)
             area = dlg.get_content_area()
             area.set_spacing(6)
+            area.set_border_width(8)
             name_entry = Gtk.Entry()
             name_entry.set_placeholder_text("Nombre del perfil")
+            name_entry.get_accessible().set_name(
+                "Nombre del nuevo perfil")
+            name_entry.set_tooltip_text("Nombre del nuevo perfil")
             area.pack_start(name_entry, False, False, 0)
             desc_entry = Gtk.Entry()
             desc_entry.set_placeholder_text("Descripción (opcional)")
+            desc_entry.get_accessible().set_name(
+                "Descripción del perfil (opcional)")
+            desc_entry.set_tooltip_text(
+                "Texto breve que se mostrará en la tarjeta del perfil")
             area.pack_start(desc_entry, False, False, 0)
 
-            def combo(label, values):
+            def combo(label, values, tip):
                 row = Gtk.Box(spacing=8)
-                row.pack_start(Gtk.Label(label=label), False, False, 0)
+                lab = Gtk.Label()
+                lab.set_text_with_mnemonic("_" + label)
+                row.pack_start(lab, False, False, 0)
                 box = Gtk.ComboBoxText()
+                lab.set_mnemonic_widget(box)
+                box.get_accessible().set_name(label.rstrip(":"))
                 for value in values:
                     box.append_text(value)
                 box.set_active(0)
+                box.set_tooltip_text(tip)
                 row.pack_start(box, False, False, 0)
                 area.pack_start(row, False, False, 0)
                 return box
 
-            firewall = combo("Cortafuegos:", FIREWALL_MODES)
-            bridges = combo("Puentes Tor:", BRIDGE_MODES)
+            firewall = combo("Cortafuegos:", FIREWALL_MODES,
+                             "Modo del cortafuegos: normal, seguro o "
+                             "lockdown (máximo)")
+            bridges = combo("Puentes Tor:", BRIDGE_MODES,
+                            "Transporte de puentes Tor; requiere "
+                            "puentes configurados en la bienvenida")
             checks = {}
             for key, label in BOOL_FIELDS:
                 check = Gtk.CheckButton(label=label + " activado")
+                check.get_accessible().set_name(
+                    label + " activado en el perfil")
                 check.set_active(key not in ("gps", "random_exit"))
+                check.set_tooltip_text(
+                    "Si está marcado, %s quedará activado al aplicar "
+                    "el perfil" % label.lower())
                 checks[key] = check
                 area.pack_start(check, False, False, 0)
             rot_row = Gtk.Box(spacing=8)
             rot_row.pack_start(
-                Gtk.Label(label="Rotación Tor (min, 0=auto):"),
+                Gtk.Label(label="Rotación Tor (min, 0 = automática):"),
                 False, False, 0)
             rotation = Gtk.SpinButton.new_with_range(0, 1440, 1)
+            rotation.get_accessible().set_name(
+                "Rotación Tor en minutos, 0 es automática")
+            rotation.set_tooltip_text(
+                "Minutos entre rotaciones de circuito Tor; "
+                "0 deja el comportamiento automático (recomendado)")
             rot_row.pack_start(rotation, False, False, 0)
             area.pack_start(rot_row, False, False, 0)
             cc_entry = Gtk.Entry()
             cc_entry.set_placeholder_text(
                 "País de salida fijo (ISO-2, vacío = automático)")
+            cc_entry.set_tooltip_text(
+                "Código de país de dos letras para la salida Tor; "
+                "déjalo vacío para salida automática")
             cc_entry.set_max_length(2)
+            cc_entry.get_accessible().set_name(
+                "País de salida fijo, código ISO de dos letras; "
+                "vacío es automático")
             area.pack_start(cc_entry, False, False, 0)
             dlg.show_all()
             ok = dlg.run() == Gtk.ResponseType.OK
@@ -348,6 +648,20 @@ def run_gui():
                 dlg.destroy()
                 return
             cc = cc_entry.get_text().strip().upper() or None
+            if cc is not None and not (len(cc) == 2 and cc.isalpha()):
+                dlg.destroy()
+                self.error_dialog(
+                    "El país de salida debe ser un código ISO-2 "
+                    "(dos letras) o quedar vacío.",
+                    hint="Ejemplo: ES, MX, DE. Vacío = automático.")
+                return
+            if cc and checks["random_exit"].get_active():
+                dlg.destroy()
+                self.error_dialog(
+                    "Salida aleatoria y país fijo se excluyen.",
+                    hint="Desmarca «Salida Tor aleatoria» o deja el "
+                         "país vacío.")
+                return
             settings = {
                 "firewall": firewall.get_active_text(),
                 "tor_bridges": bridges.get_active_text(),
@@ -359,14 +673,17 @@ def run_gui():
             name = name_entry.get_text().strip()
             description = desc_entry.get_text().strip()
             dlg.destroy()
-            try:
-                agent_call("profile_save", {
-                    "name": name, "settings": settings,
-                    "description": description})
-            except AgentError as exc:
-                self.error_dialog(exc)
+            if not name:
+                self.error_dialog(
+                    "El nombre del perfil está vacío.",
+                    hint="Escribe un nombre y vuelve a intentarlo.")
                 return
-            self.refresh()
+            self._run_async(
+                lambda: agent_call("profile_save", {
+                    "name": name, "settings": settings,
+                    "description": description}),
+                lambda _data: self.refresh(),
+                "Creando el perfil «%s»…" % name)
 
         def on_export(self, *_a):
             custom = {n: {"description": e.get("description", ""),
@@ -374,52 +691,92 @@ def run_gui():
                       for n, e in self.profiles.items()
                       if not e.get("builtin")}
             if not custom:
-                self.error_dialog("No hay perfiles personalizados "
-                                  "para exportar.")
+                self.info_dialog(
+                    "No hay perfiles personalizados para exportar",
+                    "Crea primero un perfil con «Nuevo perfil» o "
+                    "guarda el estado actual.")
                 return
             dlg = Gtk.FileChooserDialog(
                 title="Exportar perfiles", transient_for=self,
                 action=Gtk.FileChooserAction.SAVE)
-            dlg.add_buttons("Cancelar", Gtk.ResponseType.CANCEL,
-                            "Exportar", Gtk.ResponseType.OK)
+            dlg.add_buttons("_Cancelar", Gtk.ResponseType.CANCEL,
+                            "_Exportar", Gtk.ResponseType.OK)
             dlg.set_current_name("marock-perfiles.json")
+            dlg.set_do_overwrite_confirmation(True)
             if dlg.run() == Gtk.ResponseType.OK:
                 try:
-                    with open(dlg.get_filename(), "w",
-                              encoding="utf-8") as fh:
+                    import os
+                    fd = os.open(dlg.get_filename(),
+                                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                                 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
                         json.dump(custom, fh, ensure_ascii=False,
                                   indent=2)
                 except OSError as exc:
-                    self.error_dialog(exc)
+                    self.error_dialog(
+                        "No se pudo escribir el archivo: %s" % exc,
+                        hint="Elige otra carpeta o comprueba los "
+                             "permisos de escritura.")
+                else:
+                    self.status_label.set_text(
+                        "Exportados %d perfil(es) personalizado(s)."
+                        % len(custom))
             dlg.destroy()
 
         def on_import(self, *_a):
             dlg = Gtk.FileChooserDialog(
                 title="Importar perfiles", transient_for=self,
                 action=Gtk.FileChooserAction.OPEN)
-            dlg.add_buttons("Cancelar", Gtk.ResponseType.CANCEL,
-                            "Importar", Gtk.ResponseType.OK)
+            dlg.add_buttons("_Cancelar", Gtk.ResponseType.CANCEL,
+                            "_Importar", Gtk.ResponseType.OK)
             if dlg.run() != Gtk.ResponseType.OK:
                 dlg.destroy()
                 return
             path = dlg.get_filename()
             dlg.destroy()
-            try:
+
+            def work():
+                import os
+                if os.path.getsize(path) > 1_000_000:
+                    raise ValueError("el archivo supera 1 MB")
                 with open(path, encoding="utf-8") as fh:
                     data = json.load(fh)
-                if not isinstance(data, dict):
-                    raise ValueError("el JSON debe ser un objeto "
-                                     "{nombre: {settings}}")
+                if not isinstance(data, dict) or not data:
+                    raise ValueError(
+                        "el JSON debe ser un objeto no vacío "
+                        "{nombre: {settings}}")
+                if len(data) > 100:
+                    raise ValueError("máximo 100 perfiles por archivo")
+                imported, errors = 0, []
                 for name, entry in data.items():
-                    agent_call("profile_save", {
-                        "name": name,
-                        "settings": (entry or {}).get("settings", {}),
-                        "description": (entry or {}).get(
-                            "description", "")})
-            except (OSError, ValueError, AgentError) as exc:
-                self.error_dialog(exc)
-                return
-            self.refresh()
+                    try:
+                        if not isinstance(entry, dict):
+                            raise ValueError("la entrada no es un objeto")
+                        agent_call("profile_save", {
+                            "name": name,
+                            "settings": entry.get("settings", {}),
+                            "description": entry.get("description", "")})
+                        imported += 1
+                    except Exception as exc:
+                        errors.append("«%s»: %s" % (name, exc))
+                return imported, errors
+
+            def on_ok(result):
+                imported, errors = result
+                self.refresh()
+                if errors:
+                    self.error_dialog(
+                        "Importados %d perfil(es); %d fallaron:\n%s"
+                        % (imported, len(errors),
+                           "\n".join("• " + e for e in errors)),
+                        hint="Los perfiles correctos ya se guardaron; "
+                             "corrige los demás y reimpórtalos.")
+                else:
+                    self.status_label.set_text(
+                        "Importados %d perfil(es); recargando…"
+                        % imported)
+
+            self._run_async(work, on_ok, "Importando perfiles…")
 
     app = App()
     app.connect("destroy", Gtk.main_quit)

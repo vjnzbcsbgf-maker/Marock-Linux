@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Self-tests for marock_test.py. Run: python3 -m unittest -v test_harness
 (from this directory). QEMU tests use a dummy non-bootable ISO: OVMF must
 still start, show its no-boot-device screen and keep running — that proves

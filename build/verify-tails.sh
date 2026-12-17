@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # CI contract wrapper (.github/workflows/build-marock.yml):
 #   build/verify-tails.sh --version "$TAILS_VERSION" --dir .cache/
 # Offline verification of the cached ISO: SHA-256/size against pins in

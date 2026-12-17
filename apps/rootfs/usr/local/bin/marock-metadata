@@ -1,0 +1,1111 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+"""Marock Metadatos — inspección y limpieza de metadatos (GUI + CLI).
+
+Detecta y elimina metadatos que identifican: GPS/EXIF en fotos,
+autor/fechas/software en documentos, comentarios, etiquetas de
+audio, etc. Pensado para limpiar archivos antes de compartirlos.
+
+Motores de limpieza:
+  * "pure" (por defecto cuando aplica): reescritura con la stdlib de
+    Python para JPEG, PNG, GIF, PDF (Info/XMP sin comprimir),
+    documentos ZIP (docx/xlsx/pptx/odt/ods/epub), MP3, FLAC y WAV.
+    No necesita dependencias y el resultado se re-inspecciona para
+    verificar que los hallazgos desaparecieron.
+  * "exiftool": si exiftool está instalado se usa para formatos que
+    el motor puro no reescribe (TIFF, WebP, MP4/MOV, HEIC...).
+  * Si ninguno puede con un formato, se dice claramente; nunca se
+    finge una limpieza.
+
+Seguridad de uso:
+  * Por defecto NUNCA se toca el original: se escribe una copia
+    «nombre.clean.ext». --in-place exige pedirlo explícitamente,
+    escribe a temporal y renombra atómicamente.
+  * No se sigue --in-place sobre enlaces simbólicos.
+  * La fecha de modificación de la salida se normaliza
+    (2000-01-01 UTC) salvo --keep-time.
+
+LÍMITES HONESTOS (también en la GUI):
+  * Limpiar metadatos NO anonimiza el contenido: caras, matrículas,
+    texto, marcas de agua y esteganografía siguen ahí.
+  * PDF: solo se blanquean /Info y XMP sin comprimir, con la misma
+    longitud (xref válido). Revisiones incrementales antiguas y
+    objetos comprimidos pueden conservar metadatos; para PDF de
+    alto riesgo usa exiftool/qpdf y revisa.
+  * JPEG/PNG conservan el perfil de color ICC por defecto
+    (--drop-icc para quitarlo; puede cambiar los colores).
+  * La inspección de formatos sin parser (MP4...) es superficial.
+"""
+import argparse
+import io
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+VERSION = "0.3.0-experimental"
+NORMALIZED_MTIME = 946684800  # 2000-01-01T00:00:00Z
+
+SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3,
+                  "critical": 4}
+SEVERITY_ES = {"info": "Info", "low": "Baja", "medium": "Media",
+               "high": "ALTA", "critical": "CRÍTICA"}
+
+PURE_FORMATS = {"jpeg", "png", "gif", "pdf", "zip-office", "mp3",
+                "flac", "wav"}
+
+
+def finding(kind, severity, detail):
+    return {"kind": kind, "severity": severity, "detail": detail}
+
+
+# ------------------------------------------------------------------
+# Detección por magic bytes (nunca por extensión)
+# ------------------------------------------------------------------
+
+def detect_format(data):
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:5] == b"%PDF-":
+        return "pdf"
+    if data[:4] == b"PK\x03\x04":
+        return "zip-office"
+    if data[:3] == b"ID3" or data[:2] in (b"\xff\xfb", b"\xff\xf3",
+                                          b"\xff\xf2"):
+        return "mp3"
+    if data[:4] == b"fLaC":
+        return "flac"
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "wav"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tiff"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand in (b"heic", b"heix", b"mif1", b"heim"):
+            return "heic"
+        return "mp4"
+    return "unknown"
+
+
+# ------------------------------------------------------------------
+# Inspección
+# ------------------------------------------------------------------
+
+def _tiff_findings(tiff, base=0):
+    """Parsea un bloque TIFF (EXIF) y devuelve hallazgos."""
+    out = []
+    try:
+        if tiff[base:base + 2] == b"II":
+            en = "<"
+        elif tiff[base:base + 2] == b"MM":
+            en = ">"
+        else:
+            return [finding("exif", "medium",
+                            "Bloque EXIF presente (no parseable)")]
+        magic, ifd0 = struct.unpack_from(en + "HI", tiff, base + 2)
+        if magic != 42:
+            return [finding("exif", "medium",
+                            "Bloque EXIF presente (magic inválido)")]
+
+        def read_ifd(offset):
+            entries = {}
+            pos = base + offset
+            if pos + 2 > len(tiff):
+                return entries
+            count = struct.unpack_from(en + "H", tiff, pos)[0]
+            for i in range(min(count, 256)):
+                epos = pos + 2 + i * 12
+                if epos + 12 > len(tiff):
+                    break
+                tag, typ, num = struct.unpack_from(en + "HHI", tiff,
+                                                   epos)
+                raw = tiff[epos + 8:epos + 12]
+                entries[tag] = (typ, num, raw)
+            return entries
+
+        def ascii_val(entry):
+            typ, num, raw = entry
+            if typ != 2 or num == 0:
+                return None
+            if num <= 4:
+                data = raw[:num]
+            else:
+                off = struct.unpack(en + "I", raw)[0]
+                data = tiff[base + off:base + off + num]
+            return data.split(b"\x00")[0].decode("utf-8", "replace")
+
+        def long_val(entry):
+            typ, num, raw = entry
+            if typ == 4 and num >= 1:
+                return struct.unpack(en + "I", raw)[0]
+            if typ == 3 and num >= 1:
+                return struct.unpack(en + "H", raw[:2])[0]
+            return None
+
+        tags = read_ifd(ifd0)
+        labels = {0x010F: ("device", "high", "Fabricante del equipo"),
+                  0x0110: ("device", "high", "Modelo del equipo"),
+                  0x0131: ("software", "medium", "Software"),
+                  0x0132: ("datetime", "medium", "Fecha/hora"),
+                  0x013B: ("author", "high", "Autor/artista"),
+                  0x02BC: ("xmp", "medium", "XMP embebido en EXIF")}
+        for tag, (kind, sev, label) in labels.items():
+            if tag in tags:
+                val = ascii_val(tags[tag])
+                out.append(finding(kind, sev, "%s: %s" % (
+                    label, val if val else "(presente)")))
+        if 0x8825 in tags:  # GPS IFD pointer
+            gps_off = long_val(tags[0x8825])
+            gps = read_ifd(gps_off) if gps_off else {}
+            if gps:
+                out.append(finding(
+                    "gps", "critical",
+                    "Coordenadas GPS presentes (%d campos): revelan "
+                    "dónde se tomó la foto" % len(gps)))
+            else:
+                out.append(finding("gps", "high",
+                                   "Puntero GPS presente"))
+        if 0x8769 in tags:
+            exif_off = long_val(tags[0x8769])
+            sub = read_ifd(exif_off) if exif_off else {}
+            for tag, label in ((0x9003, "Fecha original"),
+                               (0xA431, "Nº de serie del cuerpo"),
+                               (0xA435, "Nº de serie del objetivo")):
+                if tag in sub:
+                    val = ascii_val(sub[tag])
+                    sev = "high" if "serie" in label else "medium"
+                    out.append(finding("exif", sev, "%s: %s" % (
+                        label, val if val else "(presente)")))
+    except (struct.error, IndexError, OverflowError):
+        out.append(finding("exif", "medium",
+                           "Bloque EXIF presente (parseo parcial)"))
+    return out
+
+
+def _jpeg_segments(data):
+    """[(marker, start, end)] hasta SOS inclusive; end exclusivo."""
+    segs = []
+    pos = 2  # tras SOI
+    while pos + 4 <= len(data):
+        if data[pos] != 0xFF:
+            break
+        marker = data[pos + 1]
+        if marker == 0xDA:  # SOS: el resto es datos de imagen
+            segs.append((marker, pos, len(data)))
+            return segs
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            segs.append((marker, pos, pos + 2))
+            pos += 2
+            continue
+        length = struct.unpack_from(">H", data, pos + 2)[0]
+        if length < 2 or pos + 2 + length > len(data):
+            break
+        segs.append((marker, pos, pos + 2 + length))
+        pos += 2 + length
+    return segs
+
+
+def inspect_jpeg(data):
+    out = []
+    for marker, start, end in _jpeg_segments(data):
+        payload = data[start + 4:end]
+        if marker == 0xE1 and payload[:6] == b"Exif\x00\x00":
+            out.extend(_tiff_findings(payload, 6))
+        elif marker == 0xE1 and payload[:29] == \
+                b"http://ns.adobe.com/xap/1.0/\x00":
+            out.append(finding("xmp", "high",
+                               "XMP presente (puede llevar autor, "
+                               "historial de edición, GPS)"))
+        elif marker == 0xED:
+            out.append(finding("iptc", "high",
+                               "IPTC/Photoshop IRB presente (autor, "
+                               "titular, ubicación)"))
+        elif marker == 0xFE:
+            text = payload[:80].decode("utf-8", "replace")
+            out.append(finding("comment", "medium",
+                               "Comentario JPEG: %r" % text))
+        elif marker == 0xE2 and payload[:12] == b"ICC_PROFILE\x00":
+            out.append(finding("icc", "low",
+                               "Perfil de color ICC (se conserva "
+                               "salvo --drop-icc)"))
+    return out
+
+
+def _png_chunks(data):
+    chunks = []
+    pos = 8
+    while pos + 8 <= len(data):
+        length = struct.unpack_from(">I", data, pos)[0]
+        ctype = data[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if end > len(data):
+            break
+        chunks.append((ctype, pos, end))
+        pos = end
+        if ctype == b"IEND":
+            break
+    return chunks
+
+
+def inspect_png(data):
+    out = []
+    for ctype, start, end in _png_chunks(data):
+        payload = data[start + 8:end - 4]
+        if ctype in (b"tEXt", b"iTXt", b"zTXt"):
+            key = payload.split(b"\x00")[0][:40].decode(
+                "utf-8", "replace")
+            sev = "high" if key.lower() in (
+                "author", "artist", "creator") else "medium"
+            out.append(finding("text", sev,
+                               "Texto PNG %s: %r" % (
+                                   ctype.decode(), key)))
+        elif ctype == b"eXIf":
+            out.extend(_tiff_findings(payload, 0))
+        elif ctype == b"tIME":
+            out.append(finding("datetime", "medium",
+                               "Fecha de modificación PNG (tIME)"))
+        elif ctype == b"iCCP":
+            out.append(finding("icc", "low",
+                               "Perfil de color ICC (se conserva "
+                               "salvo --drop-icc)"))
+    return out
+
+
+def inspect_gif(data):
+    out = []
+    if b"\x21\xfe" in data:
+        out.append(finding("comment", "medium",
+                           "Comentario GIF presente"))
+    if b"XMP DataXMP" in data:
+        out.append(finding("xmp", "high", "XMP presente en GIF"))
+    return out
+
+
+_PDF_INFO_KEYS = (b"Author", b"Creator", b"Producer", b"Title",
+                  b"Subject", b"Keywords", b"CreationDate",
+                  b"ModDate", b"Trapped")
+
+
+def inspect_pdf(data):
+    out = []
+    for key in _PDF_INFO_KEYS:
+        m = re.search(rb"/" + key + rb"\s*\(([^)]{1,200})\)", data)
+        if m and m.group(1).strip():
+            val = m.group(1)[:80].decode("utf-8", "replace")
+            sev = "high" if key == b"Author" else "medium"
+            out.append(finding("pdf-info", sev, "/%s: %s" % (
+                key.decode(), val)))
+    xmp = re.search(rb"<x:xmpmeta[^>]*>(.*?)</x:xmpmeta>", data,
+                    re.DOTALL)
+    if xmp and xmp.group(1).strip():
+        out.append(finding("xmp", "high",
+                           "Paquete XMP presente en el PDF"))
+    if data.count(b"%%EOF") > 1:
+        out.append(finding(
+            "pdf-revisions", "high",
+            "PDF con revisiones incrementales (%d EOF): versiones "
+            "anteriores pueden conservar metadatos aunque se "
+            "blanquee el Info actual" % data.count(b"%%EOF")))
+    return out
+
+
+def inspect_zip_office(data):
+    out = []
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        return [finding("zip", "medium",
+                        "ZIP no legible; inspección imposible")]
+    names = zf.namelist()
+    for name in names:
+        low = name.lower()
+        if low in ("docprops/core.xml", "docprops/app.xml",
+                   "docprops/custom.xml", "meta.xml"):
+            detail = name
+            fields = []
+            try:
+                xml = zf.read(name).decode("utf-8", "replace")
+                for tag in ("dc:creator", "cp:lastModifiedBy",
+                            "dc:title", "dc:subject", "cp:keywords",
+                            "cp:category", "dcterms:created",
+                            "dcterms:modified", "Company", "Manager",
+                            "meta:initial-creator", "dc:date",
+                            "meta:generator", "meta:creation-date",
+                            "meta:editing-cycles", "vt:lpwstr"):
+                    m = re.search(r"<%s[^>]*>([^<]{1,120})</%s>"
+                                  % (re.escape(tag),
+                                     re.escape(tag)), xml)
+                    if m and m.group(1).strip():
+                        fields.append("%s: %s" % (tag, m.group(1)))
+            except (KeyError, RuntimeError, zipfile.BadZipFile):
+                fields = ["(no legible)"]
+            if fields:
+                detail += " — " + "; ".join(fields[:3])
+                out.append(finding("office-meta", "high",
+                                   "Metadatos de documento: %s"
+                                   % detail))
+        elif low.startswith("docprops/thumbnail"):
+            out.append(finding("thumbnail", "medium",
+                               "Miniatura embebida: %s" % name))
+    return out
+
+
+def inspect_mp3(data):
+    out = []
+    if data[:3] == b"ID3" and len(data) >= 10:
+        major = data[3]
+        size = ((data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14
+                | (data[8] & 0x7F) << 7 | (data[9] & 0x7F))
+        frames = []
+        pos = 10
+        end = min(10 + size, len(data))
+        while pos + 10 <= end:
+            fid = data[pos:pos + 4]
+            if not re.match(rb"[A-Z0-9]{4}$", fid):
+                break
+            if major >= 4:
+                fsize = ((data[pos + 4] & 0x7F) << 21
+                         | (data[pos + 5] & 0x7F) << 14
+                         | (data[pos + 6] & 0x7F) << 7
+                         | (data[pos + 7] & 0x7F))
+            else:
+                fsize = struct.unpack_from(">I", data, pos + 4)[0]
+            frames.append(fid.decode("ascii", "replace"))
+            if fsize <= 0:
+                break
+            pos += 10 + fsize
+        out.append(finding("id3", "medium",
+                           "Etiquetas ID3v2.%d: %s" % (
+                               major, ", ".join(frames) or "(sin "
+                               "frames legibles)")))
+    if len(data) >= 128 and data[-128:-125] == b"TAG":
+        out.append(finding("id3", "medium",
+                           "Etiqueta ID3v1 al final del archivo"))
+    return out
+
+
+def inspect_flac(data):
+    out = []
+    pos = 4
+    while pos + 4 <= len(data):
+        header = data[pos]
+        btype = header & 0x7F
+        blen = struct.unpack_from(">I", b"\x00" + data[pos + 1:pos + 4])[0]
+        if btype == 4:
+            payload = data[pos + 4:pos + 4 + blen]
+            fields = []
+            try:
+                vlen = struct.unpack_from("<I", payload, 0)[0]
+                vendor = payload[4:4 + vlen].decode("utf-8",
+                                                    "replace")
+                fields.append("vendor=%s" % vendor)
+                cpos = 4 + vlen
+                count = struct.unpack_from("<I", payload, cpos)[0]
+                cpos += 4
+                for _ in range(min(count, 64)):
+                    flen = struct.unpack_from("<I", payload, cpos)[0]
+                    cpos += 4
+                    fields.append(payload[cpos:cpos + flen].split(
+                        b"=")[0].decode("utf-8", "replace"))
+                    cpos += flen
+            except (struct.error, IndexError):
+                pass
+            out.append(finding("vorbis-comment", "medium",
+                               "Comentarios FLAC: %s"
+                               % ", ".join(fields)))
+        elif btype == 6:
+            out.append(finding("picture", "medium",
+                               "Imagen embebida en FLAC (puede "
+                               "llevar EXIF propio)"))
+        pos += 4 + blen
+        if header & 0x80:
+            break
+    return out
+
+
+def inspect_wav(data):
+    out = []
+    pos = 12
+    while pos + 8 <= len(data):
+        ctype = data[pos:pos + 4]
+        size = struct.unpack_from("<I", data, pos + 4)[0]
+        if ctype == b"LIST" and data[pos + 8:pos + 12] == b"INFO":
+            out.append(finding("riff-info", "medium",
+                               "Bloque LIST/INFO (autor, software, "
+                               "fecha)"))
+        elif ctype == b"bext":
+            out.append(finding("bext", "medium",
+                               "Bloque Broadcast Extension (bext)"))
+        pos += 8 + size + (size & 1)
+    return out
+
+
+def inspect_generic(data, fmt):
+    out = []
+    if fmt == "tiff":
+        out.extend(_tiff_findings(data, 0))
+    elif fmt in ("mp4", "heic", "webp"):
+        for token, label in ((b"udta", "user data (udta)"),
+                             (b"\xa9too", "encoder (©too)"),
+                             (b"Exif", "EXIF"),
+                             (b"XMP_", "XMP")):
+            if token in data:
+                out.append(finding("container-meta", "medium",
+                                   "Posible metadato %s en %s "
+                                   "(inspección superficial)"
+                                   % (label, fmt.upper())))
+    if not out:
+        out.append(finding("unknown", "info",
+                           "Formato %s: sin parser de inspección; "
+                           "no se puede afirmar que esté limpio"
+                           % fmt))
+    return out
+
+
+INSPECTORS = {"jpeg": inspect_jpeg, "png": inspect_png,
+              "gif": inspect_gif, "pdf": inspect_pdf,
+              "zip-office": inspect_zip_office, "mp3": inspect_mp3,
+              "flac": inspect_flac, "wav": inspect_wav}
+
+
+def inspect_bytes(data):
+    fmt = detect_format(data)
+    fn = INSPECTORS.get(fmt)
+    findings = fn(data) if fn else inspect_generic(data, fmt)
+    return fmt, findings
+
+
+def inspect_file(path):
+    with open(path, "rb") as fh:
+        data = fh.read()
+    fmt, findings = inspect_bytes(data)
+    st = os.stat(path)
+    return {"path": path, "format": fmt, "size": len(data),
+            "mtime": int(st.st_mtime), "findings": findings,
+            "max_severity": max(
+                (f["severity"] for f in findings),
+                key=lambda s: SEVERITY_ORDER[s], default="info")}
+
+
+# ------------------------------------------------------------------
+# Limpieza — motor puro (bytes -> bytes)
+# ------------------------------------------------------------------
+
+def clean_jpeg(data, drop_icc=False):
+    out = bytearray(b"\xff\xd8")
+    for marker, start, end in _jpeg_segments(data):
+        payload = data[start + 4:end] if end - start >= 4 else b""
+        drop = False
+        if marker == 0xE1:      # APP1: EXIF / XMP
+            drop = True
+        elif marker == 0xED:    # APP13: IPTC/Photoshop
+            drop = True
+        elif marker == 0xFE:    # COM
+            drop = True
+        elif marker == 0xE2 and drop_icc \
+                and payload[:12] == b"ICC_PROFILE\x00":
+            drop = True
+        if not drop:
+            out += data[start:end]
+    return bytes(out)
+
+
+_PNG_DROP = {b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"tIME"}
+
+
+def clean_png(data, drop_icc=False):
+    out = bytearray(data[:8])
+    for ctype, start, end in _png_chunks(data):
+        if ctype in _PNG_DROP:
+            continue
+        if ctype == b"iCCP" and drop_icc:
+            continue
+        out += data[start:end]
+    return bytes(out)
+
+
+def clean_gif(data):
+    """Quita extensiones de comentario y de aplicación (salvo
+    NETSCAPE2.0, necesaria para el bucle). Parser de bloques GIF."""
+    if len(data) < 13:
+        raise ValueError("GIF truncado")
+    out = bytearray(data[:13])
+    pos = 13
+    packed = data[10]
+    if packed & 0x80:  # tabla de color global
+        gct = 3 * (2 ** ((packed & 0x07) + 1))
+        out += data[pos:pos + gct]
+        pos += gct
+
+    def sub_blocks(p):
+        chunks = []
+        while p < len(data):
+            size = data[p]
+            chunks.append(data[p:p + 1 + size])
+            p += 1 + size
+            if size == 0:
+                break
+        return chunks, p
+
+    while pos < len(data):
+        introducer = data[pos]
+        if introducer == 0x3B:  # trailer
+            out.append(0x3B)
+            break
+        if introducer == 0x21:  # extensión
+            label = data[pos + 1]
+            chunks, end = sub_blocks(pos + 2)
+            keep = False
+            if label == 0xF9:        # Graphic Control: necesaria
+                keep = True
+            elif label == 0xFF and chunks and \
+                    chunks[0][1:12] == b"NETSCAPE2.0":
+                keep = True
+            if keep:
+                out += data[pos:end]
+            pos = end
+        elif introducer == 0x2C:  # imagen
+            if pos + 10 > len(data):
+                raise ValueError("GIF truncado en descriptor")
+            ipacked = data[pos + 9]
+            end = pos + 10
+            if ipacked & 0x80:
+                end += 3 * (2 ** ((ipacked & 0x07) + 1))
+            end += 1  # LZW minimum code size
+            _, end = sub_blocks(end)
+            out += data[pos:end]
+            pos = end
+        else:
+            raise ValueError("GIF: bloque desconocido 0x%02x en %d"
+                             % (introducer, pos))
+    return bytes(out)
+
+
+def clean_pdf(data):
+    """Blanquea /Info y XMP sin comprimir con la misma longitud,
+    para no invalidar la tabla xref."""
+    out = bytearray(data)
+    for key in _PDF_INFO_KEYS:
+        for m in re.finditer(rb"/" + key + rb"\s*\(([^)]*)\)",
+                             bytes(out)):
+            start, end = m.span(1)
+            for i in range(start, end):
+                out[i] = 0x20
+    for m in re.finditer(rb"<x:xmpmeta.*?</x:xmpmeta>",
+                         bytes(out), re.DOTALL):
+        start, end = m.span()
+        keep = b"<x:xmpmeta></x:xmpmeta>"
+        segment = keep + b" " * (end - start - len(keep))
+        out[start:end] = segment[:end - start]
+    return bytes(out)
+
+
+_EMPTY_CORE = (b'<?xml version="1.0" encoding="UTF-8"?>'
+               b'<cp:coreProperties '
+               b'xmlns:cp="http://schemas.openxmlformats.org/'
+               b'package/2006/metadata/core-properties" '
+               b'xmlns:dc="http://purl.org/dc/elements/1.1/"/>')
+_EMPTY_APP = (b'<?xml version="1.0" encoding="UTF-8"?>'
+              b'<Properties xmlns="http://schemas.openxmlformats'
+              b'.org/officeDocument/2006/extended-properties"/>')
+_EMPTY_CUSTOM = (b'<?xml version="1.0" encoding="UTF-8"?>'
+                 b'<Properties xmlns="http://schemas.openxmlformats'
+                 b'.org/officeDocument/2006/custom-properties"/>')
+_EMPTY_META = (b'<?xml version="1.0" encoding="UTF-8"?>'
+               b'<office:document-meta '
+               b'xmlns:office="urn:oasis:names:tc:opendocument:'
+               b'xmlns:office:1.0" office:version="1.2">'
+               b'<office:meta/></office:document-meta>')
+_OFFICE_REPLACE = {"docprops/core.xml": _EMPTY_CORE,
+                   "docprops/app.xml": _EMPTY_APP,
+                   "docprops/custom.xml": _EMPTY_CUSTOM,
+                   "meta.xml": _EMPTY_META}
+
+
+def clean_zip_office(data):
+    src = zipfile.ZipFile(io.BytesIO(data))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as dst:
+        for item in src.infolist():
+            low = item.filename.lower()
+            if low.startswith("docprops/thumbnail"):
+                continue
+            content = _OFFICE_REPLACE.get(low)
+            if content is None:
+                content = src.read(item.filename)
+            info = zipfile.ZipInfo(item.filename,
+                                   date_time=(2000, 1, 1, 0, 0, 0))
+            info.compress_type = item.compress_type
+            info.external_attr = item.external_attr
+            dst.writestr(info, content)
+    return buf.getvalue()
+
+
+def clean_mp3(data):
+    out = data
+    if out[:3] == b"ID3" and len(out) >= 10:
+        size = ((out[6] & 0x7F) << 21 | (out[7] & 0x7F) << 14
+                | (out[8] & 0x7F) << 7 | (out[9] & 0x7F))
+        total = 10 + size + (10 if out[5] & 0x10 else 0)
+        out = out[total:]
+    if len(out) >= 128 and out[-128:-125] == b"TAG":
+        out = out[:-128]
+    return out
+
+
+def clean_flac(data):
+    blocks = []
+    pos = 4
+    while pos + 4 <= len(data):
+        header = data[pos]
+        btype = header & 0x7F
+        blen = struct.unpack_from(
+            ">I", b"\x00" + data[pos + 1:pos + 4])[0]
+        blocks.append((btype, data[pos + 4:pos + 4 + blen]))
+        pos += 4 + blen
+        if header & 0x80:
+            break
+    audio = data[pos:]
+    kept = [(t, b) for t, b in blocks if t not in (4, 6)]
+    if not kept or kept[0][0] != 0:
+        raise ValueError("FLAC sin bloque STREAMINFO")
+    out = bytearray(b"fLaC")
+    for i, (btype, payload) in enumerate(kept):
+        last = 0x80 if i == len(kept) - 1 else 0x00
+        out.append(last | btype)
+        out += struct.pack(">I", len(payload))[1:]
+        out += payload
+    out += audio
+    return bytes(out)
+
+
+def clean_wav(data):
+    chunks = []
+    pos = 12
+    while pos + 8 <= len(data):
+        ctype = data[pos:pos + 4]
+        size = struct.unpack_from("<I", data, pos + 4)[0]
+        end = pos + 8 + size + (size & 1)
+        drop = ctype == b"bext" or (
+            ctype == b"LIST" and data[pos + 8:pos + 12] == b"INFO")
+        if not drop:
+            chunks.append(data[pos:end])
+        pos = end
+    body = b"WAVE" + b"".join(chunks)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+PURE_CLEANERS = {"jpeg": clean_jpeg, "png": clean_png,
+                 "gif": clean_gif, "pdf": clean_pdf,
+                 "zip-office": clean_zip_office, "mp3": clean_mp3,
+                 "flac": clean_flac, "wav": clean_wav}
+
+
+def clean_bytes(data, fmt, drop_icc=False):
+    fn = PURE_CLEANERS[fmt]
+    if fmt in ("jpeg", "png"):
+        return fn(data, drop_icc=drop_icc)
+    return fn(data)
+
+
+# ------------------------------------------------------------------
+# Limpieza de archivos (pure / exiftool, verificación posterior)
+# ------------------------------------------------------------------
+
+def _default_runner(cmd):
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=120)
+    return proc.returncode, proc.stdout.decode("utf-8", "replace"), \
+        proc.stderr.decode("utf-8", "replace")
+
+
+def exiftool_available(which=shutil.which):
+    return which("exiftool") is not None
+
+
+def clean_with_exiftool(src_path, dst_path, runner=_default_runner):
+    shutil.copyfile(src_path, dst_path)
+    rc, _out, err = runner(["exiftool", "-all=", "-overwrite_original",
+                            dst_path])
+    if rc != 0:
+        raise RuntimeError("exiftool falló (rc=%d): %s"
+                           % (rc, err.strip()[:200]))
+
+
+def clean_output_path(path):
+    root, ext = os.path.splitext(path)
+    return root + ".clean" + ext
+
+
+def clean_file(path, out_path=None, in_place=False, engine="auto",
+               drop_icc=False, keep_time=False,
+               runner=_default_runner, which=shutil.which):
+    """Limpia un archivo. Devuelve dict con resultado verificado."""
+    if in_place and os.path.islink(path):
+        raise ValueError("No se limpia --in-place un enlace "
+                         "simbólico: %s" % path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    fmt, before = inspect_bytes(data)
+
+    use = engine
+    if use == "auto":
+        use = "pure" if fmt in PURE_FORMATS else "exiftool"
+    if use == "pure" and fmt not in PURE_FORMATS:
+        raise ValueError(
+            "El motor puro no reescribe %s; instala exiftool o "
+            "convierte el archivo antes." % fmt)
+    if use == "exiftool" and not exiftool_available(which):
+        raise ValueError(
+            "Formato %s necesita exiftool y no está instalado; "
+            "no se finge la limpieza." % fmt)
+
+    if in_place:
+        out_path = path
+    elif out_path is None:
+        out_path = clean_output_path(path)
+
+    directory = os.path.dirname(os.path.abspath(out_path))
+    fd, tmp = tempfile.mkstemp(prefix=".marock-metadata-",
+                               dir=directory)
+    os.close(fd)
+    try:
+        if use == "pure":
+            cleaned = clean_bytes(data, fmt, drop_icc=drop_icc)
+            with open(tmp, "wb") as fh:
+                fh.write(cleaned)
+        else:
+            clean_with_exiftool(path, tmp, runner=runner)
+            with open(tmp, "rb") as fh:
+                cleaned = fh.read()
+        # Verificación: re-inspeccionar el resultado.
+        _fmt2, after = inspect_bytes(cleaned)
+        remaining = [f for f in after
+                     if SEVERITY_ORDER[f["severity"]] >= 2
+                     and f["kind"] not in ("icc", "pdf-revisions",
+                                           "unknown")]
+        try:
+            os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        except OSError:
+            pass
+        os.replace(tmp, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if not keep_time:
+        os.utime(out_path, (NORMALIZED_MTIME, NORMALIZED_MTIME))
+    return {"path": path, "output": out_path, "format": fmt,
+            "engine": use, "findings_before": before,
+            "findings_after": after, "remaining": remaining,
+            "verified_clean": not remaining}
+
+
+# ------------------------------------------------------------------
+# CLI
+# ------------------------------------------------------------------
+
+def _print_inspect(report):
+    print("%s  [%s, %d bytes]" % (report["path"], report["format"],
+                                  report["size"]))
+    if not report["findings"]:
+        print("  Sin metadatos detectados.")
+    for f in report["findings"]:
+        print("  [%s] %s" % (SEVERITY_ES[f["severity"]], f["detail"]))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="marock-metadata",
+        description="Marock Metadatos: inspecciona y limpia "
+                    "metadatos (EXIF/GPS, autor, fechas...) antes "
+                    "de compartir archivos.")
+    parser.add_argument("--version", action="version",
+                        version="marock-metadata " + VERSION)
+    sub = parser.add_subparsers(dest="command")
+
+    p_ins = sub.add_parser("inspect", help="Inspeccionar metadatos")
+    p_ins.add_argument("files", nargs="+")
+    p_ins.add_argument("--json", action="store_true")
+    p_ins.add_argument("--fail-on-findings", action="store_true",
+                       help="Salir con 1 si hay hallazgos >= media")
+
+    p_cl = sub.add_parser("clean", help="Limpiar metadatos")
+    p_cl.add_argument("files", nargs="+")
+    p_cl.add_argument("--in-place", action="store_true",
+                      help="Sobrescribir el original (por defecto "
+                           "se crea nombre.clean.ext)")
+    p_cl.add_argument("--output-dir",
+                      help="Directorio para las copias limpias")
+    p_cl.add_argument("--engine", choices=("auto", "pure",
+                                           "exiftool"),
+                      default="auto")
+    p_cl.add_argument("--drop-icc", action="store_true",
+                      help="Quitar también el perfil de color ICC")
+    p_cl.add_argument("--keep-time", action="store_true",
+                      help="No normalizar la fecha de modificación")
+    p_cl.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.command is None:
+        return run_gui()
+
+    if args.command == "inspect":
+        reports, failed = [], False
+        for path in args.files:
+            try:
+                reports.append(inspect_file(path))
+            except OSError as exc:
+                print("Error: %s" % exc, file=sys.stderr)
+                failed = True
+        if args.json:
+            print(json.dumps(reports, ensure_ascii=False, indent=2))
+        else:
+            for report in reports:
+                _print_inspect(report)
+        if failed:
+            return 1
+        if args.fail_on_findings and any(
+                SEVERITY_ORDER[r["max_severity"]] >= 2
+                for r in reports):
+            return 1
+        return 0
+
+    if args.command == "clean":
+        if args.in_place and args.output_dir:
+            parser.error("--in-place y --output-dir se excluyen")
+        results, failed = [], False
+        for path in args.files:
+            out = None
+            if args.output_dir:
+                out = os.path.join(args.output_dir,
+                                   os.path.basename(
+                                       clean_output_path(path)))
+            try:
+                res = clean_file(path, out_path=out,
+                                 in_place=args.in_place,
+                                 engine=args.engine,
+                                 drop_icc=args.drop_icc,
+                                 keep_time=args.keep_time)
+                results.append(res)
+                if not args.json:
+                    state = ("verificado limpio"
+                             if res["verified_clean"] else
+                             "QUEDAN hallazgos: " + "; ".join(
+                                 f["detail"]
+                                 for f in res["remaining"]))
+                    print("%s -> %s [%s, motor %s] %s"
+                          % (path, res["output"], res["format"],
+                             res["engine"], state))
+                if not res["verified_clean"]:
+                    failed = True
+            except (OSError, ValueError, RuntimeError) as exc:
+                print("Error con %s: %s" % (path, exc),
+                      file=sys.stderr)
+                failed = True
+        if args.json:
+            print(json.dumps(results, ensure_ascii=False, indent=2))
+        return 1 if failed else 0
+    return 2
+
+
+# ------------------------------------------------------------------
+# GUI Gtk3 (tema ML negro/blanco, como el resto de apps Marock)
+# ------------------------------------------------------------------
+
+def run_gui(initial_files=None):
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, Gdk, GLib
+    except Exception as exc:
+        sys.stderr.write(
+            "Marock Metadatos necesita Gtk 3 (python3-gi) para la "
+            "GUI, no disponible: %s\nUsa la CLI: marock-metadata "
+            "inspect|clean ARCHIVO...\n" % exc)
+        return 2
+    import threading
+
+    css = b"""
+    window, dialog { background-color: #000000; color: #ffffff; }
+    headerbar { background-color: #111111; color: #ffffff;
+                border-bottom: 1px solid #333333; }
+    headerbar .title { font-size: 15px; }
+    headerbar .subtitle { color: #9e9e9e; font-size: 11px; }
+    button { background-color: #1a1a1a; color: #ffffff;
+             border: 1px solid #444444; border-radius: 6px;
+             padding: 6px 12px; }
+    button:hover { background-color: #2a2a2a; }
+    treeview { background-color: #0a0a0a; color: #ffffff; }
+    treeview:selected { background-color: #263238; }
+    label.dim { color: #9e9e9e; font-size: 11px; }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Gtk.Window(title="Marock Metadatos")
+    win.set_default_size(760, 520)
+    header = Gtk.HeaderBar(title="Marock Metadatos",
+                           subtitle="Inspecciona y limpia metadatos "
+                                    "antes de compartir")
+    header.set_show_close_button(True)
+    win.set_titlebar(header)
+    win.connect("destroy", Gtk.main_quit)
+
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    box.set_border_width(12)
+    win.add(box)
+
+    store = Gtk.ListStore(str, str, str, str)  # ruta, formato,
+    # hallazgos, estado
+    view = Gtk.TreeView(model=store)
+    view.get_accessible().set_name(
+        "Archivos a inspeccionar: archivo, formato, hallazgos y "
+        "estado")
+    for i, title in enumerate(("Archivo", "Formato", "Hallazgos",
+                               "Estado")):
+        col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(),
+                                 text=i)
+        col.set_resizable(True)
+        view.append_column(col)
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_vexpand(True)
+    scroll.add(view)
+    box.pack_start(scroll, True, True, 0)
+
+    status = Gtk.Label(label="Añade archivos para inspeccionarlos. "
+                             "Limpiar crea copias «.clean»; el "
+                             "original no se toca.")
+    status.set_xalign(0)
+    status.set_selectable(True)
+    status.set_line_wrap(True)
+    box.pack_start(status, False, False, 0)
+
+    warn = Gtk.Label(
+        label="Límite honesto: limpiar metadatos no anonimiza el "
+              "contenido (caras, texto, marcas de agua siguen). "
+              "En PDF con revisiones antiguas pueden quedar "
+              "metadatos en objetos comprimidos.")
+    warn.get_style_context().add_class("dim")
+    warn.set_xalign(0)
+    warn.set_line_wrap(True)
+    box.pack_start(warn, False, False, 0)
+
+    buttons = Gtk.Box(spacing=8)
+    box.pack_start(buttons, False, False, 0)
+    btn_add = Gtk.Button.new_with_mnemonic("Añadir _archivos…")
+    btn_inspect = Gtk.Button.new_with_mnemonic("_Inspeccionar")
+    btn_clean = Gtk.Button.new_with_mnemonic("_Limpiar copias")
+    btn_clear = Gtk.Button.new_with_mnemonic("_Vaciar lista")
+    for b in (btn_add, btn_inspect, btn_clean, btn_clear):
+        buttons.pack_start(b, False, False, 0)
+
+    paths = []
+
+    def refresh_status(msg):
+        status.set_text(msg)
+
+    def do_inspect():
+        def work():
+            rows = []
+            for path in list(paths):
+                try:
+                    rep = inspect_file(path)
+                    worst = SEVERITY_ES[rep["max_severity"]]
+                    detail = "; ".join(f["detail"]
+                                       for f in rep["findings"])
+                    rows.append((path, rep["format"],
+                                 detail or "Sin metadatos "
+                                 "detectados",
+                                 "Peor hallazgo: %s" % worst))
+                except OSError as exc:
+                    rows.append((path, "?", str(exc), "Error"))
+            GLib.idle_add(apply_rows, rows,
+                          "Inspección terminada: %d archivo(s)."
+                          % len(rows))
+        threading.Thread(target=work, daemon=True).start()
+
+    def apply_rows(rows, msg):
+        store.clear()
+        for row in rows:
+            store.append(list(row))
+        refresh_status(msg)
+        return False
+
+    def do_clean():
+        def work():
+            rows, ok = [], 0
+            for path in list(paths):
+                try:
+                    res = clean_file(path)
+                    state = ("Copia limpia verificada: %s"
+                             % res["output"]
+                             if res["verified_clean"] else
+                             "Copia creada pero QUEDAN: %s"
+                             % "; ".join(f["detail"]
+                                         for f in res["remaining"]))
+                    if res["verified_clean"]:
+                        ok += 1
+                    rows.append((path, res["format"],
+                                 "%d hallazgo(s) antes"
+                                 % len(res["findings_before"]),
+                                 state))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    rows.append((path, "?", "", "Error: %s" % exc))
+            GLib.idle_add(apply_rows, rows,
+                          "Limpieza terminada: %d/%d verificados "
+                          "limpios. Originales intactos."
+                          % (ok, len(rows)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_add(_btn):
+        dlg = Gtk.FileChooserDialog(
+            title="Elige archivos", parent=win,
+            action=Gtk.FileChooserAction.OPEN)
+        dlg.set_select_multiple(True)
+        dlg.add_buttons("_Cancelar", Gtk.ResponseType.CANCEL,
+                        "_Añadir", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            for name in dlg.get_filenames():
+                if name not in paths:
+                    paths.append(name)
+            refresh_status("%d archivo(s) en la lista. Pulsa "
+                           "Inspeccionar." % len(paths))
+        dlg.destroy()
+
+    btn_add.connect("clicked", on_add)
+    btn_inspect.connect("clicked", lambda _b: do_inspect())
+    btn_clean.connect("clicked", lambda _b: do_clean())
+    btn_clear.connect("clicked",
+                      lambda _b: (paths.clear(), store.clear(),
+                                   refresh_status("Lista vacía.")))
+
+    for name in initial_files or []:
+        if name not in paths:
+            paths.append(name)
+    win.show_all()
+    if paths:
+        do_inspect()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

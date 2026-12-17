@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock persistence features — lives INSIDE the encrypted volume.
 # Data-only, strict format: one "Feature=on|off" per line. Unknown keys are
 # ignored and logged (fail-closed). Default for every feature is off.

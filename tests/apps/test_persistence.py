@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Tests for marock persistence backend. No real devices: fake runner."""
 import json
 import os
@@ -64,6 +66,12 @@ class FakeRunner:
 
 def blkid_ok(argv):
     """blkid label queries for the persistence device."""
+    if argv[0] == "blkid" and "export" in argv:
+        return 0, ("DEVNAME=%s\nTYPE=crypto_LUKS\n"
+                   "LABEL=marock-persistence\n"
+                   "PARTLABEL=MAROCK-PERSIST\n"
+                   "PARTUUID=11111111-2222-3333-4444-555555555555\n"
+                   % argv[-1]), ""
     if argv[0] == "blkid" and "PARTLABEL" in argv:
         return 0, "MAROCK-PERSIST\n", ""
     if argv[0] == "blkid" and "LABEL" in argv:
@@ -262,7 +270,13 @@ class TestUnlockLock(TempEnv):
             "%s %s ext4 rw 0 0\n" % (self.mapper, self.mountpoint),
             "%s/Persistent %s/Persistent ext4 rw 0 0\n"
             % (self.mountpoint, self.home)])
-        runner = FakeRunner(lambda a, i: (0, "", ""))
+        def handler(argv, inp):
+            if argv[:2] == ["cryptsetup", "status"]:
+                return 0, "device:  /dev/sdb5\n", ""
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(disk_with([ESP, LIVE, PERSIST])), ""
+            return 0, "", ""
+        runner = FakeRunner(handler)
         result = P.lock(runner=runner, mountpoint=self.mountpoint,
                         mapper=self.mapper, home=self.home,
                         mounts_path=self.mounts)
@@ -278,6 +292,10 @@ class TestChangeAndErase(TempEnv):
         def handler(argv, inp):
             if argv[0] == "lsblk":
                 return 0, lsblk_json(disk_with([ESP, LIVE, PERSIST])), ""
+            if argv[:2] == ["cryptsetup", "luksDump"]:
+                return 0, json.dumps({"keyslots": {"0": {"kdf": {
+                    "type": "argon2id", "memory": 524288, "cpus": 4,
+                    "time": 3}}}}), ""
             hit = blkid_ok(argv)
             if hit:
                 return hit
@@ -318,5 +336,216 @@ class TestChangeAndErase(TempEnv):
         self.assertIn("/dev/sdb5", erase)
 
 
+class TestAuditFixes(TempEnv):
+    def test_create_rejects_bool_and_nan_size(self):
+        runner = FakeRunner(lambda a, i: (0, lsblk_json([]), ""))
+        for bad in (True, float("nan"), float("inf"), 0, 99999):
+            with self.assertRaises(ValueError):
+                P.create(PASS, bad, runner=runner,
+                         mountpoint=self.mountpoint, mapper=self.mapper,
+                         backup_dir=self.backup)
+
+    def test_create_reuses_erased_partition(self):
+        erased = part("sdb5", partlabel="MAROCK-PERSIST", fstype=None,
+                      size=4 * 1024 ** 3)
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(disk_with([ESP, LIVE, erased])), ""
+            hit = blkid_ok(argv)
+            if hit:
+                return hit
+            return 0, "", ""
+        runner = FakeRunner(handler)
+        result = P.create(PASS, 2, runner=runner,
+                          mountpoint=self.mountpoint, mapper=self.mapper,
+                          backup_dir=self.backup)
+        self.assertTrue(result["ok"])
+        self.assertFalse(any(a[:2] == ["sfdisk", "--append"]
+                             for a in runner.argv_list()))
+
+    def test_create_refuses_open_mapper(self):
+        open(self.mapper, "w").close()
+        def handler(argv, inp):
+            if argv[:2] == ["cryptsetup", "status"]:
+                return 0, "device:  /dev/sdb5\n", ""
+            return 0, lsblk_json(disk_with([ESP, LIVE])), ""
+        with self.assertRaises(ValueError):
+            P.create(PASS, 2, runner=FakeRunner(handler),
+                     mountpoint=self.mountpoint, mapper=self.mapper,
+                     backup_dir=self.backup)
+
+    def test_create_requires_esp_and_live_same_disk(self):
+        runner = FakeRunner(lambda a, i: (
+            0, lsblk_json(disk_with([LIVE])), ""))
+        with self.assertRaises(ValueError):
+            P.create(PASS, 2, runner=runner,
+                     mountpoint=self.mountpoint, mapper=self.mapper,
+                     backup_dir=self.backup)
+
+    def test_unlock_refuses_foreign_mapper(self):
+        open(self.mapper, "w").close()
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(disk_with([ESP, LIVE, PERSIST])), ""
+            if argv[:2] == ["cryptsetup", "status"]:
+                return 0, "device:  /dev/sdz9\n", ""
+            hit = blkid_ok(argv)
+            return hit or (0, "", "")
+        runner = FakeRunner(handler)
+        with self.assertRaises(ValueError):
+            P.unlock(PASS, runner=runner, mountpoint=self.mountpoint,
+                     mapper=self.mapper, home=self.home,
+                     mounts_path=self.mounts)
+        self.assertFalse(any(a[0] == "mount"
+                             for a in runner.argv_list()))
+
+    def test_unlock_refuses_mkfs_over_unknown_signature(self):
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(disk_with([ESP, LIVE, PERSIST])), ""
+            if argv[0] == "blkid" and "TYPE" in argv:
+                return 2, "", ""
+            if argv[0] == "wipefs":
+                return 0, ("DEVICE OFFSET TYPE UUID LABEL\n"
+                           "x 0x0 swap uuid -\n"), ""
+            hit = blkid_ok(argv)
+            return hit or (0, "", "")
+        runner = FakeRunner(handler)
+        with self.assertRaises(RuntimeError):
+            P.unlock(PASS, runner=runner, mountpoint=self.mountpoint,
+                     mapper=self.mapper, home=self.home,
+                     mounts_path=self.mounts)
+        self.assertFalse(any(a[0] == "mkfs.ext4"
+                             for a in runner.argv_list()))
+        # cleanup closed the mapper we opened
+        self.assertTrue(any(a[:2] == ["cryptsetup", "close"]
+                            for a in runner.argv_list()))
+
+    def test_unlock_refuses_foreign_mount(self):
+        self.write_mounts(["/dev/sdz1 %s ext4 rw 0 0\n"
+                           % self.mountpoint])
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(disk_with([ESP, LIVE, PERSIST])), ""
+            hit = blkid_ok(argv)
+            return hit or (0, "", "")
+        with self.assertRaises(ValueError):
+            P.unlock(PASS, runner=FakeRunner(handler),
+                     mountpoint=self.mountpoint, mapper=self.mapper,
+                     home=self.home, mounts_path=self.mounts)
+
+    def test_lock_ignores_unrelated_mounts(self):
+        self.write_mounts([
+            "/dev/sdz1 %s ext4 rw 0 0\n" % self.mountpoint,
+            "/dev/sdz1 %s/Persistent ext4 rw 0 0\n" % self.home])
+        runner = FakeRunner(lambda a, i: (0, "", ""))
+        P.lock(runner=runner, mountpoint=self.mountpoint,
+               mapper=self.mapper, home=self.home,
+               mounts_path=self.mounts)
+        self.assertFalse(any(a[0] == "umount"
+                             for a in runner.argv_list()))
+
+    def test_change_refuses_same_passphrase(self):
+        runner = FakeRunner(lambda a, i: (0, "", ""))
+        with self.assertRaises(ValueError):
+            P.change_passphrase(PASS, PASS, runner=runner)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAuditRegressions(TempEnv):
+    def test_erase_refuses_multiple_persist_partitions(self):
+        other = dict(PERSIST, name="sdc5", path="/dev/sdc5",
+                     pkname="sdc")
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(
+                    disk_with([ESP, LIVE, PERSIST, other])), ""
+            hit = blkid_ok(argv)
+            return hit or (0, "", "")
+        runner = FakeRunner(handler)
+        with self.assertRaises(ValueError):
+            P.erase("BORRAR", runner=runner,
+                    mountpoint=self.mountpoint, mapper=self.mapper,
+                    home=self.home, mounts_path=self.mounts)
+        self.assertFalse(any(a[:2] == ["cryptsetup", "erase"]
+                             for a in runner.argv_list()))
+
+    def test_verify_requires_both_labels(self):
+        # LUKS label matches but GPT PARTLABEL is foreign: refuse.
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(disk_with([ESP, LIVE, PERSIST])), ""
+            if argv[0] == "blkid" and "export" in argv:
+                return 0, ("TYPE=crypto_LUKS\n"
+                           "LABEL=marock-persistence\n"
+                           "PARTLABEL=SOMEONE-ELSE\n"), ""
+            return 0, "", ""
+        runner = FakeRunner(handler)
+        with self.assertRaises(ValueError):
+            P.erase("BORRAR", runner=runner,
+                    mountpoint=self.mountpoint, mapper=self.mapper,
+                    home=self.home, mounts_path=self.mounts)
+        self.assertFalse(any(a[0] == "cryptsetup"
+                             for a in runner.argv_list()))
+
+    def test_create_reuse_refuses_wrong_disk(self):
+        erased = dict(part("sdc5", partlabel="MAROCK-PERSIST",
+                           fstype=None, size=4 * 1024 ** 3),
+                      pkname="sdc")
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(
+                    disk_with([ESP, LIVE, erased])), ""
+            hit = blkid_ok(argv)
+            return hit or (0, "", "")
+        runner = FakeRunner(handler)
+        with self.assertRaises(ValueError):
+            P.create(PASS, 2, runner=runner,
+                     mountpoint=self.mountpoint, mapper=self.mapper,
+                     backup_dir=self.backup)
+        self.assertFalse(any(a[:2] == ["cryptsetup", "luksFormat"]
+                             for a in runner.argv_list()))
+
+    def test_unlock_refuses_symlinked_subdir(self):
+        os.makedirs(self.mountpoint)
+        victim = os.path.join(self.tmp.name, "victim")
+        os.makedirs(victim)
+        os.symlink(victim, os.path.join(self.mountpoint,
+                                        "Persistent"))
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(disk_with([ESP, LIVE, PERSIST])), ""
+            if argv[0] == "blkid" and "TYPE" in argv \
+                    and "export" not in argv:
+                return 0, "ext4\n", ""
+            hit = blkid_ok(argv)
+            return hit or (0, "", "")
+        runner = FakeRunner(handler)
+        with self.assertRaises(ValueError):
+            P.unlock(PASS, runner=runner,
+                     mountpoint=self.mountpoint, mapper=self.mapper,
+                     home=self.home, mounts_path=self.mounts)
+        self.assertFalse(any(a[:2] == ["mount", "--bind"]
+                             for a in runner.argv_list()))
+
+    def test_change_unknown_kdf_preflight_changes_nothing(self):
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(disk_with([ESP, LIVE, PERSIST])), ""
+            if argv[:2] == ["cryptsetup", "luksDump"]:
+                return 0, json.dumps({"keyslots": {
+                    "0": {"kdf": {"type": "argon2id",
+                                  "memory": 524288, "cpus": 4,
+                                  "time": 4}},
+                    "1": {"kdf": {"type": "scrypt-9000"}}}}), ""
+            hit = blkid_ok(argv)
+            return hit or (0, "", "")
+        runner = FakeRunner(handler)
+        with self.assertRaises(RuntimeError):
+            P.change_passphrase(PASS, NEWPASS, runner=runner)
+        self.assertFalse(any(a[:2] == ["cryptsetup",
+                                        "luksChangeKey"]
+                             for a in runner.argv_list()))

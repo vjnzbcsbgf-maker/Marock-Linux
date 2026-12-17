@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Secure Mode initramfs config. Copy to initramfs.conf and install as
 # /etc/marock/initramfs.conf on the build host; the hook embeds it in the
 # initramfs (inside the signed UKI). Strict KEY=VALUE allowlist, never sourced.
@@ -17,3 +19,16 @@ OVERLAY_TMPFS_SIZE=50%
 UNLOCK_TRIES=3
 UNLOCK_TIMEOUT=120
 DISCOVERY_TIMEOUT=30
+# Anti-rollback floor: signed manifests with SECURITY_VERSION below this
+# are refused. Raise it in the pinned config whenever a security release
+# must invalidate older signed images.
+MIN_SECURITY_VERSION=1
+# Manifest v2 (all verity parameters inside the signature) is required.
+# 0 exists only for throwaway prototypes and must never ship.
+REQUIRE_MANIFEST_V2=1
+# 1 = read and verify the entire squashfs before opening dm-verity
+# (slow; maximum assurance). 0 = verify on read, panic on corruption.
+VERITY_FULL_VERIFY=0
+# Optional SHA-256 of marock-release.pubkey.pem itself (defense in depth
+# if the initramfs is not inside a signed UKI). Empty = not pinned.
+PUBKEY_SHA256=

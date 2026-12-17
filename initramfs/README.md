@@ -21,12 +21,15 @@ UEFI -> shim/GRUB or signed UKI (Secure Boot + enrolled MOK, Agents 05/06)
           from the tty; never in a variable, cmdline, file or log)
        5. mount decrypted ext4 read-only (ro,nosuid,nodev,noexec)
           at /lib/live/mount/medium     (live-boot-compatible path)
-       6. verify manifest Ed25519 signature vs pinned public key
+       6. verify manifest-v2 Ed25519 signature vs pinned public key
           /etc/marock/marock-release.pubkey.pem, THEN parse manifest
-          (allowlist, path-traversal and size checks)
+          (allowlist, no duplicates, no symlinks, path/size checks,
+          SECURITY_VERSION >= pinned MIN_SECURITY_VERSION floor)
        7. losetup -r squashfs + verity tree;
-          veritysetup open --hash=sha256 --panic-on-corruption
-          with the root hash from the signed manifest
+          veritysetup open --hash=sha256 --panic-on-corruption with
+          root hash AND every parameter (salt, block sizes, data
+          blocks, --no-superblock) from the signed manifest; optional
+          VERITY_FULL_VERIFY=1 reads the whole image first
        8. mount squashfs read-only at
           /lib/live/mount/rootfs/filesystem.squashfs  (live-boot path)
        9. tmpfs (size=50%) upper/work + overlayfs on /root
@@ -47,6 +50,7 @@ hash authenticate the root filesystem. Neither alone is sufficient.
 | `scripts/marock` | `etc/initramfs-tools/scripts/marock` | boot script; pins PATH and production values, defines `mountroot()` |
 | `scripts/init-top/marock-lockdown` | `etc/initramfs-tools/scripts/init-top/marock-lockdown` | defense-in-depth `panic()` override in Secure Mode |
 | `lib/marock-common.sh` | `lib/marock/marock-common.sh` | core logic (POSIX sh/dash) |
+| `lib/marock-verity-gate.sh` | `lib/marock/marock-verity-gate.sh` | installer-path gate: verify manifest + open verity + mount verified lowerdir after SYSTEM unlock, before live-boot |
 | `hooks/marock` | `etc/initramfs-tools/hooks/marock` | build hook: copies cryptsetup/veritysetup/openssl/blkid/losetup, modules, config, pinned key; **fails the build without the pinned key** |
 | `etc/marock/initramfs.conf.example` | — | pinned config template |
 | `manifest.example` | — | signed-manifest format |
@@ -90,18 +94,19 @@ Installed USB, partition 2: GPT `PARTLABEL=MAROCK_SYSTEM`, LUKS2
 (Argon2id, user passphrase — Agent 10), ext4 inside, containing:
 
 ```
-manifest                 (see manifest.example)
+manifest                 manifest v2 (see manifest.example)
 manifest.sig             detached Ed25519 signature over manifest
-live/filesystem.squashfs
-live/filesystem.verity   dm-verity hash tree (with superblock)
+live/filesystem.squashfs zero-padded to whole 4096 blocks
+live/filesystem.verity   dm-verity hash tree (NO superblock)
 ```
 
 Provisioning sketch (installer, Agent 04/10/11):
 
 ```sh
-veritysetup format live/filesystem.squashfs live/filesystem.verity
-#   -> prints "Root hash: <64 hex>"; put it in the manifest
-# fill SQUASHFS_SIZE / VERITY_SIZE with stat -c %s, RELEASE, paths
+encryption/authenticated-boot/make-verity.py \
+    --squashfs filesystem.squashfs --data-out live/filesystem.squashfs \
+    --verity-out live/filesystem.verity --manifest-env-out manifest \
+    --release <version> --security-version <monotonic n>
 openssl pkeyutl -sign -inkey marock-release-key.pem -rawin \
     -in manifest -out manifest.sig
 # pin PINNED_UUID=<luks uuid> in /etc/marock/initramfs.conf and rebuild
@@ -130,8 +135,14 @@ signed system images for already-pinned initramfs builds.
 shellcheck -s sh lib/marock-common.sh scripts/marock \
     scripts/init-top/marock-lockdown hooks/marock
 shellcheck -s bash install.sh tests/run-tests.sh
-./tests/run-tests.sh   # 27 checks, mocks + real openssl Ed25519
+./tests/run-tests.sh   # 47 checks, mocks + real openssl Ed25519
 ```
+
+**Honest status:** this boot=marock path and the verity gate are
+implemented and unit-tested, but the shipped installer Secure path does
+not call the gate yet, no release signing key exists, and dm-verity has
+not been proven in QEMU/Lenovo. See `docs/product/dm-verity.md` for the
+exact remaining gates. Do not claim dm-verity enforcement until they pass.
 
 Not yet proven here (needs QEMU/OVMF + real USB, Agents 09/25/27):
 actual initramfs-tools boot with `boot=marock`, Plymouth/tty passphrase

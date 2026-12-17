@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Anti-Stingray
+Name[en]=Marock Anti-Stingray
+GenericName=Protección anti-Stingray
 Comment=Bloqueo de redes falsas: evil twins Wi-Fi, gateway/DHCP/DNS rogue, kill celular/WWAN
+Comment[en]=Fake-network blocking: Wi-Fi evil twins, rogue gateway/DHCP/DNS, cellular/WWAN kill
 Exec=marock-stingray
-Icon=network-wireless-encrypted
+Icon=marock-stingray
 Terminal=false
+StartupNotify=true
+StartupWMClass=marock-stingray
 Categories=System;Security;Network;
 Keywords=marock;stingray;evil-twin;wifi;rogue;imsi;seguridad;

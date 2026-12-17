@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock multi-profile presets: one tap applies a whole security posture.
 
 A profile bundles firewall mode, tracking kill-switches (camera, mic,
@@ -28,14 +30,21 @@ can REDUCE anonymity (Tor defaults are the safe baseline); applying a
 profile is best-effort per step with every error reported, never a
 silent partial success.
 """
+import copy
 import json
 import os
 import re
+import secrets
+import stat
 
 DEFAULT_DIR = "/etc/marock"
 PERSISTENCE_DIR = "/live/persistence/marock/marock"
 PROFILES_FILE = "profiles.json"
 CURRENT_FILE = "current-profile"
+MAX_CUSTOM_PROFILES = 100
+MAX_STORE_BYTES = 1_000_000
+ROTATION_CONF = "/etc/marock/tor-rotation.conf"
+TORRC_PATHS = ("/etc/tor/torrc",)
 
 FIREWALL_MODES = ("normal", "secure", "lockdown")
 BRIDGE_MODES = ("off", "obfs4", "snowflake", "meek")
@@ -65,32 +74,35 @@ def _preset(description, **overrides):
 
 BUILTIN_PROFILES = {
     "Normal": _preset(
-        "Tails de siempre: cortafuegos compatible, cámara/micrófono/"
-        "Bluetooth disponibles, GPS apagado, Tor automático sin "
-        "rotación forzada. No toca datos cifrados."),
+        "Tails de siempre: cortafuegos compatible, cámara y "
+        "micrófono disponibles, GPS y Bluetooth apagados "
+        "(Bluetooth se apaga automáticamente al arrancar), Tor "
+        "automático sin rotación forzada. No toca datos cifrados.",
+        bluetooth=False),
     "Blindado": _preset(
         "Seguridad máxima diaria: cortafuegos secure, cámara, "
         "micrófono, GPS y Bluetooth apagados a nivel sistema, "
-        "rotación de circuitos Tor cada 10 minutos.",
+        "Tor automático sin rotación forzada (rotar seguido reduce anonimato).",
         firewall="secure", camera=False, microphone=False,
-        bluetooth=False, tor_rotation_minutes=10),
+        bluetooth=False),
     "Lockdown": _preset(
         "Paranoia total: cortafuegos lockdown (solo Tor sale, LAN/"
         "DNS/IPv6/ICMP denegados), todo el rastreo apagado, "
-        "rotación Tor cada 5 minutos. Portales cautivos no "
+        "Tor automático sin rotación forzada. Portales cautivos no "
         "funcionarán en este perfil.",
         firewall="lockdown", camera=False, microphone=False,
-        bluetooth=False, tor_rotation_minutes=5),
+        bluetooth=False),
     "Anti-ISP": _preset(
         "Oculta a tu proveedor que usas Tor: cortafuegos secure, "
         "rastreo apagado y puentes Snowflake. Requiere puentes "
         "configurados en la pantalla de bienvenida de Tails.",
         firewall="secure", camera=False, microphone=False,
-        bluetooth=False, tor_rotation_minutes=10,
+        bluetooth=False,
         tor_bridges="snowflake"),
     "Ubicación cambiante": _preset(
-        "Tu país de salida Tor cambia seguido: rotación cada "
-        "3 minutos y relay de salida aleatorio en cada cambio. "
+        "Al aplicar se elige un relay de salida aleatorio y los "
+        "circuitos rotan cada 3 minutos (vuelve a aplicar el "
+        "perfil para elegir otro relay). "
         "Ojo: cambiar de ubicación tan seguido puede REDUCIR tu "
         "anonimato frente al comportamiento automático de Tor.",
         firewall="secure", camera=False, microphone=False,
@@ -106,6 +118,26 @@ def validate_name(name):
     return name.strip()
 
 
+def validate_description(description):
+    if not isinstance(description, str) or len(description) > 200 \
+            or any(ord(c) < 0x20 or ord(c) == 0x7f
+                   for c in description):
+        raise ValueError(
+            "descripción inválida (texto de hasta 200 caracteres, "
+            "sin caracteres de control)")
+    try:
+        description.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("descripción no es UTF-8 válido") from None
+    return description
+
+
+def _clean_error(exc):
+    return "".join(
+        c if (c >= " " and c != "\x7f") else "?"
+        for c in str(exc))[:512]
+
+
 def validate_settings(settings):
     """Return a normalized full settings dict or raise ValueError."""
     if not isinstance(settings, dict):
@@ -113,7 +145,7 @@ def validate_settings(settings):
     unknown = set(settings) - set(DEFAULT_SETTINGS)
     if unknown:
         raise ValueError("ajustes desconocidos: %s"
-                         % ", ".join(sorted(unknown)))
+                         % ", ".join(sorted(str(k) for k in unknown)))
     out = dict(DEFAULT_SETTINGS)
     out.update(settings)
     if out["firewall"] not in FIREWALL_MODES:
@@ -130,6 +162,10 @@ def validate_settings(settings):
     cc = out["tor_exit_country"]
     if cc is not None and not (isinstance(cc, str) and CC_RE.match(cc)):
         raise ValueError("tor_exit_country debe ser null o código ISO-2")
+    if out["random_exit"] and cc is not None:
+        raise ValueError(
+            "random_exit y tor_exit_country se excluyen: elige salida "
+            "aleatoria o país fijo, no ambos")
     return out
 
 
@@ -149,28 +185,53 @@ class ProfileStore:
     def _current_path(self):
         return os.path.join(self.base_dir, CURRENT_FILE)
 
-    def _read_custom(self):
-        for path in (self._path,
-                     os.path.join(self.persistence_dir, PROFILES_FILE)):
+    def _read_one(self, path):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             try:
-                with open(path, encoding="utf-8") as fh:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) \
+                        or st.st_size > MAX_STORE_BYTES:
+                    return {}
+                with os.fdopen(fd, encoding="utf-8") as fh:
+                    fd = None
                     data = json.load(fh)
-            except (OSError, ValueError):
+            finally:
+                if fd is not None:
+                    os.close(fd)
+        except (OSError, ValueError, RecursionError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        custom = {}
+        for name, entry in list(data.items())[:MAX_CUSTOM_PROFILES]:
+            try:
+                clean = validate_name(name)
+                if clean in BUILTIN_PROFILES or clean in custom \
+                        or not isinstance(entry, dict) \
+                        or not isinstance(entry.get("settings"), dict):
+                    continue  # never shadow builtins; skip corrupt rows
+                custom[clean] = {
+                    "description": validate_description(
+                        entry.get("description", "")),
+                    "settings": validate_settings(entry["settings"]),
+                    "builtin": False}
+            except ValueError:
                 continue
-            if isinstance(data, dict):
-                custom = {}
-                for name, entry in data.items():
-                    try:
-                        custom[validate_name(name)] = {
-                            "description": str(
-                                entry.get("description", ""))[:200],
-                            "settings": validate_settings(
-                                entry.get("settings", {})),
-                            "builtin": False}
-                    except (ValueError, AttributeError):
-                        continue  # skip corrupt entries, never crash
-                return custom
-        return {}
+        return custom
+
+    def _read_custom(self):
+        # Merge persistence + session (session wins per profile) so
+        # unlocking persistence later never loses profiles saved in
+        # either place when the next save mirrors both copies.
+        custom = self._read_one(
+            os.path.join(self.persistence_dir, PROFILES_FILE))
+        custom.update(self._read_one(self._path))
+        return custom
+
+    def _persistence_writable(self):
+        return os.path.isdir(self.persistence_dir) \
+            and not os.path.islink(self.persistence_dir)
 
     def _write_custom(self, custom):
         payload = {name: {"description": e["description"],
@@ -180,50 +241,91 @@ class ProfileStore:
                           sort_keys=True)
         self._atomic_write(self._path, text)
         # Mirror to persistence only if already unlocked/mounted.
-        if os.path.isdir(self.persistence_dir):
+        if self._persistence_writable():
             try:
                 self._atomic_write(
                     os.path.join(self.persistence_dir, PROFILES_FILE),
                     text)
+                return True
             except OSError:
-                pass  # session copy already saved; mirror is best-effort
+                pass  # session copy saved; mirror is best-effort
+        return False
 
     @staticmethod
     def _atomic_write(path, text):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        directory = os.path.dirname(path)
+        if os.path.islink(directory):
+            raise OSError("directorio de perfiles es un enlace "
+                          "simbólico; no se escribe a través de él")
+        os.makedirs(directory, exist_ok=True)
+        st = os.lstat(directory)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OSError("directorio de perfiles inseguro")
+        # Random O_EXCL temp name + O_NOFOLLOW: a pre-planted symlink
+        # in a user-writable persistence dir must not redirect this
+        # root daemon's write onto another file.
+        for _attempt in range(10):
+            tmp = os.path.join(
+                directory, ".profiles-%s.tmp" % secrets.token_hex(8))
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("no se pudo crear archivo temporal seguro")
         try:
-            os.write(fd, text.encode("utf-8"))
-        finally:
+            os.fchmod(fd, 0o600)
+            view = memoryview(text.encode("utf-8"))
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        except BaseException:
             os.close(fd)
-        os.chmod(tmp, 0o600)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
         os.replace(tmp, path)
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
     def list_profiles(self):
-        profiles = {name: dict(entry)
-                    for name, entry in BUILTIN_PROFILES.items()}
-        profiles.update(self._read_custom())
+        profiles = copy.deepcopy(BUILTIN_PROFILES)
+        profiles.update(copy.deepcopy(self._read_custom()))
+        current = self.current()
+        if current not in profiles:
+            current = None  # stale marker (profile deleted elsewhere)
         return {"ok": True, "profiles": profiles,
-                "current": self.current(),
-                "persistence_available": os.path.isdir(
-                    self.persistence_dir)}
+                "current": current,
+                "persistence_available": self._persistence_writable()}
 
     def current(self):
         try:
-            with open(self._current_path, encoding="utf-8") as fh:
-                name = fh.read().strip()
-        except OSError:
+            fd = os.open(self._current_path,
+                         os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                name = fh.read(200).strip()
+            return validate_name(name)
+        except (OSError, ValueError):
             return None
-        return name or None
 
     def get(self, name):
         name = validate_name(name)
         if name in BUILTIN_PROFILES:
-            return BUILTIN_PROFILES[name]
+            return copy.deepcopy(BUILTIN_PROFILES[name])
         custom = self._read_custom()
         if name in custom:
-            return custom[name]
+            return copy.deepcopy(custom[name])
         raise ValueError("perfil no existe: %s" % name)
 
     def save(self, name, settings, description=""):
@@ -233,11 +335,15 @@ class ProfileStore:
                              "nombre" % name)
         normalized = validate_settings(settings)
         custom = self._read_custom()
-        custom[name] = {"description": str(description)[:200],
+        if name not in custom and len(custom) >= MAX_CUSTOM_PROFILES:
+            raise ValueError("máximo %d perfiles personalizados"
+                             % MAX_CUSTOM_PROFILES)
+        custom[name] = {"description": validate_description(description),
                         "settings": normalized, "builtin": False}
-        self._write_custom(custom)
-        return {"ok": True, "name": name, "settings": normalized,
-                "persisted": os.path.isdir(self.persistence_dir)}
+        persisted = self._write_custom(custom)
+        return {"ok": True, "name": name,
+                "settings": copy.deepcopy(normalized),
+                "persisted": persisted}
 
     def delete(self, name):
         name = validate_name(name)
@@ -250,20 +356,25 @@ class ProfileStore:
         del custom[name]
         self._write_custom(custom)
         if self.current() == name:
-            try:
-                os.unlink(self._current_path)
-            except OSError:
-                pass
+            self.clear_current()
         return {"ok": True, "deleted": name}
 
     def set_current(self, name):
-        self._atomic_write(self._current_path, name + "\n")
+        self._atomic_write(self._current_path,
+                           validate_name(name) + "\n")
+
+    def clear_current(self):
+        try:
+            os.unlink(self._current_path)
+        except OSError:
+            pass
 
 
-def capture(status=None, tracking=None):
+def capture(status=None, tracking=None, rotation_conf=ROTATION_CONF,
+            torrc_paths=TORRC_PATHS):
     """Build settings from daemon status/tracking_status payloads."""
-    status = status or {}
-    tracking = tracking or {}
+    status = status if isinstance(status, dict) else {}
+    tracking = tracking if isinstance(tracking, dict) else {}
     settings = dict(DEFAULT_SETTINGS)
     mode = status.get("firewall_mode") or status.get("firewall")
     if mode in FIREWALL_MODES:
@@ -271,6 +382,8 @@ def capture(status=None, tracking=None):
 
     def _enabled(*sources_keys):
         for source, key in sources_keys:
+            if not isinstance(source, dict):
+                continue
             value = source.get(key)
             if isinstance(value, dict):
                 value = value.get("enabled")
@@ -288,13 +401,51 @@ def capture(status=None, tracking=None):
             settings[key] = value
     tor = status.get("tor") if isinstance(status.get("tor"), dict) else {}
     minutes = tor.get("rotation_minutes", status.get("rotation_minutes"))
-    if isinstance(minutes, int) and not isinstance(minutes, bool) \
-            and 0 <= minutes <= 1440:
+    if not (isinstance(minutes, int) and not isinstance(minutes, bool)
+            and 0 <= minutes <= 1440):
+        # Daemon status carries no Tor detail; read the rotation conf
+        # the Tor app itself writes, so save-current is truthful.
+        minutes = None
+        try:
+            with open(rotation_conf, encoding="utf-8") as fh:
+                for line in fh.read(65536).splitlines():
+                    match = re.fullmatch(r"ROTATION_MINUTES=(\d{1,4})",
+                                         line.strip())
+                    if match:
+                        minutes = min(1440, int(match.group(1)))
+        except OSError:
+            pass
+    if isinstance(minutes, int):
         settings["tor_rotation_minutes"] = minutes
     bridges = tor.get("bridges", status.get("bridges"))
+    if bridges not in BRIDGE_MODES:
+        bridges = _bridges_from_torrc(torrc_paths)
     if bridges in BRIDGE_MODES:
         settings["tor_bridges"] = bridges
+    cc = tor.get("exit_country", status.get("tor_exit_country"))
+    if isinstance(cc, str) and CC_RE.match(cc):
+        settings["tor_exit_country"] = cc
+    if isinstance(tor.get("random_exit"), bool):
+        settings["random_exit"] = tor["random_exit"]
+    if settings["random_exit"]:
+        settings["tor_exit_country"] = None
     return validate_settings(settings)
+
+
+def _bridges_from_torrc(torrc_paths):
+    """Bridge mode from torrc UseBridges + first Bridge transport."""
+    try:
+        text = ""
+        for path in torrc_paths or ():
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text += fh.read(262144) + "\n"
+    except OSError:
+        return None
+    if not re.search(r"(?mi)^\s*UseBridges\s+1\s*$", text):
+        return "off" if text else None
+    match = re.search(r"(?mi)^\s*Bridge\s+(obfs4|snowflake|meek)\b",
+                      text)
+    return match.group(1) if match else None
 
 
 def apply(name, ctx, store=None):
@@ -337,8 +488,15 @@ def apply(name, ctx, store=None):
             steps.append((key + "_on", action, {"enabled": True}))
 
     applied, errors = [], []
+    ctx = ctx if isinstance(ctx, dict) else {}
     for label, action, params in steps:
-        fn = (ctx or {}).get(action)
+        if label.endswith("_on") and errors:
+            # Fail closed: never re-enable camera/mic/GPS/Bluetooth
+            # when an earlier posture step failed.
+            errors.append({"step": label, "error":
+                           "omitido: un paso anterior falló"})
+            continue
+        fn = ctx.get(action)
         if fn is None:
             errors.append({"step": label,
                            "error": "acción no disponible: %s" % action})
@@ -346,19 +504,23 @@ def apply(name, ctx, store=None):
         try:
             result = fn(params)
         except Exception as exc:  # report, keep applying the rest
-            errors.append({"step": label, "error": str(exc)})
+            errors.append({"step": label, "error": _clean_error(exc)})
             continue
         if isinstance(result, dict) and result.get("ok") is False:
-            errors.append({"step": label,
-                           "error": result.get("error", "falló")})
+            errors.append({"step": label, "error": _clean_error(
+                result.get("error", "falló"))})
         else:
             applied.append(label)
     ok = not errors
+    if not ok:
+        # Posture changed partially: the old ACTIVE badge would lie.
+        store.clear_current()
     if ok:
         try:
             store.set_current(validate_name(name))
         except OSError as exc:
-            errors.append({"step": "current_profile", "error": str(exc)})
+            errors.append({"step": "current_profile",
+                           "error": _clean_error(exc)})
             ok = False
     return {"ok": ok, "profile": validate_name(name),
             "applied": applied, "errors": errors, "settings": s}

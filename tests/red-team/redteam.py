@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Linux red-team validation harness (Agent 25, defensive only).
 
 Authorized tests against our own artifacts/fixtures only. Every case builds

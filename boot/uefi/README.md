@@ -5,7 +5,7 @@ Design and trust boundaries: `docs/boot-security.md`. Read that first.
 > **UNSIGNED-STATE WARNING (current, 2026-12-17):** No real Marock signing
 > key exists, no Marock-signed GRUB or UKI has been built from a real
 > kernel/initramfs, and no Marock certificate is enrolled on any machine.
-> The v0.2.0-experimental installer image therefore has **no Secure Boot
+> The current installer image (0.3.0-experimental) therefore has **no Secure Boot
 > protection today**: with Secure Boot on, firmware/shim will reject
 > Marock-signed binaries (nothing enrolled to verify them against); with
 > Secure Boot off, anything boots and nothing is verified. Do not describe
@@ -16,11 +16,12 @@ Design and trust boundaries: `docs/boot-security.md`. Read that first.
 
 | File | Purpose |
 |---|---|
-| `build-uki.sh` | Assemble UKI (ukify, else objcopy fallback) + optional `sbsign`. `--check-deps`, `--dry-run`, `--uname`. Refuses secrets in the kernel cmdline. |
-| `verify-uki.sh` | Check UKI sections + SHA-256; verify signature with `sbverify`, else report UNVERIFIED. |
-| `generate-mok-key.sh` | Offline-only RSA-3072 signing key/cert (`.key` 0600, `.pem`, `.cer` for mokutil). Refuses overwrite. |
-| `make-stage0.sh` | Assemble the `--stage0-dir` ESP tree for the installer; fail-closed `sbverify` of GRUB+UKI against the Marock cert (`--allow-unsigned` = test only, writes `UNSIGNED-WARNING.txt`). |
-| `enroll-mok.sh` | On the target machine: print cert fingerprint, check Secure Boot state, queue `mokutil --import`, print exact MokManager steps. |
+| `build-uki.sh` | Assemble UKI (ukify, else objcopy fallback) + optional `sbsign`. `--check-deps`, `--dry-run`, `--uname`, `--force`. Refuses secrets in the kernel cmdline, group/world-readable signing keys, key/cert mismatch, expired certs, and silent overwrite; post-sign `sbverify` must pass. |
+| `verify-uki.sh` | Check UKI sections + SHA-256, scan embedded `.cmdline` for secrets, verify signature with `sbverify` (else UNVERIFIED). `--expected-fingerprint` pins the cert to the out-of-band value; `--require-signature` makes it a release gate. |
+| `generate-mok-key.sh` | Offline-only RSA-3072 signing key/cert (`.key` 0600, `.pem`, `.cer`, public `.fingerprint.txt` card). Refuses overwrite, short validity (<365 d), and writing inside a git work tree or world-writable dir; verifies key/cert/.cer are one set, rolls back partial files on failure. |
+| `make-stage0.sh` | Assemble the `--stage0-dir` ESP tree for the installer; fail-closed `sbverify` of GRUB+UKI against the Marock cert, `--cer` fingerprint must match `--cert`, atomic staging+rename (no half-built tree), ships `marock-mok-fingerprint.txt` (`--allow-unsigned` = test only, writes `UNSIGNED-WARNING.txt`). |
+| `enroll-mok.sh` | On the target machine: `--import` / `--delete` (rollback) / `--status`. Fail-closed fingerprint proof (`--expected-fingerprint` from out-of-band, or paste at prompt; `--yes` does not skip it), Secure Boot state + UEFI/root preflight, BitLocker warning, exact MokManager steps. |
+| `tests/run-tests.sh` | Throwaway-key test suite (47 checks): shellcheck, fingerprint gate, rollback dry-run, UKI sign/verify/tamper, stage0 mismatch refusal. Queues nothing, touches no EFI variables. |
 | `cmdline.example` / `osrel.example` | Example UKI `.cmdline` (no secrets, ever) / `.osrel`. |
 | `esp-layout.txt` | Installed-USB ESP layout contract. |
 
@@ -62,6 +63,75 @@ Bugs found by actually running it, fixed here: ukify 255 rejects
 crashes on non-kernel inputs (added explicit `--uname`); `--dry-run`
 previously printed "Signed UKI:" despite writing nothing.
 
+## Fingerprint ceremony (how enrollment stays honest)
+
+The `.cer` on the USB proves nothing by itself — whoever swapped the USB
+could swap the cert. Trust comes from comparing its SHA-256 fingerprint
+with a value obtained **out-of-band**:
+
+1. At key generation, `generate-mok-key.sh` writes
+   `marock-mok.fingerprint.txt`. Publish that fingerprint where an
+   attacker with the USB cannot also rewrite it (signed release notes
+   checked on a second device, printed card in the box, ...).
+2. On the target: `enroll-mok.sh --cer marock-mok.cer
+   --expected-fingerprint <published value>` — or omit the flag and
+   paste the published value at the prompt. Colons/spaces/case are
+   ignored; mismatch aborts and queues nothing. `--yes` never skips
+   this; only `--allow-unverified-fingerprint` does, and only for a
+   cert you generated yourself on that machine.
+3. After MokManager enrollment, `enroll-mok.sh --cer marock-mok.cer
+   --status --expected-fingerprint <published value>` shows Secure
+   Boot state, enrolled/queued MOKs, and whether this cert is enrolled.
+
+## BitLocker / Windows dual-boot warning
+
+Enrolling or deleting a MOK, toggling Secure Boot, or updating firmware
+changes the measured boot policy (PCR 7). On a Windows dual-boot machine
+with BitLocker bound to the TPM, the next Windows boot can demand the
+**48-digit BitLocker recovery key**. Before any MOK/Secure Boot change:
+confirm the recovery key is retrievable (Microsoft account, printed
+copy, AD/Entra escrow) or suspend BitLocker protection in Windows
+(`manage-bde -protectors -disable C:` / Settings UI) and resume it after
+the change settles. `enroll-mok.sh` prints this warning before queueing;
+it cannot check BitLocker state from Linux. The Lenovo target currently
+has Kali internally, so this bites only if Windows/BitLocker is (re)added
+— but any future buyer dual-booting Windows hits it on day one.
+
+## Rollback (undoing enrollment / a compromised key)
+
+- Queued but not yet rebooted: `mokutil --revoke-import` (or
+  `--revoke-delete`) cancels the pending request; `mokutil --list-new` /
+  `--list-delete` show what is queued.
+- Enrolled cert removal: `sudo ./enroll-mok.sh --cer marock-mok.cer
+  --delete --expected-fingerprint <published value>`, reboot, MokManager
+  **Delete MOK -> Continue -> Yes -> one-time password -> Reboot**, then
+  verify with `--status`. Afterwards Marock-signed binaries are rejected
+  with Secure Boot on — that is the intended effect. Re-importing (with
+  fingerprint proof again) undoes it.
+- Compromised/lost signing key: `--delete` the old cert on every machine,
+  generate a new key offline, re-sign GRUB/UKI, publish the new
+  fingerprint out-of-band, re-enroll. There is no silent fix and no
+  revocation list shim consults for MOK beyond deletion (dbx is a
+  firmware-level mechanism Marock does not control).
+- MokManager never appears: shim/`mmx64.efi` missing, mismatched vendor
+  package, or firmware booted a different entry. Diagnose with
+  `--status`; do not disable Secure Boot as a shortcut. The queued
+  request survives until completed or revoked.
+
+## Tests
+
+```sh
+SHELLCHECK=/path/to/shellcheck-0.10 boot/uefi/tests/run-tests.sh
+```
+
+Throwaway RSA key in a temp dir (deleted on exit), dummy kernel/initrd,
+distro shim as GRUB stand-in. Covers shellcheck 0.10 cleanliness,
+fingerprint match/mismatch/malformed, rollback dry-run, no-TTy refusal,
+UKI sign/verify/tamper, secret-cmdline refusal, key-permission refusal,
+stage0 happy path + mismatched-`.cer` refusal + atomicity. It does not
+(and in a VM cannot) prove real enrollment — that remains step 7 below
+on the Lenovo.
+
 ## Typical release flow (offline signing machine)
 
 ```sh
@@ -99,7 +169,7 @@ previously printed "Signed UKI:" despite writing nothing.
    standalone with embedded config + cryptodisk from `boot/grub`
    (`grub-mkstandalone` is available; that build does not exist yet),
    signed with the same key; then `make-stage0.sh` and installer
-   `--stage0-dir` wiring into the v0.2.0 image. Reconcile first whether
+   `--stage0-dir` wiring into the installer image. Reconcile first whether
    the UKI lives on the ESP (this layout) or inside the LUKS2 BOOT
    partition (installer design) — both are currently documented and
    they are not the same boot chain.
@@ -108,10 +178,10 @@ previously printed "Signed UKI:" despite writing nothing.
    Boot a trusted Linux with Secure Boot on and confirm
    `mokutil --sb-state` → "SecureBoot enabled".
 5. **Enroll the MOK** (first boot of the installed USB or from trusted
-   Linux): compare `openssl x509 -inform DER -in marock-mok.cer
-   -fingerprint -sha256 -noout` with step 1's published fingerprint —
-   mismatch means stop. Then `sudo ./enroll-mok.sh --cer marock-mok.cer`
-   (or `sudo mokutil --import marock-mok.cer`), set a **one-time**
+   Linux): first the BitLocker check above if Windows dual-boots.
+   Then `sudo ./enroll-mok.sh --cer marock-mok.cer
+   --expected-fingerprint <step 1 published fingerprint>` — the script
+   aborts on mismatch and queues nothing. Set a **one-time**
    password (not the boot/LUKS passphrase), reboot, and in MokManager
    (blue screen): **Enroll MOK → Continue → Yes → one-time password →
    Reboot**. If MokManager never appears, shim/`mmx64.efi` is missing or
@@ -124,6 +194,7 @@ previously printed "Signed UKI:" despite writing nothing.
    menu with Secure Boot still enabled and reach the boot/LUKS password
    prompt. Record it (photo/log) in the hardware test report. Only
    after this may anyone claim Secure Boot works on that machine.
-8. Revocation if ever needed: `mokutil --delete marock-mok.cer` (same
-   MokManager dance), re-sign everything with a new key, re-enroll.
-   There is no silent fix for a compromised signing key.
+8. Revocation if ever needed: `enroll-mok.sh --delete` with fingerprint
+   proof (see Rollback above), re-sign everything with a new key,
+   publish the new fingerprint, re-enroll. There is no silent fix for a
+   compromised signing key.

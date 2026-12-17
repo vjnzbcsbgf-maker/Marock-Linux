@@ -1,6 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Tor control backend (root side, via marock-agentd tor_* actions).
 
-Talks to Tor's control port (127.0.0.1:9051, cookie auth) and parses the
+Talks to Tor's control port (127.0.0.1:9052, cookie auth) and parses the
 cached microdescriptor consensus + Tor geoip file for relay data. No shell,
 stdlib only, no side effects on import. Every public function returns
 {"ok": True, "data": {...}} or {"ok": False, "error": "..."} so the daemon
@@ -45,6 +47,13 @@ EXTRA HONESTY for relay pinning / random relays / ISP protection:
     they do not make Tor use undetectable in all cases and a hostile
     ISP can still block/throttle. VPN-over-Tor is deliberately NOT
     offered: it usually harms anonymity (single point of correlation).
+    Bridge toggles here are RUNTIME-ONLY (control port): they do not
+    rewrite torrc and do not survive reboot -- the Welcome Screen
+    choice governs the next boot. Bridge addresses are never returned
+    to the GUI or put in errors/logs by this module; only modes and
+    counts are reported. Applying is verified by reading the config
+    back, and a failed apply rolls back to the previous runtime state
+    instead of claiming success.
 """
 
 import base64
@@ -53,10 +62,12 @@ import os
 import re
 import secrets
 import socket
+import stat
 import subprocess
+import tempfile
 
 CONTROL_HOST = "127.0.0.1"
-CONTROL_PORT = 9051
+CONTROL_PORT = 9052
 COOKIE_PATHS = ("/run/tor/control.authcookie",
                 "/var/lib/tor/control_auth_cookie")
 CONSENSUS_PATHS = ("/var/lib/tor/cached-microdesc-consensus",
@@ -96,8 +107,82 @@ COUNTRY_CENTROIDS = {
     "SC": (-4.7, 55.5), "MU": (-20.2, 57.5), "PR": (18.2, -66.5),
 }
 
-_CC_RE = re.compile(r"^[A-Za-z]{2}$")
-_FP_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
+# fullmatch everywhere: re "$" also matches before a trailing newline,
+# so ^..$ would let "DE\n" / "<40 hex>\n" reach the control protocol.
+_CC_RE = re.compile(r"[A-Za-z]{2}")
+_FP_RE = re.compile(r"[0-9A-Fa-f]{40}")
+_CONF_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+_GETINFO_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_.-]*")
+_SIGNAL_RE = re.compile(r"[A-Z]+")
+_RELAY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,18}")
+_FLAG_RE = re.compile(r"[A-Za-z0-9]{1,32}")
+_NODE_TOKEN_RE = re.compile(
+    r"(\{[a-z]{2}\}|\$[0-9A-Fa-f]{40}|[A-Za-z0-9][A-Za-z0-9_-]{0,18})")
+_MAX_CONTROL_LINE = 1024 * 1024
+_MAX_CONTROL_LINES = 10000
+_MAX_CONSENSUS_BYTES = 32 * 1024 * 1024
+_MAX_GEOIP_BYTES = 16 * 1024 * 1024
+_MAX_TORRC_BYTES = 1024 * 1024
+_MAX_RELAYS = 20000
+
+
+def _sanitize_text(value, limit=512):
+    """Strip C0/C1/DEL controls (terminal/log/GUI injection) + cap."""
+    text = "".join(ch if (ord(ch) >= 0x20 and not 0x7f <= ord(ch) <= 0x9f)
+                   else " " for ch in str(value))
+    return text[:limit]
+
+
+def _read_capped_bytes(path, limit):
+    """Read a regular file up to limit bytes; raise ValueError if over.
+
+    O_NONBLOCK + fstat regular-file check so a FIFO/device/symlink to
+    /dev/zero cannot hang or OOM the root daemon.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("no es un archivo regular: %s" % path)
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise ValueError("archivo demasiado grande: %s" % path)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _read_capped_text(path, limit):
+    return _read_capped_bytes(path, limit).decode("utf-8", "replace")
+
+
+def _atomic_write(path, data, mode=0o644):
+    """Write via mkstemp (O_EXCL, unpredictable name) + replace.
+
+    A predictable path+'.tmp' opened normally follows symlinks, letting
+    anyone who can plant that symlink make root truncate its target.
+    """
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".marock-")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 WARNING_PIN_RELAY = (
     "fijar UN relay concreto es la opción MÁS identificable: casi nadie "
@@ -124,7 +209,7 @@ def _ok(data):
 
 
 def _err(message):
-    return {"ok": False, "error": str(message)[:512]}
+    return {"ok": False, "error": _sanitize_text(message, 512)}
 
 
 def _default_runner(cmd):
@@ -176,18 +261,34 @@ class TorControl:
         cookie = None
         for path in self.cookie_paths:
             try:
-                with open(path, "rb") as fh:
-                    cookie = fh.read()
+                cookie = _read_capped_bytes(path, 64)
                 break
-            except OSError:
+            except FileNotFoundError:
                 continue
-        if cookie:
-            code, lines, _ = self._command(
-                "AUTHENTICATE " + cookie.hex().upper())
-        else:
-            code, lines, _ = self._command("AUTHENTICATE")
+            except (OSError, ValueError) as exc:
+                self.close()
+                raise TorError(
+                    f"cookie de control ilegible en {path}: {exc}") \
+                    from None
+        if cookie is not None and len(cookie) != 32:
+            # A present-but-wrong cookie must not silently downgrade to
+            # unauthenticated AUTHENTICATE.
+            self.close()
+            raise TorError("cookie de control con longitud inválida")
+        try:
+            if cookie:
+                code, lines, _ = self._command(
+                    "AUTHENTICATE " + cookie.hex().upper())
+            else:
+                code, lines, _ = self._command("AUTHENTICATE")
+        except BaseException:
+            self.close()
+            raise
         if code != 250:
-            raise TorError(f"autenticación de control rechazada: {lines}")
+            self.close()
+            raise TorError(
+                "autenticación de control rechazada: "
+                + _sanitize_text(lines))
         return self
 
     def close(self):
@@ -200,6 +301,8 @@ class TorControl:
 
     def _readline(self):
         while b"\r\n" not in self._buf:
+            if len(self._buf) > _MAX_CONTROL_LINE:
+                raise TorError("respuesta de control demasiado larga")
             chunk = self._sock.recv(65536)
             if not chunk:
                 raise TorError("Tor cerró la conexión de control")
@@ -207,11 +310,23 @@ class TorControl:
         line, self._buf = self._buf.split(b"\r\n", 1)
         return line.decode("utf-8", "replace")
 
-    def _command(self, command):
-        """Send one command; return (code, [lines], {key: data-block})."""
+    def _command(self, command, max_len=4096):
+        """Send one command; return (code, [lines], {key: data-block}).
+
+        Central injection barrier: no CR/LF/NUL/control may ever reach
+        the wire, whatever the caller built the command from. max_len
+        is raised only by setconf_pairs() for multi-Bridge SETCONF,
+        whose values are individually validated before joining.
+        """
+        if (not isinstance(command, str) or len(command) > max_len
+                or any(ord(c) < 0x20 or ord(c) == 0x7f
+                       for c in command)):
+            raise TorError("comando de control inválido")
         self._sock.sendall((command + "\r\n").encode("utf-8"))
         lines, data = [], {}
         while True:
+            if len(lines) > _MAX_CONTROL_LINES:
+                raise TorError("respuesta de control demasiado larga")
             line = self._readline()
             if len(line) < 4 or not line[:3].isdigit():
                 raise TorError(f"respuesta de control inesperada: {line!r}")
@@ -223,6 +338,9 @@ class TorControl:
                     entry = self._readline()
                     if entry == ".":
                         break
+                    if len(block) >= _MAX_CONTROL_LINES:
+                        raise TorError(
+                            "bloque de control demasiado largo")
                     block.append(entry)
                 data[key] = block
                 lines.append(rest)
@@ -234,6 +352,8 @@ class TorControl:
                 raise TorError(f"respuesta de control inesperada: {line!r}")
 
     def getinfo(self, key):
+        if not isinstance(key, str) or not _GETINFO_KEY_RE.fullmatch(key):
+            raise TorError("clave GETINFO inválida")
         code, lines, data = self._command(f"GETINFO {key}")
         if code != 250:
             raise TorError(f"GETINFO {key} falló: {lines}")
@@ -245,6 +365,8 @@ class TorControl:
         return lines[0] if lines else ""
 
     def getconf(self, key):
+        if not _CONF_KEY_RE.fullmatch(key or ""):
+            raise TorError("clave GETCONF inválida")
         code, lines, _ = self._command(f"GETCONF {key}")
         if code != 250:
             raise TorError(f"GETCONF {key} falló: {lines}")
@@ -255,18 +377,77 @@ class TorControl:
                 return None
         return None
 
-    def setconf(self, **pairs):
-        args = " ".join(f"{k}={v}" for k, v in pairs.items())
-        code, lines, _ = self._command(f"SETCONF {args}")
+    def getconf_all(self, key):
+        """All values of a multi-valued option (Bridge, plugins).
+
+        getconf() returns only the first line, which for Bridge would
+        under-report the runtime set and could claim a mode is active
+        when only one of several lines is. Values are returned raw;
+        callers must not surface Bridge values (addresses) to GUI/logs.
+        """
+        if not _CONF_KEY_RE.fullmatch(key or ""):
+            raise TorError("clave GETCONF inválida")
+        code, lines, _ = self._command(f"GETCONF {key}")
         if code != 250:
-            raise TorError(f"SETCONF falló: {lines}")
+            raise TorError(f"GETCONF {key} falló")
+        values = []
+        for line in lines:
+            if line.startswith(key + "="):
+                value = line[len(key) + 1:]
+                if value:
+                    values.append(value)
+        return values
+
+    def setconf(self, **pairs):
+        self.setconf_pairs(list(pairs.items()))
+
+    def setconf_pairs(self, pairs):
+        """One SETCONF command from [(key, value), ...]; keys may repeat.
+
+        Repetition matters for Bridge: Tor resets a list option at its
+        first occurrence in a SETCONF command and appends the rest of
+        that same command, so N separate SETCONF Bridge=... commands
+        leave only the LAST line active. All bridge lines must travel
+        in ONE command. Keys allowlisted; values are either a single
+        bare token or a fully double-quoted string with no
+        quote/backslash inside, so no value can smuggle extra SETCONF
+        pairs or a second command. Tor's reply text is deliberately
+        not echoed: it can quote the rejected Bridge line (address).
+        """
+        if not pairs:
+            raise TorError("SETCONF vacío")
+        checked = []
+        for key, value in pairs:
+            if not isinstance(key, str) \
+                    or not _CONF_KEY_RE.fullmatch(key):
+                raise TorError("clave SETCONF inválida")
+            value = str(value)
+            quoted = (len(value) >= 2 and value.startswith('"')
+                      and value.endswith('"')
+                      and '"' not in value[1:-1]
+                      and "\\" not in value)
+            if not quoted and (not value or any(
+                    c.isspace() or ord(c) < 0x20 or c in '"\\'
+                    for c in value)):
+                raise TorError("valor SETCONF inválido")
+            checked.append((key, value))
+        args = " ".join(f"{k}={v}" for k, v in checked)
+        code, _lines, _ = self._command(f"SETCONF {args}",
+                                        max_len=16384)
+        if code != 250:
+            raise TorError(f"SETCONF rechazado por Tor (código {code})")
 
     def resetconf(self, *keys):
+        if not keys or any(not _CONF_KEY_RE.fullmatch(k or "")
+                           for k in keys):
+            raise TorError("clave RESETCONF inválida")
         code, lines, _ = self._command("RESETCONF " + " ".join(keys))
         if code != 250:
             raise TorError(f"RESETCONF falló: {lines}")
 
     def signal(self, name):
+        if not _SIGNAL_RE.fullmatch(name or ""):
+            raise TorError("señal inválida")
         code, lines, _ = self._command(f"SIGNAL {name}")
         if code != 250:
             raise TorError(f"SIGNAL {name} falló: {lines}")
@@ -283,23 +464,34 @@ def _control(control_factory=None):
 # ---------------------------------------------------------------------------
 
 def load_geoip(path):
-    """Parse Tor geoip file -> (starts, [(end, cc), ...]) sorted by start."""
-    starts, ranges = [], []
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split(",")
-            if len(parts) != 3:
-                continue
-            try:
-                start, end = int(parts[0]), int(parts[1])
-            except ValueError:
-                continue
-            starts.append(start)
-            ranges.append((end, parts[2].strip().upper()))
-    return starts, ranges
+    """Parse Tor geoip file -> (starts, [(end, cc), ...]) sorted by start.
+
+    Malformed rows (bad range, non-ISO country, absurd integers) are
+    skipped; file size and row count are capped.
+    """
+    entries = []
+    for line in _read_capped_text(path, _MAX_GEOIP_BYTES).splitlines():
+        if len(entries) >= 500000:
+            break
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(",")
+        if len(parts) != 3:
+            continue
+        cc = parts[2].strip().upper()
+        if not _CC_RE.fullmatch(cc):
+            continue
+        if not (parts[0].strip().isdigit() and parts[1].strip().isdigit()
+                and len(parts[0].strip()) <= 10
+                and len(parts[1].strip()) <= 10):
+            continue
+        start, end = int(parts[0]), int(parts[1])
+        if not 0 <= start <= end <= 0xFFFFFFFF:
+            continue
+        entries.append((start, end, cc))
+    entries.sort()
+    return [e[0] for e in entries], [(e[1], e[2]) for e in entries]
 
 
 def geoip_country(geoip, ip):
@@ -307,11 +499,14 @@ def geoip_country(geoip, ip):
     if geoip is None:
         return None
     starts, ranges = geoip
-    try:
-        octets = [int(part) for part in ip.split(".")]
-    except ValueError:
+    if not isinstance(ip, str):
         return None
-    if len(octets) != 4 or any(not 0 <= o <= 255 for o in octets):
+    parts = ip.split(".")
+    if len(parts) != 4 or any(not p.isdigit() or len(p) > 3
+                              for p in parts):
+        return None
+    octets = [int(p) for p in parts]
+    if any(o > 255 for o in octets):
         return None
     value = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) \
         | octets[3]
@@ -323,47 +518,62 @@ def geoip_country(geoip, ip):
 
 
 def _fingerprint_from_identity(identity_b64):
+    if not isinstance(identity_b64, str) or len(identity_b64) > 64:
+        return None
     padded = identity_b64 + "=" * (-len(identity_b64) % 4)
     try:
-        return base64.b64decode(padded).hex().upper()
+        raw = base64.b64decode(padded, validate=True)
     except (ValueError, base64.binascii.Error):
         return None
+    if len(raw) != 20:  # a relay identity is exactly 20 bytes
+        return None
+    return raw.hex().upper()
 
 
 def parse_consensus(text):
     """Parse microdesc consensus text -> list of relay dicts (no country)."""
     relays, current = [], None
+    if not isinstance(text, str):
+        return []
     for line in text.splitlines():
+        if len(relays) >= _MAX_RELAYS:
+            break
         if line.startswith("r "):
             fields = line.split()
             # r nickname identity digest date time ip orport dirport
             if len(fields) < 9:
                 current = None
                 continue
+            # Nickname/IP are relay-operator controlled: only keep the
+            # shapes Tor itself allows, never raw text for GUI/logs.
+            name = fields[1] if _RELAY_NAME_RE.fullmatch(fields[1]) \
+                else "?"
+            ip = fields[6] if geoip_country(
+                ([0], [(0xFFFFFFFF, "ZZ")]), fields[6]) else None
             current = {
-                "name": fields[1],
+                "name": name,
                 "fingerprint": _fingerprint_from_identity(fields[2]),
-                "ip": fields[6],
+                "ip": ip,
                 "flags": [],
                 "bandwidth": 0,
             }
             relays.append(current)
         elif current is not None and line.startswith("s "):
-            current["flags"] = line[2:].split()
+            current["flags"] = [f for f in line[2:].split()[:32]
+                                if _FLAG_RE.fullmatch(f)]
         elif current is not None and line.startswith("w "):
             for token in line[2:].split():
                 if token.startswith("Bandwidth="):
-                    try:
-                        current["bandwidth"] = int(token.split("=", 1)[1])
-                    except ValueError:
-                        pass
+                    raw_bw = token.split("=", 1)[1]
+                    if raw_bw.isdigit() and len(raw_bw) <= 12:
+                        current["bandwidth"] = min(int(raw_bw), 10 ** 9)
     return [r for r in relays if r["fingerprint"]]
 
 
 def parse_circuits(lines):
     """Parse GETINFO circuit-status lines -> circuit dicts."""
     circuits = []
-    for line in lines:
+    for line in list(lines)[:1000]:
         fields = line.split()
         if len(fields) < 2 or not fields[0].isdigit():
             continue
@@ -371,17 +581,22 @@ def parse_circuits(lines):
                    "purpose": None}
         for field in fields[2:]:
             if field.startswith("$"):
-                for hop in field.split(","):
+                for hop in field.split(",")[:32]:
                     hop = hop.strip()
                     if not hop.startswith("$"):
                         continue
                     fingerprint, _, nickname = hop[1:].partition("~")
+                    if not _FP_RE.fullmatch(fingerprint):
+                        continue
                     circuit["path"].append({
                         "fingerprint": fingerprint.upper(),
-                        "name": nickname or None,
+                        "name": nickname if _RELAY_NAME_RE.fullmatch(
+                            nickname) else None,
                     })
             elif field.startswith("PURPOSE="):
-                circuit["purpose"] = field.split("=", 1)[1]
+                purpose = field.split("=", 1)[1]
+                circuit["purpose"] = purpose if _FLAG_RE.fullmatch(
+                    purpose) else None
         circuits.append(circuit)
     return circuits
 
@@ -390,7 +605,7 @@ def _load_geoip_default(geoip_paths=GEOIP_PATHS):
     for path in geoip_paths:
         try:
             return load_geoip(path)
-        except OSError:
+        except (OSError, ValueError):
             continue
     return None
 
@@ -398,15 +613,47 @@ def _load_geoip_default(geoip_paths=GEOIP_PATHS):
 def _read_consensus(consensus_paths=CONSENSUS_PATHS):
     for path in consensus_paths:
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                return fh.read(), path
-        except OSError:
+            return _read_capped_text(path, _MAX_CONSENSUS_BYTES), path
+        except (OSError, ValueError):
             continue
     return None, None
 
 
+_INDEX_CACHE = {}
+
+
+def _paths_stamp(paths):
+    stamp = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            stamp.append((path, st.st_mtime_ns, st.st_size))
+        except OSError:
+            stamp.append((path, None, None))
+    return tuple(stamp)
+
+
 def _relay_index(consensus_paths=CONSENSUS_PATHS, geoip_paths=GEOIP_PATHS):
-    """fingerprint -> relay dict with country; ({}, error) if no consensus."""
+    """fingerprint -> relay dict with country; ({}, error) if no consensus.
+
+    Cached on (path, mtime, size) of consensus+geoip: the GUI polls
+    location/circuits every 5 s and re-parsing both files each time
+    burned CPU for identical data. Tor rewrites the consensus on
+    update, which changes the stamp and invalidates the cache.
+    """
+    key = (_paths_stamp(consensus_paths), _paths_stamp(geoip_paths))
+    cached = _INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    result = _relay_index_uncached(consensus_paths, geoip_paths)
+    if result[1] is None:  # only cache successes; retry after bootstrap
+        _INDEX_CACHE.clear()
+        _INDEX_CACHE[key] = result
+    return result
+
+
+def _relay_index_uncached(consensus_paths=CONSENSUS_PATHS,
+                          geoip_paths=GEOIP_PATHS):
     text, path = _read_consensus(consensus_paths)
     if text is None:
         return {}, ("no hay consenso de Tor en disco todavía "
@@ -429,26 +676,23 @@ def _relay_index(consensus_paths=CONSENSUS_PATHS, geoip_paths=GEOIP_PATHS):
 
 def read_rotation(conf_path=ROTATION_CONF):
     try:
-        with open(conf_path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line.startswith("ROTATION_MINUTES="):
-                    return max(0, min(1440, int(line.split("=", 1)[1])))
+        for line in _read_capped_text(conf_path, 65536).splitlines():
+            match = re.fullmatch(r"ROTATION_MINUTES=(\d{1,4})",
+                                 line.strip())
+            if match:
+                return max(0, min(1440, int(match.group(1))))
     except (OSError, ValueError):
         pass
     return 0
 
 
 def _write_rotation(minutes, conf_path=ROTATION_CONF):
-    directory = os.path.dirname(conf_path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    tmp = conf_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write("# Marock Tor circuit rotation; 0 = disabled (default).\n")
-        fh.write(f"ROTATION_MINUTES={minutes}\n")
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, conf_path)
+    # minutes is validated int by caller; atomic symlink-safe write.
+    _atomic_write(
+        conf_path,
+        ("# Marock Tor circuit rotation; 0 = disabled (default).\n"
+         f"ROTATION_MINUTES={int(minutes)}\n").encode(),
+        mode=0o644)
 
 
 # ---------------------------------------------------------------------------
@@ -462,9 +706,13 @@ def status(control_factory=None, consensus_paths=CONSENSUS_PATHS,
             version = ctl.getinfo("version")
             bootstrap_raw = ctl.getinfo("status/bootstrap-phase")
             circuit_lines = ctl.getinfo("circuit-status")
-            prefs = {key: ctl.getconf(key) for key in
-                     ("ExitNodes", "EntryNodes", "ExcludeNodes",
-                      "StrictNodes", "MaxCircuitDirtiness")}
+            prefs = {}
+            for key in ("ExitNodes", "EntryNodes", "ExcludeNodes",
+                        "StrictNodes", "MaxCircuitDirtiness"):
+                try:
+                    prefs[key] = ctl.getconf(key)
+                except TorError:
+                    prefs[key] = None
     except TorError as exc:
         return _err(exc)
     if isinstance(circuit_lines, str):
@@ -485,11 +733,13 @@ def status(control_factory=None, consensus_paths=CONSENSUS_PATHS,
     match = re.search(r"PROGRESS=(\d+)", str(bootstrap_raw))
     if match:
         progress = int(match.group(1))
+    prefs = {k: (_sanitize_text(v, 256) if v is not None else None)
+             for k, v in prefs.items()}
     return _ok({
         "running": True,
-        "version": version,
+        "version": _sanitize_text(version, 64),
         "bootstrap_percent": progress,
-        "bootstrap": str(bootstrap_raw),
+        "bootstrap": _sanitize_text(bootstrap_raw, 256),
         "circuit_count": len(circuits_list),
         "built_circuits": sum(1 for c in circuits_list
                               if c["status"] == "BUILT"),
@@ -527,13 +777,17 @@ def circuits(control_factory=None, consensus_paths=CONSENSUS_PATHS,
 
 def relays(limit=300, country=None, consensus_paths=CONSENSUS_PATHS,
            geoip_paths=GEOIP_PATHS):
+    if isinstance(limit, bool) or isinstance(limit, float):
+        return _err("limit debe ser un entero")
+    if isinstance(limit, bool):
+        return _err("limit debe ser un entero")
     try:
         limit = int(limit)
     except (TypeError, ValueError):
         return _err("limit debe ser un entero")
     limit = max(1, min(2000, limit))
     if country is not None:
-        if not isinstance(country, str) or not _CC_RE.match(country):
+        if not isinstance(country, str) or not _CC_RE.fullmatch(country):
             return _err("country debe ser un código ISO de 2 letras")
         country = country.upper()
     index, error = _relay_index(consensus_paths, geoip_paths)
@@ -602,7 +856,7 @@ def set_rotation(minutes, control_factory=None, runner=None,
 
 
 def _valid_cc(cc):
-    return isinstance(cc, str) and bool(_CC_RE.match(cc))
+    return isinstance(cc, str) and bool(_CC_RE.fullmatch(cc))
 
 
 def _set_country_pref(key, cc, control_factory):
@@ -642,7 +896,10 @@ def exclude_country(cc, control_factory=None):
     try:
         with _control(control_factory) as ctl:
             current = ctl.getconf("ExcludeNodes") or ""
-            entries = [e.strip() for e in current.split(",") if e.strip()]
+            # GETCONF content is not trusted input for the next SETCONF:
+            # keep only well-formed node tokens, cap the list.
+            entries = [e.strip() for e in current.split(",")
+                       if _NODE_TOKEN_RE.fullmatch(e.strip())][:100]
             token = "{" + cc + "}"
             if token not in entries:
                 entries.append(token)
@@ -680,7 +937,8 @@ def restart(runner=None):
 # ---------------------------------------------------------------------------
 
 def _valid_fingerprint(fingerprint):
-    return isinstance(fingerprint, str) and bool(_FP_RE.match(fingerprint))
+    return isinstance(fingerprint, str) and bool(
+        _FP_RE.fullmatch(fingerprint))
 
 
 def _set_relay_pref(key, fingerprint, control_factory,
@@ -756,6 +1014,8 @@ def random_relay(role="exit", control_factory=None,
         if not pool:
             return _err("no hay relays de salida elegibles en el consenso")
         chosen["exit"] = chooser(pool)
+        if not _valid_fingerprint(chosen["exit"].get("fingerprint")):
+            return _err("relay elegido con fingerprint inválido")
         prefs["ExitNodes"] = "$" + chosen["exit"]["fingerprint"]
     if role in ("entry", "both"):
         pool = _eligible_relays(index, "entry")
@@ -765,6 +1025,8 @@ def random_relay(role="exit", control_factory=None,
         if not pool:
             return _err("no hay relays guard elegibles en el consenso")
         chosen["entry"] = chooser(pool)
+        if not _valid_fingerprint(chosen["entry"].get("fingerprint")):
+            return _err("relay elegido con fingerprint inválido")
         prefs["EntryNodes"] = "$" + chosen["entry"]["fingerprint"]
     prefs["StrictNodes"] = "1"
     try:
@@ -789,6 +1051,9 @@ def location(control_factory=None, consensus_paths=CONSENSUS_PATHS,
              if c["status"] == "BUILT" and c["path"]]
     general = [c for c in built if c.get("purpose") in (None, "GENERAL")]
     pool = general or built
+    full = [c for c in pool if len(c["path"]) >= 3]
+    if full:
+        pool = full
     if not pool:
         return _err("aún no hay un circuito Tor construido; "
                     "espera al bootstrap")
@@ -805,110 +1070,362 @@ def location(control_factory=None, consensus_paths=CONSENSUS_PATHS,
     })
 
 
+# Characters a bridge value may contain. No quote/backslash/control, so
+# the quoted SETCONF in set_bridges() cannot be broken out of; brackets
+# and %?&~; cover [IPv6]:port and snowflake/meek URL arguments.
+_BRIDGE_VALUE_RE = re.compile(r"[A-Za-z0-9 .:=/@+_,\-\[\]%?&~;]+")
+_BRIDGE_HOST_RE = re.compile(
+    r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
+_BRIDGE_ARG_KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+# Arguments each transport cannot work without. A line missing them is
+# not a usable bridge; counting it as "configured" would let the GUI
+# promise anti-ISP cover Tor can never establish.
+_BRIDGE_REQUIRED_ARGS = {
+    "obfs4": ("cert",),
+    "snowflake": ("url",),
+    "meek": ("url",),
+}
+_MAX_BRIDGE_LINES_APPLIED = 16
+
+
+def _bridge_mode_of_value(value):
+    """Mode for a Bridge value's transport token, or None."""
+    if not isinstance(value, str):
+        return None
+    parts = value.split()
+    if not parts:
+        return None
+    token = parts[0].lower()
+    for mode, tokens in _BRIDGE_TOKENS.items():
+        if token in tokens:
+            return mode
+    return None
+
+
+def _valid_bridge_address(address):
+    """host:port with a real port; [IPv6]:port, hostname or IPv4."""
+    if address.startswith("["):
+        host, sep, port = address[1:].partition("]:")
+        if not sep or ":" not in host:
+            return False
+    else:
+        host, sep, port = address.rpartition(":")
+        if not sep or not _BRIDGE_HOST_RE.fullmatch(host):
+            return False
+        if all(part.isdigit() for part in host.split(".")):
+            octets = host.split(".")
+            if len(octets) != 4 or any(int(o) > 255 for o in octets):
+                return False
+    return port.isdigit() and 1 <= int(port) <= 65535
+
+
+def _valid_bridge_value(mode, value):
+    """Structural check of one Bridge value for `mode`.
+
+    Shape: <transport> <host:port> [40-hex fingerprint] [key=value...]
+    with the transport's required arguments present, no duplicate
+    argument keys, and no character that could break the quoted
+    SETCONF. This validates form only; whether the bridge answers is
+    Tor's bootstrap to prove, never assumed here.
+    """
+    if (not isinstance(value, str) or not 0 < len(value) <= 1024
+            or not _BRIDGE_VALUE_RE.fullmatch(value)):
+        return False
+    parts = value.split()
+    if len(parts) < 2 or _bridge_mode_of_value(value) != mode:
+        return False
+    if not _valid_bridge_address(parts[1]):
+        return False
+    args = {}
+    for part in parts[2:]:
+        if "=" not in part:
+            # Only a bare fingerprint may appear without '='.
+            if not _FP_RE.fullmatch(part):
+                return False
+            continue
+        key, _, arg_value = part.partition("=")
+        if (not _BRIDGE_ARG_KEY_RE.fullmatch(key) or not arg_value
+                or key in args):
+            return False
+        args[key] = arg_value
+    if any(required not in args
+           for required in _BRIDGE_REQUIRED_ARGS[mode]):
+        return False
+    if mode == "meek" and not ({"front", "fronts"} & args.keys()):
+        return False
+    return True
+
+
 def _torrc_bridge_lines(torrc_paths=TORRC_PATHS):
-    """Bridge lines already present in torrc files: {mode: [lines]}.
-    Never invents bridge addresses; only reads what Tails/Greeter wrote."""
+    """Usable Bridge lines already in torrc files: {mode: [lines]}.
+    Never invents bridge addresses; only reads what Tails/Greeter wrote.
+    Structurally broken lines are dropped, not counted as configured."""
     found = {mode: [] for mode in _BRIDGE_TOKENS}
     paths = list(torrc_paths)
     for base in list(paths):
         directory = os.path.join(os.path.dirname(base), "torrc.d")
         try:
             paths += [os.path.join(directory, name)
-                      for name in sorted(os.listdir(directory))
+                      for name in sorted(os.listdir(directory))[:64]
                       if name.endswith(".conf")]
         except OSError:
             pass
-    for path in paths:
+    for path in paths[:128]:
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                lines = fh.read().splitlines()
-        except OSError:
+            lines = _read_capped_text(
+                path, _MAX_TORRC_BYTES).splitlines()
+        except (OSError, ValueError):
             continue
         for line in lines:
             stripped = line.strip()
             if not stripped.lower().startswith("bridge "):
                 continue
             value = stripped[7:].strip()
-            token = value.split()[0].lower() if value.split() else ""
-            for mode, tokens in _BRIDGE_TOKENS.items():
-                if token in tokens and re.fullmatch(
-                        r"[A-Za-z0-9 .:=/@+_-]+", value):
-                    found[mode].append(value)
+            mode = _bridge_mode_of_value(value)
+            if (mode is not None and len(found[mode]) < 32
+                    and value not in found[mode]
+                    and _valid_bridge_value(mode, value)):
+                found[mode].append(value)
     return found
 
 
+def _plugin_transports(ctl):
+    """Transports with a ClientTransportPlugin, or None if unreadable.
+
+    A Bridge line without its plugin binary configured can never
+    connect; that must surface before claiming anti-ISP cover.
+    """
+    try:
+        values = ctl.getconf_all("ClientTransportPlugin")
+    except TorError:
+        return None
+    known = ("obfs4", "snowflake", "meek_lite", "meek", "webtunnel")
+    transports = []
+    for value in values:
+        for token in re.split(r"[\s,]+", value):
+            if token in known and token not in transports:
+                transports.append(token)
+    return transports
+
+
+def _runtime_bridge_state(ctl):
+    """(use_bridges_bool_or_None, [runtime Bridge values]).
+
+    Values stay inside this module: addresses are never reported.
+    """
+    use_raw = ctl.getconf("UseBridges")
+    use = None
+    if use_raw is not None:
+        use = str(use_raw).strip().lower() in ("1", "true", "yes")
+    return use, ctl.getconf_all("Bridge")
+
+
 def isp_status(control_factory=None, torrc_paths=TORRC_PATHS):
-    """ISP-protection state: bridges in use, transport, bootstrap, and
-    which bridge modes are already configured in torrc (if any)."""
+    """ISP-protection state, read back from Tor's runtime config.
+
+    Truthfulness rules: "bridges_in_use" requires UseBridges on AND
+    runtime Bridge lines present AND their transport plugin configured
+    (when plugin state is readable). UseBridges=1 alone -- the old
+    check -- can mean Tor is trying to use bridges that do not exist,
+    which is neither disguised nor connected. "transports" reports the
+    ACTIVE modes (what the GUI prints next to "bridges ACTIVOS");
+    plugin availability is separate in "transports_available".
+    Bridge addresses are never included, only modes and counts.
+    """
+    warnings = []
     try:
         with _control(control_factory) as ctl:
-            use_bridges = ctl.getconf("UseBridges")
-            transport_plugin = ctl.getconf("ClientTransportPlugin")
-            bootstrap_raw = ctl.getinfo("status/bootstrap-phase")
-    except TorError as exc:
-        return _err(exc)
+            try:
+                use_bridges, runtime_lines = _runtime_bridge_state(ctl)
+            except TorError:
+                return _err("no se pudo leer el estado de bridges de "
+                            "Tor; no se asume protección anti-ISP")
+            plugins = _plugin_transports(ctl)
+            try:
+                bootstrap_raw = ctl.getinfo("status/bootstrap-phase")
+            except TorError:
+                bootstrap_raw = ""
+    except TorError:
+        return _err("no se pudo conectar con Tor para leer el estado "
+                    "anti-ISP; no se asume protección")
     configured = _torrc_bridge_lines(torrc_paths)
     progress = None
     match = re.search(r"PROGRESS=(\d+)", str(bootstrap_raw))
     if match:
-        progress = int(match.group(1))
-    transports = []
-    if transport_plugin:
-        transports = [t for t in re.split(r"[\s,]+", transport_plugin)
-                      if t in ("obfs4", "snowflake", "meek_lite", "meek",
-                               "webtunnel")]
+        progress = min(100, int(match.group(1)))
+    runtime_modes = []
+    for value in runtime_lines:
+        mode = _bridge_mode_of_value(value)
+        if mode is not None and mode not in runtime_modes:
+            runtime_modes.append(mode)
+    plugin_missing = []
+    if plugins is not None:
+        for mode in runtime_modes:
+            if not any(token in plugins
+                       for token in _BRIDGE_TOKENS[mode]):
+                plugin_missing.append(mode)
+    bridges_in_use = bool(use_bridges and runtime_lines
+                          and not plugin_missing)
+    if use_bridges and not runtime_lines:
+        warnings.append(
+            "UseBridges está activado pero Tor no tiene ningún bridge "
+            "en su configuración: no hay disfraz anti-ISP y Tor puede "
+            "no conectar; configúralos en la pantalla de bienvenida")
+    if plugin_missing:
+        warnings.append(
+            "falta el plugin de transporte para "
+            + ", ".join(plugin_missing)
+            + ": esos bridges no pueden conectar")
+    if bridges_in_use and progress is not None and progress < 100:
+        warnings.append(
+            f"bridges configurados pero Tor aún va al {progress}% de "
+            "bootstrap: la conexión por bridges no está confirmada")
     return _ok({
-        "bridges_in_use": str(use_bridges).strip() in ("1", "true", "yes"),
-        "use_bridges_raw": use_bridges,
-        "transports": transports,
+        "bridges_in_use": bridges_in_use,
+        "use_bridges": use_bridges,
+        "active_bridge_modes": runtime_modes if bridges_in_use else [],
+        "runtime_bridge_modes": runtime_modes,
+        "runtime_bridge_lines": len(runtime_lines),
+        "transports": runtime_modes if bridges_in_use else [],
+        "transports_available": plugins,
         "bootstrap_percent": progress,
+        "bootstrap_complete": progress == 100,
         "configured_bridge_modes": [m for m, lines in configured.items()
                                     if lines],
+        "configured_bridge_lines": {m: len(lines)
+                                    for m, lines in configured.items()
+                                    if lines},
+        "warnings": warnings,
+        "persistent": False,
         "note": "sin bridges tu ISP ve que usas Tor (no qué haces); "
                 "con bridges el tráfico Tor se disfraza, sin garantía "
-                "absoluta. VPN-sobre-Tor no se ofrece: suele dañar el "
-                "anonimato",
+                "absoluta. El cambio es solo de esta sesión: al "
+                "reiniciar manda la pantalla de bienvenida. "
+                "VPN-sobre-Tor no se ofrece: suele dañar el anonimato",
     })
 
 
+def _restore_bridge_state(ctl, prior_use, prior_lines):
+    """Best-effort rollback to the captured runtime bridge state."""
+    use_value = "1" if prior_use else "0"
+    restorable = [value for value in prior_lines
+                  if _valid_bridge_value(
+                      _bridge_mode_of_value(value) or "", value)]
+    if restorable and len(restorable) == len(prior_lines):
+        pairs = [("Bridge", '"' + value + '"')
+                 for value in restorable]
+        pairs.append(("UseBridges", use_value))
+        ctl.setconf_pairs(pairs)
+    else:
+        # No (restorable) prior lines: reset Bridge to its torrc
+        # default and restore UseBridges. With UseBridges off the
+        # torrc lines stay inactive, matching the prior state.
+        ctl.resetconf("Bridge")
+        ctl.setconf(UseBridges=use_value)
+
+
 def set_bridges(mode, control_factory=None, torrc_paths=TORRC_PATHS):
-    """Toggle bridges. Only activates transports whose Bridge lines are
-    ALREADY in torrc (configured via Tails Welcome Screen); never
-    invents bridge addresses."""
-    if mode not in BRIDGE_MODES:
+    """Toggle bridges for THIS SESSION (runtime config only).
+
+    Only activates transports whose Bridge lines are ALREADY in torrc
+    (configured via Tails Welcome Screen); never invents addresses and
+    never returns them. All lines go in ONE SETCONF command (separate
+    commands would leave only the last line active), the result is
+    read back and verified, and any failure rolls back to the prior
+    runtime state instead of leaving a half-applied mix or claiming
+    success. torrc is not rewritten: reboot returns to the Welcome
+    Screen choice.
+    """
+    if not isinstance(mode, str) or mode not in BRIDGE_MODES:
         return _err("mode debe ser off, obfs4, snowflake o meek")
     if mode == "off":
         try:
             with _control(control_factory) as ctl:
-                ctl.setconf(UseBridges="0")
-        except TorError as exc:
-            return _err(exc)
-        return _ok({"bridges": "off",
-                    "note": "tu ISP puede ver que usas Tor"})
+                prior_use, prior_lines = _runtime_bridge_state(ctl)
+                try:
+                    ctl.setconf(UseBridges="0")
+                    use_now, _ = _runtime_bridge_state(ctl)
+                    if use_now:
+                        raise TorError("verificación falló")
+                except TorError:
+                    try:
+                        _restore_bridge_state(ctl, prior_use,
+                                              prior_lines)
+                    except TorError:
+                        return _err(
+                            "no se pudo desactivar bridges ni restaurar "
+                            "el estado anterior; revisa el estado "
+                            "anti-ISP antes de confiar en él")
+                    return _err("no se pudo desactivar bridges; se "
+                                "restauró el estado anterior")
+        except TorError:
+            return _err("no se pudo conectar con Tor para desactivar "
+                        "bridges")
+        return _ok({
+            "bridges": "off", "verified": True, "persistent": False,
+            "note": "bridges desactivados en esta sesión: tu ISP "
+                    "puede ver que usas Tor (no qué haces). Al "
+                    "reiniciar manda la pantalla de bienvenida"})
     lines = _torrc_bridge_lines(torrc_paths).get(mode, [])
     if not lines:
         return _err(
-            f"no hay bridges {mode} configurados en torrc; configúralos "
-            "primero en la pantalla de bienvenida de Tails/Marock "
-            "(Welcome Screen > conexión Tor > bridges). Marock no "
-            "inventa direcciones de bridges")
+            f"no hay bridges {mode} utilizables configurados en "
+            "torrc; configúralos primero en la pantalla de bienvenida "
+            "de Tails/Marock (Welcome Screen > conexión Tor > "
+            "bridges). Marock no inventa direcciones de bridges ni "
+            "acepta líneas pegadas de sitios aleatorios")
+    applied = lines[:_MAX_BRIDGE_LINES_APPLIED]
     try:
         with _control(control_factory) as ctl:
-            # Bridge is multi-valued: one SETCONF per line, quoted.
-            for line in lines:
-                ctl.setconf(Bridge='"' + line + '"')
-            ctl.setconf(UseBridges="1")
-    except TorError as exc:
-        return _err(exc)
-    return _ok({"bridges": mode, "bridge_lines": len(lines),
-                "note": "bridges activados; el ISP ve tráfico "
-                        "disfrazado, sin garantía absoluta"})
-
-
+            plugins = _plugin_transports(ctl)
+            if plugins is not None and not any(
+                    token in plugins for token in _BRIDGE_TOKENS[mode]):
+                return _err(
+                    f"el plugin de transporte {mode} no está "
+                    "configurado en Tor; actívalo desde la pantalla "
+                    "de bienvenida. No se cambió nada")
+            prior_use, prior_lines = _runtime_bridge_state(ctl)
+            pairs = [("Bridge", '"' + line + '"') for line in applied]
+            pairs.append(("UseBridges", "1"))
+            try:
+                ctl.setconf_pairs(pairs)
+                use_now, runtime_lines = _runtime_bridge_state(ctl)
+                modes_now = {_bridge_mode_of_value(v)
+                             for v in runtime_lines}
+                if (not use_now or len(runtime_lines) != len(applied)
+                        or modes_now != {mode}):
+                    raise TorError("verificación falló")
+            except TorError:
+                try:
+                    _restore_bridge_state(ctl, prior_use, prior_lines)
+                except TorError:
+                    return _err(
+                        f"no se pudieron activar bridges {mode} ni "
+                        "restaurar el estado anterior; revisa el "
+                        "estado anti-ISP antes de confiar en él")
+                return _err(
+                    f"no se pudieron activar bridges {mode}; se "
+                    "restauró el estado anterior y no se asume "
+                    "protección anti-ISP")
+    except TorError:
+        return _err("no se pudo conectar con Tor para cambiar bridges")
+    note = ("bridges activados y verificados en esta sesión; el ISP "
+            "ve tráfico disfrazado, sin garantía absoluta. Espera a "
+            "que el bootstrap llegue al 100% para darlo por "
+            "conectado. Al reiniciar manda la pantalla de bienvenida")
+    if len(lines) > len(applied):
+        note += (f". Se aplicaron {len(applied)} de {len(lines)} "
+                 "líneas configuradas")
+    return _ok({"bridges": mode, "bridge_lines": len(applied),
+                "bridge_lines_configured": len(lines),
+                "verified": True, "persistent": False, "note": note})
 
 def handle(action, params=None):
     """Daemon dispatch: tor_* actions -> functions above."""
-    params = params or {}
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return _err("parámetros inválidos")
     table = {
         "tor_status": lambda: status(),
         "tor_circuits": lambda: circuits(),
@@ -934,7 +1451,7 @@ def handle(action, params=None):
         "tor_isp_status": lambda: isp_status(),
         "tor_set_bridges": lambda: set_bridges(params.get("mode")),
     }
-    fn = table.get(action)
+    fn = table.get(action) if isinstance(action, str) else None
     if fn is None:
         return _err(f"acción Tor desconocida: {action}")
     return fn()

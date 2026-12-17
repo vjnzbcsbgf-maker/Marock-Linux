@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # verify-release.sh — verify an ISO against SHA256SUMS + release-metadata.json
 # exactly as a user would, plus GPG signatures when present.
 # Agent 29 (Release Engineer). Exit 0 only if every present check passes;

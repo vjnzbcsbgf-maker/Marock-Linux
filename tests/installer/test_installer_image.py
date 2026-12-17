@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Tests for the v0.2.0 installer image build + wizard contract.
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+"""Tests for the installer image build + wizard contract.
 
 Host-side only: GPT layout of a built image (if present), grub.cfg default
 = Marock Normal, wizard dry-run + strength gate via stdin, secure-unlock
@@ -18,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WIZARD = ROOT / "build/installer/initramfs-overlay/usr/bin/marock-wizard"
 UNLOCK = ROOT / "build/installer/initramfs-overlay/usr/bin/marock-secure-unlock"
 BUILD = ROOT / "build/scripts/make-installer-image.sh"
-IMG = ROOT / "build/out/marock-linux-0.2.0-experimental-installer-amd64.img"
+IMG = ROOT / "build/out/marock-linux-0.3.0-experimental-installer-amd64.img"
 
 
 def run(cmd, env=None, inp=None, timeout=60):
@@ -62,6 +64,161 @@ class TestWizard(unittest.TestCase):
             r = run(["sh", str(UNLOCK)],
                     env={"PATH": td + ":" + os.environ["PATH"]}, timeout=30)
             self.assertNotEqual(r.returncode, 0)
+
+
+class TestWizardRedTeam(unittest.TestCase):
+    """Wrong-disk / interruption / symlink / injection regressions.
+
+    Behavioural tests source the wizard with MAROCK_WIZARD_SOURCE_ONLY
+    (honoured only off a real setup boot) and exercise its guards;
+    destructive-path invariants that need real block devices are
+    pinned as source contracts.
+    """
+
+    def source_run(self, script, inp=None, timeout=30):
+        return run(
+            ["sh", "-c", '. "$1"; ' + script, "sh", str(WIZARD)],
+            env={"MAROCK_WIZARD_SOURCE_ONLY": "1",
+                 "MAROCK_WIZARD_INPUT": "stdin"},
+            inp=inp, timeout=timeout)
+
+    def test_source_only_defines_functions_without_running_main(self):
+        r = self.source_run("command -v find_installer >/dev/null && echo ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ok", r.stdout)
+        self.assertNotIn("MAROCK LINUX", r.stdout)
+
+    def test_ask_answer_is_never_executed(self):
+        with tempfile.TemporaryDirectory() as td:
+            pwn = Path(td) / "pwned"
+            payload = f"$(touch {pwn})`touch {pwn}`;touch {pwn}"
+            r = self.source_run(
+                'ask "x: " confirm; printf "%s" "$confirm"',
+                inp=payload + "\n")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(payload, r.stdout)
+            self.assertFalse(pwn.exists())
+
+    def test_ask_eof_fails_closed_instead_of_looping(self):
+        with tempfile.TemporaryDirectory() as td:
+            for name in ("sleep", "poweroff", "halt"):
+                p = Path(td) / name
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+            r = self.source_run(
+                f'PATH="{td}:$PATH"; ask "x: " confirm; echo SHOULD_NOT_REACH',
+                inp="", timeout=20)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("SHOULD_NOT_REACH", r.stdout)
+
+    def test_parent_disk_and_partition_dev(self):
+        r = self.source_run(
+            "parent_disk /dev/sda2; parent_disk /dev/nvme0n1p2; "
+            "parent_disk /dev/mmcblk0p2; parent_disk /dev/vdb10; "
+            "partition_dev /dev/sda 3; partition_dev /dev/nvme0n1 4; "
+            "parent_disk /dev/loop0p1 && echo BAD-LOOP; "
+            "parent_disk /dev/dm-0 && echo BAD-DM; "
+            "parent_disk /dev/sda && echo BAD-WHOLE; echo done")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for line in ("/dev/sda", "/dev/nvme0n1", "/dev/mmcblk0",
+                     "/dev/vdb", "/dev/sda3", "/dev/nvme0n1p4", "done"):
+            self.assertIn(line, r.stdout)
+        self.assertNotIn("BAD-", r.stdout)
+
+    def test_numeric_and_uuid_injection_guards(self):
+        r = self.source_run(
+            "is_uint 2048 && echo uint-ok; "
+            "is_uint 99999999999999999999 || echo uint-overflow-rejected; "
+            "is_uint '2048;rm' || echo uint-injection-rejected; "
+            "is_uint '' || echo uint-empty-rejected; "
+            "valid_uuid 123e4567-e89b-12d3-a456-426614174000 && echo uuid-ok; "
+            "valid_uuid 'x/y&z;rm -rf' || echo uuid-injection-rejected; "
+            "valid_uuid '123e4567-e89b-12d3-a456-42661417400' "
+            "|| echo uuid-short-rejected")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for needle in ("uint-ok", "uint-overflow-rejected",
+                       "uint-injection-rejected", "uint-empty-rejected",
+                       "uuid-ok", "uuid-injection-rejected",
+                       "uuid-short-rejected"):
+            self.assertIn(needle, r.stdout)
+
+    def test_symlink_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            target = td / "target"
+            target.mkdir()
+            link = td / "link"
+            link.symlink_to(target, target_is_directory=True)
+            secret_link = td / "secret-link"
+            secret_link.symlink_to(td / "victim")
+            src = td / "src.bin"
+            src.write_bytes(b"x" * 100)
+            src_link = td / "src-link"
+            src_link.symlink_to(src)
+            script = (
+                f'private_dir "{link}" && echo BAD-DIR-LINK; '
+                f'printf secret | write_secret_file "{secret_link}" '
+                "&& echo BAD-SECRET-LINK; "
+                f'copy_verified "{src_link}" "{td}/out1" 1 '
+                "&& echo BAD-COPY-LINK; "
+                f'copy_verified "{src}" "{td}/out2" 0 '
+                "&& echo BAD-COPY-OVERSIZE; "
+                f'copy_verified "{src}" "{td}/out3" 1 && echo copy-ok; '
+                f'printf secret | write_secret_file "{td}/s1" '
+                "&& echo secret-ok; "
+                f'printf again | write_secret_file "{td}/s1" '
+                "&& echo BAD-SECRET-EXISTS; echo done")
+            r = self.source_run(script)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("BAD-", r.stdout)
+            self.assertIn("copy-ok", r.stdout)
+            self.assertIn("secret-ok", r.stdout)
+            self.assertFalse((td / "victim").exists())
+            self.assertEqual((td / "s1").stat().st_mode & 0o777, 0o600)
+
+    def test_strength_rejects_printed_example(self):
+        r = self.source_run(
+            "check_strength 'rio-taza-orbita-47-limon' && echo BAD-EXAMPLE; "
+            "check_strength 'correct horse battery staple 9' "
+            "&& echo strong-ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("BAD-", r.stdout)
+        self.assertIn("strong-ok", r.stdout)
+
+    def test_destructive_source_contract(self):
+        src = WIZARD.read_text()
+        # No global label resolution for destructive targets: devices
+        # are derived from the one validated disk.
+        self.assertNotIn("blkid -t PARTLABEL", src)
+        self.assertNotIn("blkid -L", src)
+        self.assertIn('partition_dev "${disk}" 3', src)
+        self.assertIn("mas de una particion MAROCKLIVE", src)
+        self.assertIn("MAROCK-ESP", src)
+        self.assertIn("MAROCK-LIVE", src)
+        # No eval, no password on argv, no test hooks on setup boot.
+        self.assertNotIn("eval ", src)
+        self.assertNotIn("pass:${boot_pass}", src)
+        self.assertIn("marock.mode=setup", src)
+        self.assertIn("TEST_MODE", src)
+        # Interruption cannot drop back into init.
+        self.assertIn("trap '' INT QUIT TSTP HUP TERM", src)
+        self.assertIn("poweroff_forever", src)
+        # Identity re-checked after CREATE, before partitioning.
+        self.assertLess(src.index("revalidate_installer\n"),
+                        src.index('provision_partitions "${disk}"'))
+        # Every luksFormat target verified immediately beforehand.
+        self.assertGreaterEqual(src.count("verify_new_partition"), 6)
+        self.assertIn("cryptsetup isLuks", src)
+        # Keycpio copy of the SYSTEM keyfile is shredded too.
+        self.assertIn("keycpio/marock/system.keyfile", src)
+        self.assertIn("cleanup_secrets", src)
+        # ESP update failure is fatal, never a silent SETUP COMPLETE.
+        self.assertIn("_cfg_updated", src)
+        self.assertLess(src.index("_cfg_updated"),
+                        src.rindex("SETUP COMPLETE"))
+        # Partial-state honesty.
+        self.assertIn("PHASE=partitioning", src)
+        self.assertIn("reflashea", src)
 
 
 class TestImageLayout(unittest.TestCase):

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Unit]
 Description=Marock Anti-Stingray guard (rogue Wi-Fi / evil-twin monitor)
 After=NetworkManager.service marock-agentd.service
@@ -10,7 +12,7 @@ Restart=on-failure
 RestartSec=5
 # Root by design: reads nmcli/ARP state, writes alerts, may disconnect
 # Wi-Fi on a confirmed evil-twin join (configurable, default on).
-NoNewPrivileges=no
+NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID
 ProtectHome=yes
 PrivateTmp=yes
@@ -21,9 +23,33 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+ProtectSystem=strict
 ReadWritePaths=/etc/marock /run/marock
 StandardOutput=journal
 StandardError=journal
+
+# Seccomp + device/IP confinement: nmcli/iw/ip over netlink+D-Bus,
+# notify-send over the session bus; no IP sockets originated, no
+# devices, no module loading (cellular kill goes via the daemon).
+# @privileged is NOT subtracted: runuser needs setuid/setgroups to
+# drop to amnesia for the notification. /proc/net/arp and
+# /proc/cmdline stay readable under ProtectProc=invisible.
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0077
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateMounts=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @clock @cpu-emulation @debug @obsolete @raw-io @reboot @swap io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

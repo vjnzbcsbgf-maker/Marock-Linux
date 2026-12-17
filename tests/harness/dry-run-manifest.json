@@ -45,6 +45,9 @@
     },
     "boot/uefi/make-stage0.sh": {
       "skip": "needs --uki/--cert arguments; owner to add argv with {tmp}"
+    },
+    "encryption/tpm2/marock-tpm2-enroll.sh": {
+      "skip": "needs --target LUKS2 device + --recovery-key-file + TPM2 hardware; fail-closed by design, owner to add argv"
     }
   }
 }

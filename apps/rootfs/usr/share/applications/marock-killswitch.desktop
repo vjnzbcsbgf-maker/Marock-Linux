@@ -1,10 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Killswitch
+Name[en]=Marock Killswitch
+GenericName=Corte de red de emergencia
 Comment=Corte de red opcional si Tor cae (nftables + rfkill)
+Comment[en]=Optional network cut-off if Tor drops (nftables + rfkill)
 Exec=marock-killswitch
-Icon=security-high
+Icon=marock-killswitch
 Terminal=false
-Categories=System;Security;Network;
-Keywords=killswitch;tor;firewall;panic;red;
 StartupNotify=true
+StartupWMClass=marock-killswitch
+Categories=System;Security;Network;
+Keywords=marock;killswitch;tor;panic;corte;red;rfkill;

@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Persistencia Cifrada
+Name[en]=Marock Encrypted Persistence
+GenericName=Persistencia cifrada
 Comment=Crear, desbloquear y borrar la persistencia LUKS2
+Comment[en]=Create, unlock and erase LUKS2 persistence
 Exec=marock-control --page persistence
-Icon=drive-removable-media
+Icon=marock-persistence
 Terminal=false
+StartupNotify=true
+StartupWMClass=marock-control
 Categories=System;Security;
-Keywords=marock;privacidad;cifrado;tor;
+Keywords=marock;persistencia;luks2;cifrado;usb;

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # sign-release.sh — detached-sign SHA256SUMS + release-metadata.json.
 # Agent 29 (Release Engineer). Requires a real release key supplied by the
 # release manager via MAROCK_GPG_KEY_ID. Refuses to run without one: this

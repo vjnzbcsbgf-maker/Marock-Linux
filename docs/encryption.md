@@ -1,8 +1,14 @@
 # Encryption — LUKS2 system partition (Agent 10)
 
+> **Design document.** The shipped 0.3.0-experimental wizard provisions
+> LUKS2 BOOT (PBKDF2 GRUB slot + Argon2id slot) and LUKS2 SYSTEM
+> (Argon2id, keyfile inside BOOT). dm-verity + signed-manifest
+> enforcement and signed release metadata below are **not yet wired**;
+> current checksums are unsigned. See `README.md` honest limits.
+
 Scope: the **installed Marock USB** system partition only, per
 `docs/BASELINE.md`. The ISO itself is not (and cannot be) LUKS-encrypted and
-still boot; it is protected by SHA-256 + signed release metadata. The optional
+still boot; it is protected by SHA-256 checksums (target design: signed release metadata; no Marock release key exists yet, current sums are unsigned). The optional
 persistence partition is a separate LUKS2 volume with its own passphrase
 (Agent 14). Encryption is **not** authentication: content integrity comes from
 dm-verity + the signed manifest (Agents 08/11), never from LUKS alone.

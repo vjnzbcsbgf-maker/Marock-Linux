@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — Anti-Chupon accounting daemon (Agent 21)
 # Default-deny: reads network counters, writes only Marock runtime/log dirs.
 # No inet/inet6, no home, no persistence, no Tor data, no capabilities.

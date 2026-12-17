@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Cifrado
+Name[en]=Marock Encryption
+GenericName=Cifrado de disco
 Comment=Estado LUKS, contraseña de arranque y recuperación
+Comment[en]=LUKS status, boot password and recovery
 Exec=marock-control --page encryption
-Icon=dialog-password
+Icon=marock-encryption
 Terminal=false
+StartupNotify=true
+StartupWMClass=marock-control
 Categories=System;Security;
-Keywords=marock;privacidad;cifrado;tor;
+Keywords=marock;cifrado;luks;contraseña;recuperación;

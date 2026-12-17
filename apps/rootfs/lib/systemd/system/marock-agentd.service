@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Unit]
 Description=Marock agent daemon (privileged backend for Marock GUI tools)
 After=marock-firewall.service marock-antichupon.service
@@ -13,13 +15,34 @@ RuntimeDirectoryMode=0755
 # The daemon is root by design: it loads nft rules and delegates to the
 # privacy/duress/appnet/encryption/persistence modules (camera/mic kill,
 # LUKS operations, duress). Hardening is therefore bounded but real:
-# no new privileges for children beyond the capability set below, no
-# home access, private tmp, kernel tunables/logs protected.
+# children get no capabilities beyond the set below, kernel
+# tunables/logs are protected, and the AppArmor profile allowlists the
+# exact paths (including the only two home subtrees) it may touch.
 NoNewPrivileges=no
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_MODULE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_SETUID CAP_SETGID
+# Exactly the capabilities the AppArmor profile grants, no more:
+# net_admin (nft), sys_admin (persistence mounts), sys_module
+# (modprobe camera/mic/bluetooth/cellular), dac_override/chown/fowner
+# (user-owned overrides, socket group, persistence dirs), kill
+# (session lock/poweroff helpers). No CAP_SETUID/CAP_SETGID: nothing
+# in the daemon or its helpers changes uid/gid (chown is CAP_CHOWN),
+# and the AppArmor profile deliberately withholds setuid/setgid.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_MODULE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL
 AmbientCapabilities=
-ProtectHome=yes
-PrivateTmp=yes
+# ProtectHome must stay OFF: appnet writes per-app menu overrides to
+# the REAL /home/amnesia/.local/share/applications and persistence
+# bind-mounts ~/Persistent. ProtectHome=yes masked /home with an
+# ephemeral tmpfs, so overrides landed where GNOME never sees them
+# (appnet silently did nothing) -- and with PrivateMounts=no below
+# that tmpfs could propagate to the host namespace. Home confinement
+# is AppArmor's job here: it grants only
+# ~/.local/share/applications/*.desktop and ~/Persistent/ itself.
+ProtectHome=no
+# PrivateTmp likewise OFF: with PrivateMounts=no (persistence mounts
+# must propagate to the amnesia session) a private /tmp tmpfs would
+# propagate over the host /tmp. Passphrase keyfiles are mkstemp
+# O_EXCL 0600 with unpredictable names, and AppArmor scopes the
+# daemon to /tmp/marock-key-* and /tmp/marock-persist-*.
+PrivateTmp=no
 ProtectKernelTunables=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
@@ -27,9 +50,42 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+# ProtectSystem intentionally NOT strict: modules write modprobe.d,
+# dconf db, amnesia .local overrides, persistence and torrc paths.
+# AppArmor profile + CapabilityBoundingSet bound the daemon instead.
+TimeoutStopSec=10
 ReadWritePaths=/etc/marock /run/marock
 StandardOutput=journal
 StandardError=journal
+
+# Seccomp/Landlock-style confinement (41/80): systemd has no native
+# Landlock directive, so FS confinement is the AppArmor allowlist
+# (ProtectHome/PrivateTmp are off for the reasons above) plus the
+# seccomp allowlist below. EPERM (not kill) so a blocked syscall in
+# a helper degrades that action instead of killing the daemon.
+# Allowlist = @system-service + exactly the privileged syscalls the
+# modules' helpers need: mount/umount (persistence), module load/
+# unload (modprobe camera/mic/bluetooth/cellular), kernel keyring
+# (cryptsetup). No ProtectKernelModules/PrivateDevices/DevicePolicy:
+# modprobe, LUKS/block devices, /dev/rfkill and ALSA are the job.
+# No ProtectProc: killswitch tor_health() pgreps the tor process.
+# PrivateMounts=no is load-bearing: persistence mounts made by this
+# daemon must propagate to the amnesia session, not stay private.
+# IP egress is localhost-only: Tor control/SOCKS are the only IP
+# peers by design, so a compromised daemon cannot exfiltrate direct.
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0027
+PrivateMounts=no
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallFilter=@system-service mount umount umount2 init_module finit_module delete_module add_key keyctl request_key
+SystemCallFilter=~@clock @cpu-emulation @debug @obsolete @raw-io @reboot @swap io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

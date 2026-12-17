@@ -1,18 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — defaults del sistema (dconf system-db:local)
 # Wallpaper ML blanco sobre negro, bloqueo de pantalla, sin automount.
 
+# Variante "classic" en claro y oscuro: cambiar el esquema no debe
+# cambiar la imagen ni revelar una eleccion distinta por sesion. Las
+# variantes minimal/stealth/architecture/lockscreen las genera
+# apps/tools/make-wallpaper.py (--all) y son identicas para todas las
+# instalaciones (sin nombre de usuario/host ni semilla aleatoria);
+# no se referencian aqui hasta que el build las embarque, para no
+# apuntar a un archivo ausente.
 [org/gnome/desktop/background]
 picture-uri='file:///usr/share/backgrounds/marock-ml.png'
 picture-uri-dark='file:///usr/share/backgrounds/marock-ml.png'
 picture-options='zoom'
+picture-opacity=100
+color-shading-type='solid'
 primary-color='#000000'
 secondary-color='#000000'
+show-desktop-icons=false
 
 [org/gnome/desktop/screensaver]
 picture-uri='file:///usr/share/backgrounds/marock-ml.png'
+picture-options='zoom'
+picture-opacity=100
+color-shading-type='solid'
+primary-color='#000000'
+secondary-color='#000000'
 lock-enabled=true
 lock-delay=uint32 0
 idle-activation-enabled=true
+status-message-enabled=false
+
+# Ninguna notificacion se lee con la pantalla bloqueada.
+[org/gnome/desktop/notifications]
+show-in-lock-screen=false
+show-banners=true
 
 [org/gnome/desktop/session]
 idle-delay=uint32 300
@@ -25,6 +48,20 @@ autorun-never=true
 [org/gnome/desktop/interface]
 color-scheme='prefer-dark'
 gtk-theme='Adwaita-dark'
+icon-theme='Adwaita'
+cursor-theme='Adwaita'
+# Menos movimiento (accesibilidad/rendimiento) y sin pegado accidental
+# con clic central, que puede filtrar el portapapeles en un campo.
+enable-animations=false
+gtk-enable-primary-paste=false
+show-battery-percentage=true
+clock-show-date=true
+clock-show-weekday=false
+# Acento Marock (cian #00e5ff): GNOME >= 47 solo acepta nombres de
+# la paleta fija (blue/teal/green/yellow/orange/red/pink/purple/
+# slate); 'teal' es el más cercano al cian. En GNOME antiguo la
+# clave no existe y dconf la ignora sin romper nada.
+accent-color='teal'
 
 # Carpeta "Marock" en el menú de aplicaciones con las tools de Marock
 [org/gnome/desktop/app-folders]
@@ -33,12 +70,51 @@ folder-children=['Marock']
 [org/gnome/desktop/app-folders/folders/Marock]
 name='Marock'
 translate=false
-apps=['marock-control.desktop', 'marock-firewall.desktop', 'marock-appnet.desktop', 'marock-privacy.desktop', 'marock-encryption.desktop', 'marock-persistence.desktop', 'marock-duress.desktop', 'marock-tor.desktop', 'marock-profiles.desktop', 'marock-stingray.desktop', 'marock-killswitch.desktop', 'org.boum.tails.PersistentStorage.desktop']
+apps=['marock-welcome.desktop', 'marock-control.desktop', 'marock-firewall.desktop', 'marock-appnet.desktop', 'marock-privacy.desktop', 'marock-encryption.desktop', 'marock-persistence.desktop', 'marock-duress.desktop', 'marock-tor.desktop', 'marock-profiles.desktop', 'marock-stingray.desktop', 'marock-killswitch.desktop', 'marock-passwords.desktop', 'marock-wipe.desktop', 'marock-verify.desktop', 'marock-metadata.desktop', 'marock-updates.desktop', 'org.boum.tails.PersistentStorage.desktop']
 
 # Anti-rastreo: ubicación apagada por defecto (el kill switch GPS de
 # Marock además enmascara geoclue/iio-sensor-proxy a nivel sistema).
 [org/gnome/system/location]
 enabled=false
+
+# Busquedas de la vista de actividades solo locales: ningun proveedor
+# externo recibe lo que el usuario teclea.
+[org/gnome/desktop/search-providers]
+disable-external=true
+
+# Sin sonidos de evento ni de entrada en publico (discrecion).
+[org/gnome/desktop/sound]
+event-sounds=false
+input-feedback-sounds=false
+
+# Sin sensor de luz ambiental ni atenuacion por inactividad que
+# compita con el bloqueo a los 300 s.
+[org/gnome/settings-daemon/plugins/power]
+ambient-enabled=false
+idle-dim=false
+
+# Atajo de pánico Marock: Ctrl+Alt+P bloquea la sesión AL INSTANTE
+# (loginctl lock-session, sin root) y acto seguido pide al daemon
+# killswitch_panic (nftables drop-all + rfkill wlan/wwan/bluetooth +
+# NetworkManager off). El lock va primero a propósito: la pantalla se
+# oculta aunque el daemon tardara o fallara. NO apaga el equipo ni
+# borra nada (eso es el Duress PIN, con confirmación); la red se
+# restaura a mano desde la app Killswitch tras desbloquear.
+# Detalle y límites: docs/product/panico.md.
+# NOTA: custom-keybindings es una lista; si el usuario define los
+# suyos en su dconf personal, esta lista del sistema queda sustituida
+# (dconf no fusiona listas entre bases). Sin lock de dconf a propósito:
+# el usuario puede cambiar el atajo en Ajustes > Teclado.
+[org/gnome/settings-daemon/plugins/media-keys]
+custom-keybindings=['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/marock-panic/']
+# Bloqueo de pantalla explícito (además del pánico): garantiza que el
+# atajo de lock existe aunque upstream cambie sus defaults.
+screensaver=['<Super>l', '<Control><Alt>l']
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/marock-panic]
+name='Marock: pánico (bloquear + cortar red)'
+command="python3 -c 'import os,socket,json; os.system(\"loginctl lock-session\"); s=socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(\"/run/marock/agent.sock\"); s.sendall((json.dumps({\"action\":\"killswitch_panic\",\"params\":{}})+chr(10)).encode()); s.recv(65536)'"
+binding='<Control><Alt>p'
 
 [org/gnome/desktop/privacy]
 send-software-usage-stats=false
@@ -47,6 +123,11 @@ remove-old-trash-files=true
 remove-old-temp-files=true
 old-files-age=uint32 7
 remember-recent-files=false
+# Esfuerzo del sistema por no divulgar la identidad en pantalla/red.
+hide-identity=true
+# No mostrar el nombre completo en la barra superior (hombro curioso /
+# foto de pantalla); el usuario sigue siendo "amnesia".
+show-full-name-in-top-bar=false
 # NOTA: disable-camera/disable-microphone NO se fuerzan aquí a propósito:
 # la cámara/micrófono se controlan a nivel sistema con los interruptores
 # de Marock (módulo/blacklist/mute), y forzarlos en dconf impediría al

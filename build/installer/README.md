@@ -10,7 +10,7 @@ entry (`marock.mode=setup`).
 | Partition | Contents | Protection |
 |---|---|---|
 | p1 ESP (FAT32, clear) | signed stage-0 stub only: shim + MOK-signed GRUB, embedded config, cryptodisk | Secure Boot + enrolled MOK; nothing else in clear |
-| p2 BOOT (LUKS2) | kernel, initramfs, signed manifest, locked GRUB menu, `security-policy.json`, random SYSTEM keyfile | single boot passphrase: PBKDF2 slot calibrated ~2 s on target (GRUB cannot Argon2id) + Argon2id slot |
+| p2 BOOT (LUKS2) | kernel, initramfs, signed manifest, locked GRUB menu, `security-policy.json`, random SYSTEM keyfile | single boot passphrase: PBKDF2-HMAC-SHA512 slot, fixed 2,000,000 iterations (GRUB cannot Argon2id) + Argon2id slot |
 | p3 SYSTEM (LUKS2) | squashfs + dm-verity + signed manifest (Agents 08/11) | Argon2id header, random keyfile slot (keyfile inside BOOT, never on cmdline); optional offline recovery slot |
 | p4 PERSISTENCE (LUKS2, optional) | user data | own separate passphrase, off by default |
 

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Run the tests/apps suite from CI's existing unit-test step.
 
 The GitHub workflow (which only Mario can edit) runs

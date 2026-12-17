@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Remaster the verified official Tails ISO into the Marock prototype ISO.
 #
 # What changes vs upstream (and nothing else):
@@ -184,7 +186,8 @@ else
 fi
 
 # --- Patch grub.cfg copies --------------------------------------------------
-mapfile -t grub_paths < <(xorriso_find_paths "${INPUT}" / -name 'grub.cfg')
+# Sorted: xorriso -find order is layout-dependent; -map order must not be.
+mapfile -t grub_paths < <(xorriso_find_paths "${INPUT}" / -name 'grub.cfg' | LC_ALL=C sort)
 [ "${#grub_paths[@]}" -gt 0 ] || die "no grub.cfg found in input ISO; layout changed upstream?"
 
 fragment_args=()
@@ -197,6 +200,7 @@ fi
     && log "appending ${#fragment_args[@]} boot/grub fragment argument(s) (Agent 06)"
 
 declare -a map_args=()
+declare -a patched_iso_paths=()
 initrd_iso_path=""
 for grub_path in "${grub_paths[@]}"; do
     safe_name="$(printf '%s' "${grub_path}" | tr '/' '_')"
@@ -208,6 +212,7 @@ for grub_path in "${grub_paths[@]}"; do
     python3 "${SCRIPT_DIR}/make-grub-entries.py" "${orig}" "${patched}" \
         "${fragment_args[@]}"
     map_args+=(-map "${patched}" "${grub_path}")
+    patched_iso_paths+=("${grub_path}")
     if [ -z "${initrd_iso_path}" ]; then
         initrd_iso_path="$(awk '$1 == "initrd" || $1 == "initrdefi" {print $2; exit}' "${orig}")"
     fi
@@ -223,6 +228,7 @@ if xorriso_find_paths "${INPUT}" /isolinux/live64.cfg \
     python3 "${SCRIPT_DIR}/make-isolinux-entries.py" \
         "${STAGING}/orig_live64.cfg" "${STAGING}/patched_live64.cfg"
     map_args+=(-map "${STAGING}/patched_live64.cfg" /isolinux/live64.cfg)
+    patched_iso_paths+=(/isolinux/live64.cfg)
     log "patched boot entries: /isolinux/live64.cfg"
 else
     warn "no /isolinux/live64.cfg in input; BIOS menu left upstream-only"
@@ -251,6 +257,21 @@ if [ "${APPEND_OVERLAY}" = "1" ]; then
         && [ -n "$(find "${APPS_ROOTFS}" -type f -print -quit)" ]; then
         mkdir -p "${OVERLAY_DIR}/marock-rootfs"
         cp -Rd --preserve=mode,timestamps "${APPS_ROOTFS}/." "${OVERLAY_DIR}/marock-rootfs/"
+        # Normalize to the usrmerge layout (lib/ -> usr/lib/, bin/ ->
+        # usr/bin/, sbin/ -> usr/sbin/) so the init-bottom hook installs
+        # the tree with one recursive cp -a per top-level entry instead
+        # of a per-file shell recursion at every boot (boot-speed; hook
+        # still merges through a destination symlink if an unnormalized
+        # tree ever slips through).
+        for merged in lib bin sbin; do
+            if [ -d "${OVERLAY_DIR}/marock-rootfs/${merged}" ] \
+                && [ ! -L "${OVERLAY_DIR}/marock-rootfs/${merged}" ]; then
+                mkdir -p "${OVERLAY_DIR}/marock-rootfs/usr/${merged}"
+                cp -a "${OVERLAY_DIR}/marock-rootfs/${merged}/." \
+                    "${OVERLAY_DIR}/marock-rootfs/usr/${merged}/"
+                rm -rf "${OVERLAY_DIR}/marock-rootfs/${merged}"
+            fi
+        done
         # Wallpaper PNG is binary (snapshot pushes are text-only):
         # generate it deterministically at build time.
         mkdir -p "${OVERLAY_DIR}/marock-rootfs/usr/share/backgrounds"
@@ -273,14 +294,20 @@ if [ "${APPEND_OVERLAY}" = "1" ]; then
     fi
     cp -Rd --preserve=mode,timestamps "${STAGING}/marock" "${OVERLAY_DIR}/marock"
     find "${OVERLAY_DIR}" -type d -exec chmod 755 {} +
-    find "${OVERLAY_DIR}" -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
+    find "${OVERLAY_DIR}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
     python3 "${SCRIPT_DIR}/make-overlay-cpio.py" \
         "${OVERLAY_DIR}" "${STAGING}/overlay.cpio.gz" \
         --prefix "" --epoch "${SOURCE_DATE_EPOCH}"
     cat "${STAGING}/initrd.orig" "${STAGING}/overlay.cpio.gz" \
         >"${STAGING}/initrd.patched"
     map_args+=(-map "${STAGING}/initrd.patched" "${initrd_iso_path}")
+    patched_iso_paths+=("${initrd_iso_path}")
 fi
+
+# --- SBOM (SPDX-JSON, deterministic; provenance for product claims) ---------
+python3 "${SCRIPT_DIR}/make-sbom.py" --root "${MAROCK_REPO_ROOT}" \
+    --out "${STAGING}/marock/sbom.json"
+log "SBOM written to /marock/sbom.json"
 
 # --- Manifest (inside ISO; cannot contain the output ISO hash) --------------
 payload_json="$(
@@ -316,18 +343,28 @@ find "${STAGING}/marock" -type d -exec chmod 755 {} +
 # have no .sh suffix and must stay executable).
 find "${STAGING}/marock" -type f -perm /111 -exec chmod 755 {} +
 find "${STAGING}/marock" -type f ! -perm /111 -exec chmod 644 {} +
-find "${STAGING}" -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
+find "${STAGING}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 # --- Build ISO ---------------------------------------------------------------
 date_fmt="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y%m%d%H%M%S00)"
 tmp_output="${OUTPUT}.tmp"
 rm -f -- "${tmp_output}"
 log "running xorriso (boot image replay, SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH})"
+# -uid/-gid 0: Rock Ridge ownership must not depend on the builder.
+# alter_date covers /marock AND every patched file mapped over upstream
+# (grub.cfg copies, isolinux menu, initrd); staging mtimes alone were
+# not guaranteed to survive -map on every xorriso version.
+alter_args=()
+for iso_path in "${patched_iso_paths[@]}"; do
+    alter_args+=(-alter_date b "${date_fmt}" "${iso_path}")
+done
 xorriso -indev "${INPUT}" -outdev "${tmp_output}" \
     -boot_image any replay \
+    -uid 0 -gid 0 \
     -map "${STAGING}/marock" /marock \
     "${map_args[@]}" \
     -find /marock -exec alter_date b "${date_fmt}" -- \
+    "${alter_args[@]}" \
     -volume_date c "${date_fmt}" \
     -volume_date m "${date_fmt}" \
     2>"${MAROCK_OUT_DIR}/xorriso.log" \

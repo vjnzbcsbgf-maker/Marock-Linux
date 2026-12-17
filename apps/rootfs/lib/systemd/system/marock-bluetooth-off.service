@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Unit]
 Description=Marock Bluetooth off at boot (anti-tracking default)
 Before=bluetooth.service
@@ -11,6 +13,41 @@ ExecStart=-/usr/sbin/rfkill block bluetooth
 ExecStart=-/bin/systemctl mask bluetooth.service
 StandardOutput=journal
 StandardError=journal
+
+# Marock hardening: rfkill + mask symlink under /etc/systemd/system.
+# No PrivateDevices: rfkill needs /dev/rfkill.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ReadWritePaths=/etc/systemd/system
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# Seccomp + device/IP confinement: only /dev/rfkill is reachable;
+# systemctl mask talks D-Bus over AF_UNIX. No IP, no namespaces.
+NoNewPrivileges=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0077
+DevicePolicy=closed
+DeviceAllow=/dev/rfkill rw
+PrivateMounts=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @privileged @clock @cpu-emulation @debug @obsolete @raw-io @reboot @swap io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

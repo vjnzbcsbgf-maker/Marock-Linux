@@ -1,14 +1,21 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # marock-run -- per-app network choice launcher (Marock per-app network).
 #
 #   marock-run --mode=nonet -- <command...>
 #       Run the command with NO network at all: a private network
 #       namespace (systemd-run --user -p PrivateNetwork=yes, falling
-#       back to unshare --net). Loopback inside the namespace is down,
-#       so even local Tor SOCKS is unreachable. Use for offline tools:
-#       document editors, media players, anything that must not phone
-#       home. GUI apps still reach the display via the session bus /
-#       Wayland socket, which are not network-namespace resources.
+#       back to unshare with a user namespace). Before the command is
+#       exec'd, the namespace is verified from inside: any interface
+#       besides loopback aborts the launch, so a mechanism that
+#       silently failed to isolate can never run the app networked.
+#       Loopback inside the namespace reaches nothing (Tor SOCKS
+#       lives in the host namespace), and proxy environment variables
+#       are stripped. GUI apps still reach the display via the session
+#       bus / Wayland socket, which are not network-namespace
+#       resources -- note that session-bus services are therefore
+#       still reachable; nonet removes the network, not the session.
 #
 #   marock-run --mode=tor -- <command...>
 #       Run normally. On Marock/Tails, application traffic is forced
@@ -16,31 +23,141 @@
 #       (and counted by Anti-Chupon). This mode exists so launchers
 #       and .desktop entries can state the choice explicitly.
 #
+#   marock-run --check
+#       Probe whether a nonet namespace can actually be created on
+#       this system right now; prints the mechanism and exits 0, or
+#       exits 1. Runs no user command.
+#
 # There is deliberately no --mode=direct here: clearnet bypass is the
 # Unsafe Browser's job, with its warnings, not a silent launcher flag.
+# Duplicate --mode is refused: the last flag must never silently
+# downgrade a nonet launch to tor.
 set -eu
 
 usage() {
     cat <<'EOF'
 Usage: marock-run --mode=<nonet|tor> -- <command...>
+       marock-run --check
 
-  --mode=nonet   run with no network (private network namespace)
+  --mode=nonet   run with no network (private network namespace,
+                 verified from inside before the command starts)
   --mode=tor     run normally (traffic forced through Tor by Marock/Tails)
+  --check        probe nonet availability, run nothing
   -h, --help     show this help
 EOF
 }
 
+# Prefer absolute tool paths (a hijacked PATH must not choose our
+# isolation mechanism); fall back to PATH only where the absolute
+# path is absent, e.g. a test harness.
+tool() {
+    if [ -x "/usr/bin/$1" ]; then
+        printf '%s\n' "/usr/bin/$1"
+    elif [ -x "/bin/$1" ]; then
+        printf '%s\n' "/bin/$1"
+    else
+        command -v "$1" 2>/dev/null || true
+    fi
+}
+
+SYSTEMD_RUN=$(tool systemd-run)
+UNSHARE=$(tool unshare)
+TRUE_BIN=$(tool true)
+[ -n "$TRUE_BIN" ] || TRUE_BIN=/bin/true
+
+# Inner verification, run inside the new namespace before exec'ing
+# the real command: only loopback may exist. /proc/net/dev lists
+# every interface in this namespace; anything else means isolation
+# failed and the command must not run.
+# shellcheck disable=SC2016 # expansions happen in the inner shell
+VERIFY_AND_EXEC='
+while IFS= read -r line; do
+    case "$line" in
+        *:*)
+            iface=${line%%:*}
+            iface=${iface##* }
+            case "$iface" in
+                lo) ;;
+                *)
+                    echo "marock-run: network interface $iface present in nonet namespace; refusing to run" >&2
+                    exit 1
+                    ;;
+            esac
+            ;;
+    esac
+done < /proc/net/dev
+exec "$@"
+'
+
+strip_proxy_env() {
+    unset http_proxy https_proxy ftp_proxy all_proxy \
+        HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY no_proxy NO_PROXY
+}
+
+# Probe: can systemd create a PrivateNetwork scope for this user?
+probe_systemd() {
+    [ -n "$SYSTEMD_RUN" ] || return 1
+    "$SYSTEMD_RUN" --user --scope --quiet --collect \
+        -p PrivateNetwork=yes -- "$TRUE_BIN" >/dev/null 2>&1
+}
+
+# Probe: can unshare create an isolated namespace? Plain
+# `unshare --net` needs CAP_SYS_ADMIN, so unprivileged users need a
+# user namespace too; --map-current-user keeps the uid (and file
+# ownership) intact inside.
+probe_unshare() {
+    [ -n "$UNSHARE" ] || return 1
+    "$UNSHARE" --user --map-current-user --net -- "$TRUE_BIN" \
+        >/dev/null 2>&1 \
+        || "$UNSHARE" --net -- "$TRUE_BIN" >/dev/null 2>&1
+}
+
+run_nonet() {
+    strip_proxy_env
+    if probe_systemd; then
+        # Probe passed, so a failure from here is the command's own
+        # exit status (or a scope error, which still fails closed:
+        # the command never runs networked). Propagate it exactly.
+        exec "$SYSTEMD_RUN" --user --scope --quiet --collect \
+            -p PrivateNetwork=yes -- \
+            /bin/sh -c "$VERIFY_AND_EXEC" marock-run "$@"
+    fi
+    if [ -n "$UNSHARE" ]; then
+        if "$UNSHARE" --user --map-current-user --net -- "$TRUE_BIN" \
+                >/dev/null 2>&1; then
+            exec "$UNSHARE" --user --map-current-user --net -- \
+                /bin/sh -c "$VERIFY_AND_EXEC" marock-run "$@"
+        fi
+        if "$UNSHARE" --net -- "$TRUE_BIN" >/dev/null 2>&1; then
+            exec "$UNSHARE" --net -- \
+                /bin/sh -c "$VERIFY_AND_EXEC" marock-run "$@"
+        fi
+    fi
+    echo "marock-run: cannot create a private network namespace" >&2
+    echo "marock-run: refusing to run with network access in nonet mode" >&2
+    exit 1
+}
+
 mode=""
+check=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --mode=nonet|--mode=tor)
+            [ -z "$mode" ] || {
+                echo "marock-run: duplicate --mode refused" >&2; exit 2; }
             mode="${1#--mode=}"
             shift
             ;;
         --mode)
+            [ -z "$mode" ] || {
+                echo "marock-run: duplicate --mode refused" >&2; exit 2; }
             shift
             [ $# -gt 0 ] || { echo "marock-run: --mode needs a value" >&2; exit 2; }
             mode="$1"
+            shift
+            ;;
+        --check)
+            check=1
             shift
             ;;
         -h|--help)
@@ -58,6 +175,23 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$check" -eq 1 ]; then
+    if [ -n "$mode" ] || [ $# -gt 0 ]; then
+        echo "marock-run: --check takes no mode or command" >&2
+        exit 2
+    fi
+    if probe_systemd; then
+        echo "nonet available: systemd-run PrivateNetwork scope"
+        exit 0
+    fi
+    if probe_unshare; then
+        echo "nonet available: unshare user+network namespace"
+        exit 0
+    fi
+    echo "nonet unavailable: no namespace mechanism works" >&2
+    exit 1
+fi
 
 case "$mode" in
     nonet|tor) ;;
@@ -82,26 +216,4 @@ if [ "$mode" = "tor" ]; then
     exec "$@"
 fi
 
-# mode=nonet: private network namespace, no interfaces at all.
-if command -v systemd-run >/dev/null 2>&1; then
-    if systemd-run --user --scope --quiet \
-            -p PrivateNetwork=yes -- "$@"; then
-        exit 0
-    fi
-    # systemd-run failed before/at exec; fall through to unshare only
-    # when it looks like the scope could not be created. A command that
-    # ran and exited non-zero also lands here, so check whether a user
-    # manager is reachable at all before retrying (avoid double-run).
-    if systemctl --user show-environment >/dev/null 2>&1; then
-        echo "marock-run: command failed under PrivateNetwork scope" >&2
-        exit 1
-    fi
-fi
-
-if command -v unshare >/dev/null 2>&1; then
-    exec unshare --net -- "$@"
-fi
-
-echo "marock-run: cannot create a private network namespace" >&2
-echo "marock-run: refusing to run with network access in nonet mode" >&2
-exit 1
+run_nonet "$@"

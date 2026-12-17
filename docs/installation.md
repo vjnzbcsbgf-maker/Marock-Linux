@@ -6,6 +6,17 @@
 > signatures: Secure Boot only works again after you enroll the Marock MOK
 > key (section 5). Do not treat Marock as production-ready until the release
 > notes and the independent audit say so. See `docs/BASELINE.md`.
+>
+> **Current-state warning (0.3.0-experimental):** parts of this document
+> describe the target design, not the shipped image. Today there is **no
+> Marock release signing key** (SHA256SUMS are unsigned), **no signed UKI**,
+> and **dm-verity/signed-manifest enforcement is not wired** into the
+> Secure boot path. The shipped flow is a single-stick installer `.img`
+> (Rufus DD/balenaEtcher, 16+ GiB) whose first-boot TTY wizard provisions
+> encrypted BOOT+SYSTEM on the same stick — follow
+> `docs/prueba-apps-0.3.0.md` for the current procedure. Sections below
+> that mention a release key, signed metadata, a provisioning tool on a
+> second stick, or verity verification describe gates still to close.
 
 ## 0. What you are installing (read this first)
 
@@ -14,11 +25,11 @@ therefore has two artifacts, with different trust properties:
 
 | Artifact | What it is | Protection |
 |---|---|---|
-| **Marock ISO** | Transport + live medium. Boots **Normal Mode** (upstream-compatible Tails behavior). | SHA-256 checksum + signed release metadata. **Not encrypted.** Anyone can read it. |
-| **Installed Marock USB** | ESP (FAT32: shim/GRUB/UKI) + **LUKS2 system partition** (verified squashfs + dm-verity tree + signed manifest) + optional **separate LUKS2 persistence partition**. Boots **Marock Secure Mode**. | Your passphrase (Argon2id) + dm-verity integrity checked against a signed manifest. |
+| **Marock ISO** | Transport + live medium. Boots **Normal Mode** (upstream-compatible Tails behavior). | SHA-256 checksum (unsigned today; signed metadata is a target gate). **Not encrypted.** Anyone can read it. |
+| **Installed Marock USB** | ESP (FAT32: upstream shim/GRUB + Marock grub.cfg; signed UKI is a target) + **LUKS2 BOOT + SYSTEM partitions** (dm-verity + signed manifest designed, not yet enforced) + optional **separate LUKS2 persistence partition**. Boots **Marock Secure Mode**. | Your single boot passphrase (GRUB PBKDF2 slot + Argon2id slot). Integrity authentication is **not** yet enforced. |
 
 Encryption and authentication are separate properties. LUKS2 hides content;
-dm-verity + the signed manifest detect tampering. Secure Mode requires both.
+dm-verity + the signed manifest detect tampering. Secure Mode's target design requires both; the current experimental image provides encryption without enforced authentication.
 
 ### Explicit security assumptions
 

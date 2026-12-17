@@ -6,13 +6,13 @@ of Marock Linux. Valid for at least three years from distribution
 
 ---
 
-Marock Linux <VERSION> (based on Tails 7.19) is free software under the
+Marock Linux <VERSION> (based on Tails 7.19.1) is free software under the
 GNU General Public License v3 or later. The complete corresponding
 source code is available at no charge:
 
 - Marock Linux source (exact commit <COMMIT> used for this image,
   including build scripts): <REPO-URL>
-- Tails 7.19 source: https://gitlab.tails.net/tails/tails.git
+- Tails 7.19.1 source: https://gitlab.tails.net/tails/tails.git
   (tag/commit <TAILS-TAG-OR-COMMIT>)
 - Debian package sources: the Debian snapshot dated <SNAPSHOT-TIMESTAMP>
   recorded in the release manifest accompanying this image.

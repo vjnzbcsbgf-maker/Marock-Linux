@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Unit]
 Description=Marock Tor hardening (include torrc.d snippet)
 Before=tor@default.service tor.service
@@ -9,6 +11,39 @@ RemainAfterExit=yes
 # Idempotent: append the %include line only if missing. Tails owns
 # /etc/tor/torrc; we add one include, never rewrite its configuration.
 ExecStart=/bin/sh -c 'grep -qxF "%%include /etc/tor/torrc.d/99-marock.conf" /etc/tor/torrc 2>/dev/null || echo "%%include /etc/tor/torrc.d/99-marock.conf" >> /etc/tor/torrc'
+
+# Marock hardening: appends one %include line to /etc/tor/torrc.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/etc/tor
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# Seccomp + device/IP confinement: grep/echo one %include line.
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0077
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateMounts=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @privileged @clock @cpu-emulation @debug @obsolete @raw-io @reboot @swap io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

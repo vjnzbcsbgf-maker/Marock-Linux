@@ -1,5 +1,12 @@
 # Marock Linux — Chief Architect baseline decisions (2026-12-16)
 
+> **Historical design baseline, not a status report.** Written against
+> Tails 7.19; the current base is 7.19.1. Several targets below (signed
+> stage-0/UKI, dm-verity + signed manifest enforcement, TPM2 sealing,
+> signed release metadata) are designed/unit-tested but **not yet
+> implemented or proven** in the shipped experimental image. Current
+> state and honest limits: `README.md`.
+
 These decisions bind all 30 agents in phase 1–3. Challenge them in your report
 with evidence; do not silently design a different system.
 
@@ -20,7 +27,7 @@ with evidence; do not silently design a different system.
 ## Artifact model (encryption honesty)
 An ISO9660 image cannot itself be LUKS-encrypted and still boot. Therefore:
 - **Marock ISO** = transport + live medium. Normal Mode = upstream Tails behavior.
-  The ISO is integrity-protected by published SHA-256 + signed release metadata,
+  The ISO is integrity-protected by published SHA-256 checksums (target design: signed release metadata; no Marock release key exists yet, current sums are unsigned),
   not by encryption.
 - **Installed Marock USB** = ESP (FAT32: shim/GRUB/UKI) + **LUKS2 system
   partition** holding the verified squashfs + dm-verity tree + signed manifest,

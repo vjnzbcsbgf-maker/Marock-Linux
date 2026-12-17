@@ -1,10 +1,12 @@
 # Compatibility — Lenovo IdeaPad L340-15API (target hardware)
 
-Status: **desk research only (2026-12-16). Not yet tested on the physical
-machine.** Every "works" below is either a vendor specification or a
-third-party Linux hardware probe of the same model; Marock acceptance
-requires the on-device test matrix in §8. Baseline: Tails 7.19, kernel
-6.12.121 (see `docs/BASELINE.md`).
+Status: desk research (2026-12-16) **plus one physical data point**: on
+2026-12-17 the founder's L340-15API booted the 0.1.0 ISO via UEFI/Rufus
+ISO mode, reached the Greeter/desktop, and Wi-Fi + audio worked.
+Wizard provisioning, Secure Mode, persistence and the app suite are
+**not yet proven on the physical machine**; acceptance still requires
+the on-device matrix in §8. Baseline written for Tails 7.19; current
+base is 7.19.1.
 
 ## 1. Verdict summary
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Provision the installed Marock USB layout (BASELINE amendments v2-v5):
 #
 #   p1 ESP        FAT32, clear, minimal signed stage-0 stub only
@@ -109,7 +111,7 @@ target_desc="${TARGET_IMAGE:-${TARGET_DEVICE}}"
 if [ "${EXECUTE}" = "0" ] || [ "${DRY_RUN}" = "1" ]; then
     log "PLAN (dry-run): provision ${target_desc} (~${TOTAL_MIB} MiB)"
     log "  p1 ESP ${ESP_MIB}MiB FAT32 stage-0 stub ${STAGE0_DIR:-(none: NOT bootable)}"
-    log "  p2 BOOT ${BOOT_MIB}MiB LUKS2 PBKDF2~2s-calibrated + Argon2id slot, menu lock, system keyfile inside"
+    log "  p2 BOOT ${BOOT_MIB}MiB LUKS2 PBKDF2 2M-iter + Argon2id slot, menu lock, system keyfile inside"
     log "  p3 SYSTEM ${SYSTEM_MIB}MiB LUKS2 Argon2id keyfile slot$([ "${WITH_RECOVERY}" = "1" ] && echo ' + recovery slot')"
     if [ "${PERSIST_MIB}" -gt 0 ]; then
         log "  p4 PERSIST ${PERSIST_MIB}MiB LUKS2 own passphrase"
@@ -150,7 +152,7 @@ if [ "${PERSIST_MIB}" -gt 0 ]; then
     [ "${persist_pass}" != "${boot_pass}" ] \
         || die "persistence passphrase must differ from the boot key (v4)"
 fi
-[ "${#boot_pass}" -ge 12 ] || die "boot passphrase too short (<12); wizard enforces strength"
+[ "${#boot_pass}" -ge 14 ] || die "boot passphrase too short (<14); wizard enforces strength"
 
 WORK="$(mktemp -d /dev/shm/marock-provision.XXXXXX)"
 chmod 700 "${WORK}"
@@ -165,22 +167,24 @@ trap cleanup EXIT
 # KDF parameters: production vs clearly-fenced test values.
 if [ "${ALLOW_TEST}" = "1" ]; then
     warn "TEST PARAMS: weak KDF, image is NOT for real use"
-    BOOT_PBKDF2_ARGS=(--pbkdf pbkdf2 --pbkdf-force-iterations 1000)
+    BOOT_PBKDF2_ARGS=(--pbkdf pbkdf2 --hash sha512 --pbkdf-force-iterations 1000)
     ARGON_ARGS=(--pbkdf argon2id --pbkdf-memory 32768 --pbkdf-parallel 1 --iter-time 100)
     MENU_PBKDF2_ITER=100000
 else
-    # Calibrated on this machine: run via wizard on the target Lenovo so
-    # ~2 s unlock is measured where it matters (v4).
-    BOOT_PBKDF2_ARGS=(--pbkdf pbkdf2 --hash sha512 --iter-time 2000)
-    ARGON_ARGS=(--pbkdf argon2id --pbkdf-memory 524288 --pbkdf-parallel 4 --iter-time 3000)
+    # Deterministic floors, not --iter-time calibration: provisioning
+    # on a slow CPU must never mint a weak slot (docs/product/luks.md).
+    BOOT_PBKDF2_ARGS=(--pbkdf pbkdf2 --hash sha512 --pbkdf-force-iterations 2000000)
+    ARGON_ARGS=(--pbkdf argon2id --pbkdf-memory 524288 --pbkdf-parallel 4 --pbkdf-force-iterations 4)
     MENU_PBKDF2_ITER=600000
 fi
-LUKS_COMMON=(--type luks2 --cipher aes-xts-plain64 --key-size 512 --batch-mode)
+LUKS_COMMON=(--type luks2 --cipher aes-xts-plain64 --key-size 512 --hash sha512 --batch-mode)
 
 printf '%s' "${boot_pass}" >"${WORK}/boot.key"
 chmod 600 "${WORK}/boot.key"
+head -c 1 /dev/random >/dev/null 2>&1 || true  # CRNG-ready gate
 head -c 64 /dev/urandom >"${WORK}/system.keyfile"
 chmod 600 "${WORK}/system.keyfile"
+[ "$(wc -c <"${WORK}/system.keyfile")" -eq 64 ] || die "keyfile generation failed"
 
 # --- partition images ---------------------------------------------------------
 log "creating partition images in tmpfs workdir"
@@ -191,6 +195,7 @@ truncate -s "${SYSTEM_MIB}M" "${WORK}/system.img"
 
 log "formatting BOOT LUKS2 (PBKDF2 slot for GRUB cryptodisk)"
 cryptsetup luksFormat "${LUKS_COMMON[@]}" "${BOOT_PBKDF2_ARGS[@]}" \
+    --sector-size 512 \
     --label marock-boot --subsystem marock-secure-v1 \
     --key-file "${WORK}/boot.key" "${WORK}/boot.img"
 log "adding Argon2id slot to BOOT (same single passphrase)"
@@ -200,14 +205,17 @@ boot_uuid="$(cryptsetup luksUUID "${WORK}/boot.img")"
 
 log "formatting SYSTEM LUKS2 (Argon2id, random keyfile slot)"
 cryptsetup luksFormat "${LUKS_COMMON[@]}" "${ARGON_ARGS[@]}" \
+    --sector-size 4096 \
     --label marock-system --subsystem marock-secure-v1 \
-    --key-file "${WORK}/system.keyfile" "${WORK}/system.img"
+    --key-file "${WORK}/system.keyfile" --keyfile-size 64 "${WORK}/system.img"
 system_uuid="$(cryptsetup luksUUID "${WORK}/system.img")"
 if [ "${WITH_RECOVERY}" = "1" ]; then
     printf '%s' "${recovery_pass}" >"${WORK}/recovery.key"
     chmod 600 "${WORK}/recovery.key"
-    log "adding offline recovery slot to SYSTEM (required before TPM2 sealing)"
-    cryptsetup luksAddKey "${ARGON_ARGS[@]}" --key-file "${WORK}/system.keyfile" \
+    log "adding offline recovery slots to BOOT (PBKDF2, GRUB-usable) and SYSTEM"
+    cryptsetup luksAddKey "${BOOT_PBKDF2_ARGS[@]}" --key-file "${WORK}/boot.key" \
+        "${WORK}/boot.img" "${WORK}/recovery.key"
+    cryptsetup luksAddKey "${ARGON_ARGS[@]}" --key-file "${WORK}/system.keyfile" --keyfile-size 64 \
         "${WORK}/system.img" "${WORK}/recovery.key"
 fi
 
@@ -217,6 +225,7 @@ if [ "${PERSIST_MIB}" -gt 0 ]; then
     chmod 600 "${WORK}/persist.key"
     log "formatting PERSISTENCE LUKS2 (own passphrase)"
     cryptsetup luksFormat "${LUKS_COMMON[@]}" "${ARGON_ARGS[@]}" \
+        --sector-size 4096 \
         --label marock-persistence --subsystem marock-secure-v1 \
         --key-file "${WORK}/persist.key" "${WORK}/persist.img"
     persist_uuid="$(cryptsetup luksUUID "${WORK}/persist.img")"

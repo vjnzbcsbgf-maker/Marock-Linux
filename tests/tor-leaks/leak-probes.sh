@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # leak-probes.sh — OPT-IN behavioural leak probes for a booted Marock/Tails.
 #
 # WARNING: these probes deliberately attempt direct (non-Tor) connections.

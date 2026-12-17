@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux network-bypass validation (Agent 25). Run INSIDE a booted
 # Marock guest (QEMU or physical USB), never on the build host: it attempts
 # direct egress that must be blocked by the Tails Tor enforcement +

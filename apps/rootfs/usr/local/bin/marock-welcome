@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+"""Marock Welcome — bienvenida de primera sesión + checklist de seguridad.
+
+Se lanza una vez por sesión desde el autostart de GNOME
+(/etc/xdg/autostart/marock-welcome.desktop, con --autostart). Si el
+marcador ~/.config/marock/welcome-seen existe, el autostart sale en
+silencio; lanzarla a mano desde el menú siempre la muestra. El
+marcador es el mismo que usa el diálogo de bienvenida de
+marock-control, para no mostrar dos bienvenidas.
+
+Honestidad amnésica: sin persistencia de dotfiles el marcador vive en
+la sesión y la bienvenida reaparece en cada arranque — eso es la
+amnesia funcionando, no un fallo. La UI lo dice.
+
+El checklist es de SOLO LECTURA: consulta acciones readonly de
+marock-agentd (status, tracking_status, encryption_status,
+persistence_status, duress_status, killswitch_status, tor_status) y
+nunca cambia nada. Lo que no se puede comprobar se muestra como
+«desconocido», jamás como seguro. Cada fila con acción abre la app
+correspondiente; los cambios los hace el usuario allí.
+
+Uso:
+  marock-welcome              GUI (siempre se muestra)
+  marock-welcome --autostart  GUI solo si no se ha visto (marcador)
+  marock-welcome --check      checklist en texto, sin GUI
+                              (salida 0 sin fallos graves, 1 si hay
+                              algún ✕, 2 si el agente no responde)
+"""
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+SOCKET_PATH = "/run/marock/agent.sock"
+
+# Branding compartido Marock (mismo en todas las GUI).
+COLOR_BG = "#000000"
+COLOR_SURFACE = "#111111"
+COLOR_BORDER = "#333333"
+COLOR_ACCENT = "#00e5ff"
+COLOR_OK = "#3ddc84"
+COLOR_WARN = "#ffb300"
+COLOR_DANGER = "#ff5252"
+COLOR_MUTED = "#9e9e9e"
+
+STATE_SYMBOL = {"ok": "✓", "warn": "⚠", "bad": "✕",
+                "info": "ℹ", "unknown": "?"}
+STATE_COLOR = {"ok": COLOR_OK, "warn": COLOR_WARN, "bad": COLOR_DANGER,
+               "info": COLOR_ACCENT, "unknown": COLOR_MUTED}
+
+# Acciones readonly que alimentan el checklist (clave -> acción daemon).
+FETCH_ACTIONS = {
+    "status": "status",
+    "tracking": "tracking_status",
+    "encryption": "encryption_status",
+    "persistence": "persistence_status",
+    "duress": "duress_status",
+    "killswitch": "killswitch_status",
+    "tor": "tor_status",
+}
+
+
+class AgentError(Exception):
+    pass
+
+
+def agent_call(action, params=None, timeout=30):
+    req = json.dumps({"action": action, "params": params or {}}) + "\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(SOCKET_PATH)
+            sock.sendall(req.encode("utf-8"))
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = sock.recv(262144)
+                if not chunk:
+                    break
+                buf += chunk
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise AgentError(
+            "El agente de Marock no está corriendo (no existe %s)."
+            % SOCKET_PATH)
+    except (socket.timeout, OSError) as exc:
+        raise AgentError("No se pudo contactar al agente: %s" % exc)
+    try:
+        resp = json.loads(buf.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise AgentError("Respuesta inválida del agente: %s" % exc)
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        error = resp.get("error") if isinstance(resp, dict) else None
+        raise AgentError(error or "El agente rechazó la acción.")
+    data = resp.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+# ----------------------------------------------------------------------
+# Marcador «bienvenida ya vista» (compartido con marock-control)
+# ----------------------------------------------------------------------
+
+def marker_path(home=None):
+    home = home or os.path.expanduser("~")
+    return os.path.join(home, ".config", "marock", "welcome-seen")
+
+
+def should_show(autostart, marker_exists):
+    """El autostart respeta el marcador; el lanzamiento manual no."""
+    return not (autostart and marker_exists)
+
+
+def write_marker(path=None):
+    """Escribe el marcador 0600 sin seguir symlinks. True si quedó."""
+    path = path or marker_path()
+    try:
+        directory = os.path.dirname(path)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(fd, b"seen\n")
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+# ----------------------------------------------------------------------
+# Checklist (puro, testeable sin daemon ni Gtk)
+# ----------------------------------------------------------------------
+
+def _item(state, title, detail, argv=None):
+    return {"state": state, "title": title, "detail": detail,
+            "argv": argv}
+
+
+def _unknown(title, argv=None):
+    return _item("unknown", title,
+                 "desconocido (sin datos del agente); no se afirma "
+                 "que esté bien", argv)
+
+
+def _sub(data, key):
+    value = data.get(key) if isinstance(data, dict) else None
+    return value if isinstance(value, dict) else None
+
+
+def build_checklist(data):
+    """data: dict clave->dict|None (None = acción falló/no disponible).
+
+    Devuelve lista de items {state,title,detail,argv}. Nunca marca
+    «ok» sin dato que lo respalde."""
+    data = data if isinstance(data, dict) else {}
+    status = _sub(data, "status")
+    tracking = _sub(data, "tracking")
+    items = []
+
+    # Modo de arranque
+    argv = ["marock-control", "--page", "dashboard"]
+    mode = status.get("boot_mode") if status else None
+    if mode == "secure":
+        items.append(_item("ok", "Modo Secure",
+                           "arrancaste desbloqueando el sistema "
+                           "cifrado con tu contraseña", argv))
+    elif mode == "normal":
+        items.append(_item("info", "Modo Normal",
+                           "funciona como Tails; las particiones "
+                           "cifradas de Marock quedan selladas, sin "
+                           "tocar", argv))
+    elif mode == "setup":
+        items.append(_item("warn", "Modo Setup",
+                           "primer arranque: completa el asistente "
+                           "TTY para crear tu contraseña de arranque",
+                           argv))
+    else:
+        items.append(_unknown("Modo de arranque", argv))
+
+    # Tor
+    argv = ["marock-tor"]
+    tor = _sub(data, "tor")
+    bootstrap = tor.get("bootstrap_percent") if tor else None
+    tor_active = status.get("tor_active") if status else None
+    if isinstance(bootstrap, int) and bootstrap >= 100:
+        items.append(_item("ok", "Tor conectado",
+                           "bootstrap 100%; tu tráfico sale por Tor",
+                           argv))
+    elif tor_active is True:
+        detail = ("el servicio Tor está activo"
+                  + (" (bootstrap %d%%, espera a que complete)"
+                     % bootstrap if isinstance(bootstrap, int)
+                     else "; aún sin confirmar bootstrap"))
+        items.append(_item("warn" if isinstance(bootstrap, int)
+                           else "info", "Tor en marcha", detail, argv))
+    elif tor_active is False:
+        items.append(_item("bad", "Tor no está activo",
+                           "sin Tor no hay anonimato de red; revisa "
+                           "la conexión en la pantalla de bienvenida "
+                           "de Tails/Marock", argv))
+    else:
+        items.append(_unknown("Tor", argv))
+
+    # Cortafuegos
+    argv = ["marock-control", "--page", "firewall"]
+    fw = status.get("firewall_mode") if status else None
+    if fw in ("secure", "lockdown"):
+        items.append(_item("ok", "Cortafuegos %s" % fw,
+                           "salida denegada por defecto; solo Tor "
+                           "sale a la red", argv))
+    elif fw == "normal":
+        items.append(_item("warn", "Cortafuegos normal",
+                           "modo compatible con Tails (portales "
+                           "cautivos funcionan); en Secure Mode se "
+                           "endurece solo", argv))
+    else:
+        items.append(_unknown("Cortafuegos", argv))
+
+    # Cámara / micrófono / GPS / Bluetooth (tracking_status)
+    argv = ["marock-control", "--page", "privacy"]
+
+    def _enabled(section):
+        sub = _sub(tracking, section) if tracking else None
+        if sub is None:
+            return None
+        value = sub.get("enabled")
+        return value if isinstance(value, bool) else None
+
+    camera = _enabled("camera")
+    if camera is False:
+        items.append(_item("ok", "Cámara desactivada",
+                           "módulo uvcvideo no cargado", argv))
+    elif camera is True:
+        items.append(_item("warn", "Cámara activa",
+                           "puedes desactivarla a nivel sistema en "
+                           "Privacidad", argv))
+    else:
+        items.append(_unknown("Cámara", argv))
+
+    mic = _enabled("mic")
+    if mic is False:
+        items.append(_item("ok", "Micrófono silenciado",
+                           "captura en mute (el mic interno comparte "
+                           "chip con los altavoces)", argv))
+    elif mic is True:
+        items.append(_item("warn", "Micrófono activo",
+                           "puedes silenciarlo a nivel sistema en "
+                           "Privacidad", argv))
+    else:
+        items.append(_unknown("Micrófono", argv))
+
+    gps = _enabled("gps")
+    if gps is False:
+        items.append(_item("ok", "Ubicación (GPS) desactivada",
+                           "geoclue enmascarado; sin geolocalización "
+                           "por Wi-Fi/IP a nivel sistema", argv))
+    elif gps is True:
+        items.append(_item("warn", "Ubicación activa",
+                           "desactívala en Privacidad para cortar la "
+                           "geolocalización del sistema", argv))
+    else:
+        items.append(_unknown("Ubicación (GPS)", argv))
+
+    bt = _enabled("bluetooth")
+    if bt is False:
+        items.append(_item("ok", "Bluetooth desactivado",
+                           "apagado automáticamente al arrancar",
+                           argv))
+    elif bt is True:
+        items.append(_item("warn", "Bluetooth activo",
+                           "emite identificadores de radio; apágalo "
+                           "en Privacidad si no lo necesitas", argv))
+    else:
+        items.append(_unknown("Bluetooth", argv))
+
+    # Aleatorización MAC Wi-Fi
+    mac = tracking.get("wifi_mac_randomization") if tracking else None
+    if isinstance(mac, dict) and mac:
+        items.append(_item("ok", "MAC Wi-Fi aleatoria",
+                           "configurada en NetworkManager (%s)"
+                           % ", ".join(sorted(mac)), argv))
+    elif isinstance(mac, dict):
+        items.append(_item("warn", "MAC Wi-Fi sin confirmar",
+                           "no se encontró configuración de "
+                           "aleatorización en NetworkManager", argv))
+    else:
+        items.append(_unknown("MAC Wi-Fi aleatoria", argv))
+
+    # Particiones cifradas (solo metadatos; nada se desbloquea aquí)
+    argv = ["marock-control", "--page", "encryption"]
+    enc = _sub(data, "encryption")
+    parts = _sub(enc, "partitions") if enc else None
+    if parts is not None:
+        boot = _sub(parts, "boot")
+        system = _sub(parts, "system")
+        if boot and boot.get("luks") and system \
+                and system.get("luks"):
+            items.append(_item("ok", "Arranque y sistema cifrados",
+                               "particiones BOOT y SYSTEM en LUKS2 "
+                               "(comprobado sin desbloquear nada)",
+                               argv))
+        elif boot or system:
+            items.append(_item("warn", "Cifrado parcial",
+                               "alguna partición Marock no aparece "
+                               "como LUKS2; revisa Cifrado", argv))
+        else:
+            items.append(_item("info", "Sin particiones Marock",
+                               "esta USB aún no se ha aprovisionado "
+                               "(o es la ISO de transporte); el "
+                               "asistente de primer arranque las crea",
+                               argv))
+    else:
+        items.append(_unknown("Particiones cifradas", argv))
+
+    # Persistencia cifrada
+    argv = ["marock-control", "--page", "persistence"]
+    persist = _sub(data, "persistence")
+    if persist is None:
+        items.append(_unknown("Persistencia cifrada", argv))
+    elif persist.get("exists") and persist.get("mounted"):
+        items.append(_item("ok", "Persistencia desbloqueada",
+                           "tus datos persistentes están montados",
+                           argv))
+    elif persist.get("exists"):
+        items.append(_item("info", "Persistencia sellada",
+                           "existe pero no está abierta; se abre con "
+                           "su propia frase de paso, nunca sola",
+                           argv))
+    else:
+        items.append(_item("info", "Sin persistencia",
+                           "sesión amnésica: al apagar no queda "
+                           "nada. Puedes crearla en Persistencia",
+                           argv))
+
+    # Duress PIN
+    argv = ["marock-control", "--page", "duress"]
+    duress = _sub(data, "duress")
+    if duress is None:
+        items.append(_unknown("Duress PIN", argv))
+    elif duress.get("configured"):
+        items.append(_item("ok", "Duress PIN configurado",
+                           "listo para cortar red y apagar bajo "
+                           "coacción", argv))
+    else:
+        items.append(_item("info", "Duress PIN sin configurar",
+                           "opcional: un PIN que corta la red, "
+                           "bloquea y apaga si te obligan", argv))
+
+    # Killswitch (opcional, apagado por defecto)
+    argv = ["marock-killswitch"]
+    kill = _sub(data, "killswitch")
+    if kill is None:
+        items.append(_unknown("Killswitch", argv))
+    elif kill.get("triggered"):
+        items.append(_item("bad", "Killswitch ACTIVADO",
+                           "la red está cortada hasta que restaures "
+                           "a mano", argv))
+    elif kill.get("enabled"):
+        items.append(_item("ok", "Killswitch armado",
+                           "si Tor cae, corta toda la red", argv))
+    else:
+        items.append(_item("info", "Killswitch desarmado",
+                           "opcional y apagado por defecto; ármalo "
+                           "solo si quieres corte total si Tor cae",
+                           argv))
+
+    return items
+
+
+def checklist_summary(items):
+    counts = {}
+    for item in items:
+        counts[item["state"]] = counts.get(item["state"], 0) + 1
+    return counts
+
+
+def format_checklist_text(items):
+    lines = ["ML — Marock Linux · checklist de primera sesión", ""]
+    for item in items:
+        lines.append("%s %s — %s" % (STATE_SYMBOL[item["state"]],
+                                     item["title"], item["detail"]))
+    counts = checklist_summary(items)
+    lines.append("")
+    lines.append("Resumen: %s" % ", ".join(
+        "%s %d" % (STATE_SYMBOL[s], counts[s])
+        for s in ("ok", "warn", "bad", "info", "unknown")
+        if counts.get(s)))
+    return "\n".join(lines)
+
+
+def fetch_all(call=None, wait_seconds=0, sleep=time.sleep):
+    """Consulta las acciones readonly; cada fallo deja None en su
+    clave (el checklist lo muestra como desconocido). Con
+    wait_seconds > 0 reintenta mientras el agente no responda a
+    `status` (autostart: agentd puede tardar en levantar)."""
+    call = call or agent_call
+    deadline = time.monotonic() + max(0, wait_seconds)
+    while True:
+        data = {}
+        for key, action in FETCH_ACTIONS.items():
+            try:
+                data[key] = call(action)
+            except Exception:
+                data[key] = None
+        if data.get("status") is not None \
+                or time.monotonic() >= deadline:
+            return data
+        sleep(1.0)
+
+
+# ----------------------------------------------------------------------
+# GUI Gtk3
+# ----------------------------------------------------------------------
+
+def run_gui(autostart=False):
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, GLib
+    except Exception as exc:
+        sys.stderr.write("Marock Welcome necesita Gtk 3 "
+                         "(python3-gi), no disponible: %s\n" % exc)
+        return 2
+
+    css = Gtk.CssProvider()
+    css.load_from_data(("""
+        window { background-color: %(bg)s; color: #ffffff; }
+        headerbar { background-color: %(surface)s; color: #ffffff;
+                    border-bottom: 1px solid %(border)s; }
+        headerbar .title { color: %(accent)s; font-weight: bold; }
+        headerbar .subtitle { color: %(muted)s; }
+        label { color: #ffffff; }
+        label.muted { color: %(muted)s; }
+        label.accent { color: %(accent)s; }
+        label.title { font-size: 28px; font-weight: bold; }
+        .card { background-color: %(surface)s;
+                border: 1px solid %(border)s; border-radius: 8px;
+                padding: 12px; }
+        button { background-color: %(surface)s; color: #ffffff;
+                 border: 1px solid %(border)s; border-radius: 6px;
+                 padding: 6px 12px; }
+        button:hover { border-color: %(accent)s; }
+        button.suggested-action { background-color: %(accent)s;
+                 color: #000000; font-weight: bold; }
+        checkbutton { color: #ffffff; }
+    """ % {"bg": COLOR_BG, "surface": COLOR_SURFACE,
+           "border": COLOR_BORDER, "accent": COLOR_ACCENT,
+           "muted": COLOR_MUTED}).encode("utf-8"))
+
+    win = Gtk.Window(title="Marock Welcome")
+    win.set_default_size(640, 720)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    Gtk.StyleContext.add_provider_for_screen(
+        win.get_screen(), css,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    header = Gtk.HeaderBar(title="Marock Welcome",
+                           subtitle="Primera sesión · checklist de "
+                                    "seguridad")
+    header.set_show_close_button(True)
+    win.set_titlebar(header)
+
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    root.set_border_width(16)
+    win.add(root)
+
+    def label(text, style=None, parent=None, wrap=True):
+        lbl = Gtk.Label(label=text, xalign=0)
+        if wrap:
+            lbl.set_line_wrap(True)
+        if style:
+            lbl.get_style_context().add_class(style)
+        (parent or root).pack_start(lbl, False, False, 0)
+        return lbl
+
+    label("ML", "title")
+    label("Bienvenido a Marock Linux", "accent")
+    label("Privacidad es arquitectura. La seguridad es verificación. "
+          "Esto es lo que Marock ha comprobado en esta sesión, sin "
+          "cambiar nada: cada fila abre la app donde tú decides.",
+          "muted")
+    label("Límites honestos: Marock es experimental, no una versión "
+          "estable ni auditada de forma independiente. No confíes "
+          "tu vida a él todavía.", "muted")
+
+    scrolled = Gtk.ScrolledWindow()
+    scrolled.set_policy(Gtk.PolicyType.NEVER,
+                        Gtk.PolicyType.AUTOMATIC)
+    list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    scrolled.add(list_box)
+    root.pack_start(scrolled, True, True, 0)
+    loading = label("Consultando al agente de Marock…", "muted",
+                    parent=list_box)
+
+    summary = label("", "muted")
+    summary.set_selectable(True)
+
+    check_seen = Gtk.CheckButton.new_with_mnemonic(
+        "_No mostrar de nuevo (sin persistencia de dotfiles "
+        "volverá en cada arranque: es la amnesia)")
+    check_seen.set_active(True)
+    root.pack_start(check_seen, False, False, 0)
+
+    buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    root.pack_start(buttons, False, False, 0)
+
+    def launch(argv):
+        try:
+            subprocess.Popen(argv, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as exc:
+            summary.set_text("No se pudo abrir %s: %s"
+                             % (argv[0], exc))
+
+    def finish(open_control=False):
+        if check_seen.get_active():
+            write_marker()
+        if open_control:
+            launch(["marock-control", "--page", "dashboard"])
+        Gtk.main_quit()
+
+    btn_refresh = Gtk.Button(label="_Actualizar checklist")
+    btn_refresh.set_use_underline(True)
+    buttons.pack_start(btn_refresh, False, False, 0)
+    btn_control = Gtk.Button(label="Abrir _Control Center")
+    btn_control.set_use_underline(True)
+    btn_control.connect("clicked", lambda *_: finish(True))
+    buttons.pack_start(btn_control, False, False, 0)
+    btn_start = Gtk.Button(label="_Empezar")
+    btn_start.set_use_underline(True)
+    btn_start.get_style_context().add_class("suggested-action")
+    btn_start.connect("clicked", lambda *_: finish(False))
+    buttons.pack_start(btn_start, True, True, 0)
+    win.connect("destroy", lambda *_: finish(False))
+
+    fetching = [False]
+
+    def render(items):
+        for child in list(list_box.get_children()):
+            list_box.remove(child)
+        for item in items:
+            card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                           spacing=10)
+            card.get_style_context().add_class("card")
+            symbol = Gtk.Label(label=STATE_SYMBOL[item["state"]])
+            symbol.set_markup(
+                '<span foreground="%s" size="large"><b>%s</b></span>'
+                % (STATE_COLOR[item["state"]],
+                   STATE_SYMBOL[item["state"]]))
+            card.pack_start(symbol, False, False, 0)
+            texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                            spacing=2)
+            title = Gtk.Label(label=item["title"], xalign=0)
+            title.set_markup("<b>%s</b>" % GLib.markup_escape_text(
+                item["title"]))
+            texts.pack_start(title, False, False, 0)
+            detail = Gtk.Label(label=item["detail"], xalign=0)
+            detail.set_line_wrap(True)
+            detail.get_style_context().add_class("muted")
+            texts.pack_start(detail, False, False, 0)
+            card.pack_start(texts, True, True, 0)
+            if item["argv"]:
+                btn = Gtk.Button(label="Abrir")
+                btn.get_accessible().set_name(
+                    "Abrir: %s" % item["title"])
+                btn.set_valign(Gtk.Align.CENTER)
+                btn.connect("clicked",
+                            lambda *_a, a=item["argv"]: launch(a))
+                card.pack_start(btn, False, False, 0)
+            list_box.pack_start(card, False, False, 0)
+        counts = checklist_summary(items)
+        summary.set_text("Resumen: " + " · ".join(
+            "%s %d" % (STATE_SYMBOL[s], counts[s])
+            for s in ("ok", "warn", "bad", "info", "unknown")
+            if counts.get(s)))
+        list_box.show_all()
+        fetching[0] = False
+        return False
+
+    def refresh():
+        if fetching[0]:
+            return
+        fetching[0] = True
+
+        def worker():
+            data = fetch_all(wait_seconds=15 if autostart else 3)
+            GLib.idle_add(render, build_checklist(data))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    btn_refresh.connect("clicked", lambda *_: refresh())
+    win.show_all()
+    refresh()
+    Gtk.main()
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="marock-welcome",
+        description="Bienvenida de primera sesión de Marock Linux "
+                    "con checklist de seguridad de solo lectura.")
+    parser.add_argument("--autostart", action="store_true",
+                        help="solo mostrar si no se ha visto antes "
+                             "(marcador ~/.config/marock/welcome-seen)")
+    parser.add_argument("--check", action="store_true",
+                        help="imprimir el checklist en texto y salir "
+                             "(sin GUI)")
+    args = parser.parse_args(argv)
+
+    if args.check:
+        data = fetch_all(wait_seconds=15 if args.autostart else 0)
+        items = build_checklist(data)
+        print(format_checklist_text(items))
+        if data.get("status") is None:
+            return 2
+        return 1 if any(i["state"] == "bad" for i in items) else 0
+
+    if not should_show(args.autostart,
+                       os.path.exists(marker_path())):
+        return 0
+    return run_gui(autostart=args.autostart)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

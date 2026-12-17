@@ -1,9 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock agent daemon AppArmor profile (enforce).
 # The daemon is the privileged backend for the Marock GUI tools: it loads
 # nft rules and delegates to /usr/local/lib/marock/*.py modules (camera/mic
-# system kill, per-app network, LUKS boot/persistence operations, duress).
-# The profile therefore grants the specific capabilities and paths those
-# jobs need, and nothing like general root filesystem access.
+# system kill, per-app network, LUKS boot/persistence operations, duress,
+# Tor control, signed-update checks, encrypted backup). The profile grants
+# the specific capabilities and paths those jobs need, and nothing like
+# general root filesystem access.
+#
+# Validated with apparmor_parser 4.1.0 (Debian trixie, the Tails 7.19.1
+# base) in --skip-kernel-load mode: parses clean. Runtime behaviour in
+# enforce on the Lenovo is still pending physical evidence; a denial
+# there must be fixed by narrowing/widening the exact rule, never by
+# switching the profile to complain mode in a shipped image.
+#
+# Residual risks AppArmor cannot remove here:
+#  * /dev/sd* rw is required for cryptsetup/sfdisk on the Marock USB,
+#    and AppArmor path mediation cannot tell the USB stick from an
+#    internal SATA disk. Device identity verification in the modules
+#    (labels/PARTUUID) is the primary control; this profile only keeps
+#    NVMe/eMMC/loop raw access out of reach.
+#  * "network inet stream" cannot be pinned to 127.0.0.1:9050/9051 with
+#    the trixie parser (no inet peer-addr conditional, verified). The
+#    daemon only ever dials loopback Tor control/SOCKS; the nft
+#    egress-deny firewall (only debian-tor uid leaves) is the backstop.
 #include <tunables/global>
 
 /usr/local/sbin/marock-agentd flags=(enforce) {
@@ -11,7 +31,10 @@
   #include <abstractions/python>
 
   # nft ruleset loading, module unload (camera/mic kill), LUKS device
-  # work via child tools, socket group ownership.
+  # work via child tools, socket group ownership. Deliberately NO
+  # setuid/setgid: the daemon never drops or raises uid (notify-send
+  # via runuser lives in the unconfined guards, not here; do not import
+  # marock.notify into the daemon without revisiting this profile).
   capability net_admin,
   capability sys_admin,
   capability sys_module,
@@ -19,43 +42,76 @@
   capability chown,
   capability fowner,
   capability kill,
-  capability setuid,
-  capability setgid,
 
-  # Unix socket server + nft netlink.
+  # Unix socket server + system/session bus, nft/iw netlink, Tor
+  # control port and SOCKS proxy on loopback. No DNS (curl resolves
+  # through Tor with --socks5-hostname), no IPv6, no ptrace.
   network unix stream,
   network netlink raw,
+  network inet stream,
+  deny network inet dgram,
+  deny network inet6 stream,
+  deny network inet6 dgram,
+  deny ptrace,
 
-  # Daemon code and delegated Marock modules.
+  # Daemon code and delegated Marock modules (read-only: a compromised
+  # daemon must not be able to rewrite its own code for next boot).
   /usr/local/sbin/marock-agentd r,
   /usr/local/lib/marock/ r,
   /usr/local/lib/marock/*.py r,
-  /usr/local/lib/marock/__pycache__/ rw,
-  /usr/local/lib/marock/__pycache__/*.pyc rw,
+  /usr/local/lib/marock/__pycache__/ r,
+  /usr/local/lib/marock/__pycache__/*.pyc r,
 
-  # Runtime socket and session state (tmpfs on the live system).
+  # Runtime socket and session state (tmpfs on the live system):
+  # agent.sock, alerts.json, killswitch-log.key, network-killed,
+  # stingray-state.json all live directly in /run/marock.
   /run/marock/ rw,
   /run/marock/agent.sock rw,
+  /run/marock/** rw,
   /etc/marock/ rw,
   /etc/marock/** rw,
 
   # Firewall templates it renders and loads.
   /etc/nftables/marock-firewall.nft r,
   /etc/nftables/marock-antichupon.nft r,
+  /etc/nftables/marock-killswitch.nft r,
+  /usr/share/nftables/** r,
 
   # System state it reads for status/stats.
   /proc/cmdline r,
   /proc/net/dev r,
-  /proc/*/status r,
+  /proc/net/arp r,
+  /proc/modules r,
+  /proc/mounts r,
+  /proc/uptime r,
+  /proc/[0-9]*/{status,stat,cmdline} r,
+  /etc/hostname r,
+  /etc/timezone r,
+  /etc/localtime r,
+  /usr/share/zoneinfo/** r,
+  /etc/resolv.conf r,
+  /usr/share/applications/ r,
+  /usr/share/applications/*.desktop r,
+  /dev/rfkill rw,
+  /sys/class/rfkill/*/state w,
   /sys/devices/** r,
   /sys/class/** r,
-  /sys/bus/** r,
+  /sys/bus/usb/** r,
   /run/systemd/system/** r,
   /run/dbus/system_bus_socket rw,
+  /run/udev/** r,
+  /run/udev/control rw,
+  # Session bus / audio sockets for nmcli, wpctl, dconf children.
+  /run/user/*/bus rw,
+  /run/user/*/pipewire-* rw,
+  /run/user/*/pulse/** rw,
+  # 0600 passphrase keyfiles (encryption/persistence/backup modules).
+  /tmp/marock-key-* rw,
+  /tmp/marock-persist-* rw,
+  /tmp/marock-backup-* rw,
 
-  # Camera/mic system kill (privacy module): device nodes + sysfs binds.
-  /dev/video* rw,
-  /dev/media* rw,
+  # Camera/mic system kill (privacy module): module unload + sysfs
+  # unbind + USBGuard; the daemon never opens a video device node.
   /dev/snd/* rw,
   /sys/devices/**/bind w,
   /sys/devices/**/unbind w,
@@ -63,20 +119,39 @@
   /sys/devices/**/remove w,
 
   # Encrypted storage operations (encryption/persistence modules):
-  # block devices of the Marock USB and device-mapper control.
+  # the Marock USB presents as /dev/sd*; internal NVMe/eMMC and loop
+  # devices are intentionally NOT reachable from the daemon.
   /dev/sd* rw,
-  /dev/nvme* rw,
-  /dev/mmcblk* rw,
   /dev/mapper/* rw,
   /dev/mapper/control rw,
-  /dev/loop* rw,
   /dev/urandom r,
   /dev/random r,
   /dev/null rw,
   /dev/zero r,
 
+  # Persistence mount lifecycle. Without explicit mount rules AppArmor
+  # denies mount(2) outright, so these are pinned to the exact mapper,
+  # fstype, options and mountpoints persistence.py uses; the bind
+  # target is the Persistent directory only, never the whole home.
+  mount fstype=ext4 options=(rw,nosuid,nodev) /dev/mapper/marock-persistence -> /live/persistence/marock/,
+  mount options=(bind) /live/persistence/marock/Persistent/ -> /home/amnesia/Persistent/,
+  umount /live/persistence/marock/,
+  umount /home/amnesia/Persistent/,
+  /home/amnesia/Persistent/ rw,
+
+  # systemctl mask/unmask/enable writes exactly these symlinks
+  # (bluetooth/GPS kill, ModemManager kill, Tor rotation timer).
+  /etc/systemd/system/ r,
+  /etc/systemd/system/bluetooth.service rw,
+  /etc/systemd/system/geoclue.service rw,
+  /etc/systemd/system/iio-sensor-proxy.service rw,
+  /etc/systemd/system/ModemManager.service rw,
+  /etc/systemd/system/timers.target.wants/ r,
+  /etc/systemd/system/timers.target.wants/marock-tor-rotate.timer rw,
+
   # Child tools, inheriting this profile (no shell is ever invoked by
-  # the daemon itself; modules use argv-list subprocesses only).
+  # the daemon itself; modules use argv-list subprocesses only, and
+  # no module execs python3, so the interpreter is not grantable).
   /usr/sbin/nft ix,
   /usr/sbin/cryptsetup ix,
   /sbin/cryptsetup ix,
@@ -95,10 +170,90 @@
   /usr/bin/umount ix,
   /usr/sbin/mkfs.ext4 ix,
   /sbin/mkfs.ext4 ix,
-  /usr/bin/python3* ix,
+  /usr/bin/nmcli ix,
+  /usr/sbin/rfkill ix,
+  /usr/bin/rfkill ix,
+  /usr/sbin/ip ix,
+  /usr/bin/ip ix,
+  /usr/sbin/iw ix,
+  /usr/bin/lsusb ix,
+  /usr/bin/mmcli ix,
+  /usr/sbin/blkid ix,
+  /usr/sbin/sfdisk ix,
+  /usr/bin/wpctl ix,
+  /usr/bin/amixer ix,
+  /usr/bin/loginctl ix,
+  /usr/bin/dconf ix,
+  /usr/bin/sync ix,
+  /usr/bin/wl-copy ix,
+  /usr/bin/xclip ix,
+  /usr/bin/curl ix,
+  /usr/bin/openssl ix,
+  /usr/bin/pactl ix,
+  /usr/sbin/partprobe ix,
+  /usr/bin/pgrep ix,
+  /usr/sbin/usbguard ix,
+  /usr/bin/usbguard ix,
+  /usr/sbin/wipefs ix,
+  /usr/bin/mountpoint ix,
+  /usr/bin/gpg ix,
+  /usr/bin/age ix,
 
-  # Deny the live user's home and persistence plaintext by default;
-  # modules that must mount persistence do so under /run/marock.
-  deny /home/** rwklx,
+  # Tor control/consensus/geoip + bridge config (torctl module).
+  # torrc is read-only here: bridges toggle via the control port.
+  /etc/tor/torrc r,
+  /etc/tor/torrc.d/ r,
+  /etc/tor/torrc.d/*.conf r,
+  /var/lib/tor/cached-consensus r,
+  /var/lib/tor/cached-microdesc-consensus r,
+  /var/lib/tor/geoip r,
+  /var/lib/tor/control_auth_cookie r,
+  /run/tor/control.authcookie r,
+  /usr/share/tor/geoip r,
+
+  # Marock persistence + per-app menu overrides (appnet module).
+  # Only Marock's own subtree, never all persistence plaintext; the
+  # duress copy in stock Tails persistence is a single named file.
+  /live/persistence/marock/ rw,
+  /live/persistence/marock/** rw,
+  /live/persistence/TailsData_unlocked/ r,
+  /live/persistence/TailsData_unlocked/marock-duress.json rw,
+  /live/persistence/TailsData_unlocked/marock-duress.json.tmp rw,
+  /home/amnesia/.local/ rw,
+  /home/amnesia/.local/share/ rw,
+  /home/amnesia/.local/share/applications/ rw,
+  /home/amnesia/.local/share/applications/*.desktop rw,
+  /home/amnesia/.local/share/applications/.marock-override-*.tmp rw,
+  # modprobe reads every conf in the directory; writes stay Marock-only.
+  /etc/modprobe.d/ r,
+  /etc/modprobe.d/*.conf r,
+  /etc/modprobe.d/marock-*.conf rw,
+  /etc/dconf/db/local.d/ rw,
+  /etc/dconf/db/local.d/* rw,
+  /etc/dconf/db/local rw,
+  /etc/dconf/db/local.tmp rw,
+  /etc/NetworkManager/NetworkManager.conf r,
+  /etc/NetworkManager/conf.d/ r,
+  /etc/NetworkManager/conf.d/*.conf r,
+
+  # Signed-update artifact verification hashes a downloaded image in
+  # user download areas: read-only and name-pinned to Marock images,
+  # never a blanket read of the home directory.
+  /home/amnesia/**/marock-*.{iso,img} r,
+  /media/**/marock-*.{iso,img} r,
+  /run/media/**/marock-*.{iso,img} r,
+
+  # Encrypted backup (backup module): ciphertext only, name-pinned,
+  # on a second removable device; plaintext source is the Marock
+  # persistence subtree already granted above.
+  /media/amnesia/ r,
+  /media/amnesia/*/ r,
+  /media/amnesia/*/marock-backup-*.tar.{gpg,age} rw,
+  /media/amnesia/*/marock-backup-*.tar.{gpg,age}.part rw,
+
+  # Everything not granted above is denied by default (in particular
+  # the rest of /home); these are explicit belt-and-braces denies.
   deny /root/** rwklx,
+  deny /etc/shadow* rwklx,
+  deny /etc/gshadow* rwklx,
 }

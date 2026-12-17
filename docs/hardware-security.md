@@ -1,5 +1,10 @@
 # Hardware security: USB, DMA and IOMMU
 
+> **Design/model document** (Tails 7.19 baseline; current base 7.19.1).
+> Present-tense statements describe the intended model; implementation
+> is experimental and not yet leak-/hardware-tested end to end. Current
+> state: `README.md` honest limits.
+
 Owner: Agent 23. Applies to Marock Secure Mode on the installed-USB layout
 (see `docs/BASELINE.md`); Normal Mode keeps upstream Tails behaviour
 unchanged. Target: Lenovo IdeaPad L340-15API (AMD Ryzen 7 3700U, Radeon

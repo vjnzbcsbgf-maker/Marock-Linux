@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Control Center — GUI de privacidad y cifrado de Marock Linux.
 
 Python3 + Gtk3 (gi.repository), sin dependencias externas.
@@ -6,16 +8,34 @@ Toda operación privilegiada va al daemon marock-agentd por el socket
 /run/marock/agent.sock (JSON por línea). Esta GUI NUNCA accede
 directamente a las particiones cifradas; en Normal Mode el sistema
 funciona sin tocar BOOT/SYSTEM/persistencia cifrados.
+
+Las llamadas al daemon son asíncronas (hilo + GLib.idle_add) para que
+la interfaz nunca se congele esperando al socket.
 """
 import argparse
+import gettext
 import json
 import os
 import socket
 import sys
+import threading
 
 SOCKET_PATH = "/run/marock/agent.sock"
+
+# i18n: dominio "marock"; sin catálogo .mo instalado, gettext devuelve
+# el español original (fallback). Las cadenas envueltas en _() son
+# extraíbles con xgettext; en mnemónicos ("_Panel") la traducción
+# debe conservar el "_" delante de la tecla de acceso.
+try:
+    _ = gettext.translation(
+        "marock",
+        localedir=os.environ.get("MAROCK_LOCALEDIR", "/usr/share/locale"),
+        fallback=True).gettext
+except Exception:  # nunca romper la GUI por i18n
+    def _(text):
+        return text
 PAGES = ["dashboard", "firewall", "appnet", "privacy",
-         "encryption", "persistence", "duress"]
+         "encryption", "persistence", "duress", "updates"]
 
 
 # ---------------------------------------------------------------- daemon
@@ -45,9 +65,12 @@ def agent_call(action, params=None, timeout=30):
         resp = json.loads(buf.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
         raise AgentError("Respuesta inválida del agente: %s" % exc)
+    if not isinstance(resp, dict):
+        raise AgentError("Respuesta inválida del agente: no es un objeto")
     if not resp.get("ok"):
         raise AgentError(resp.get("error") or "Error desconocido del agente")
-    return resp.get("data") or {}
+    data = resp.get("data")
+    return data if isinstance(data, dict) else {}
 
 
 def boot_mode():
@@ -74,30 +97,334 @@ def fmt_bytes(n):
     return "—"
 
 
+def welcome_marker_path():
+    """Marcador de «bienvenida ya vista» (primer arranque)."""
+    return os.path.join(os.path.expanduser("~"), ".config", "marock",
+                        "welcome-seen")
+
+
+def state_text(value, on_text, off_text):
+    """None = desconocido; nunca afirmar "desactivado" sin datos."""
+    if value is None:
+        return _("desconocido (sin datos del agente)")
+    return on_text if value else off_text
+
+
+def encryption_lines(st):
+    """encryption_status.partitions es un dict {boot,system,persistence}
+    con un dict o None por clave (no una lista)."""
+    parts = st.get("partitions") if isinstance(st, dict) else None
+    names = {"boot": "BOOT", "system": "SYSTEM",
+             "persistence": "Persistencia"}
+    lines = []
+    if isinstance(parts, dict):
+        for key in ("boot", "system", "persistence"):
+            part = parts.get(key)
+            if isinstance(part, dict):
+                lines.append("%s: %s%s" % (
+                    names.get(key, key),
+                    "LUKS2" if part.get("luks") else _("sin cifrar"),
+                    _(" (montada)") if part.get("mounted") else ""))
+    elif isinstance(parts, list):  # tolerar agentes viejos
+        for part in parts:
+            if isinstance(part, dict):
+                lines.append("%s: %s%s" % (
+                    part.get("name", "?"),
+                    "LUKS2" if part.get("luks") else _("sin cifrar"),
+                    _(" (montada)") if part.get("mounted") else ""))
+    return lines
+
+
+def passphrase_error(new, confirm=None, min_len=14):
+    """Validación local en español; el daemon revalida siempre."""
+    if len(new or "") < min_len:
+        return (_("La frase de paso debe tener al menos %d caracteres.")
+                % min_len)
+    if confirm is not None and new != confirm:
+        return _("La frase de paso no coincide con su confirmación.")
+    return None
+
+
+def pin_error(pin):
+    if not (pin or "").isdigit() or not 4 <= len(pin) <= 12:
+        return _("El PIN debe tener entre 4 y 12 dígitos.")
+    return None
+
+
+def sha256_error(text):
+    """SHA-256 esperado: 64 hex minúsculas; el daemon revalida."""
+    import re
+    if not re.match(r"^[0-9a-f]{64}$", (text or "").strip()):
+        return _("El SHA-256 debe ser 64 caracteres hexadecimales "
+                 "en minúsculas.")
+    return None
+
+
+def update_status_lines(st):
+    """Líneas de estado de actualizaciones (pura, sin Gtk).
+
+    Sin llave de release fijada se dice claramente: las comprobaciones
+    fallan cerradas, nunca se finge «estás al día»."""
+    st = st if isinstance(st, dict) else {}
+    lines = [
+        _("Versión instalada: %s (seguridad %s)") % (
+            st.get("current_version") or _("desconocida"),
+            st.get("current_security_version")
+            if st.get("current_security_version") is not None
+            else _("desconocida")),
+        _("Canal: %s") % (st.get("channel") or _("desconocido")),
+        _("Última comprobación: %s") % (
+            st.get("last_check_utc") or _("nunca")),
+    ]
+    if st.get("last_seen_version"):
+        lines.append(_("Última versión vista: %s")
+                     % st["last_seen_version"])
+    if st.get("release_key_pinned"):
+        lines.append(_("Llave de firma fijada: %s") % (
+            st.get("release_key_fingerprint") or _("sí")))
+    else:
+        lines.append(_("⚠ Sin llave pública de release fijada: las "
+                       "comprobaciones de actualización están "
+                       "deshabilitadas (fallan cerradas) hasta la "
+                       "ceremonia de llaves offline."))
+    lines.append(_("Actualización automática: nunca. Marock solo "
+                   "comprueba y verifica; instalar es tu decisión."))
+    return lines
+
+
+def update_check_lines(result):
+    """(titular, líneas) de un update_check correcto (pura, sin Gtk).
+
+    Solo se llama con ok=True del daemon; los errores se muestran
+    verbatim aparte, jamás como «estás al día»."""
+    result = result if isinstance(result, dict) else {}
+    if result.get("update_available"):
+        headline = _("Actualización disponible: %s (canal %s, "
+                     "seguridad %s, firma verificada)") % (
+            result.get("latest_version"), result.get("channel"),
+            result.get("security_version"))
+    else:
+        headline = _("Sin actualización nueva: la última versión "
+                     "firmada es %s y ya la tienes (firma "
+                     "verificada).") % result.get("latest_version")
+    lines = []
+    for art in result.get("artifacts") or []:
+        if not isinstance(art, dict):
+            continue
+        lines.append("%s (%s, %s)\n  %s\n  SHA-256: %s" % (
+            art.get("name"), art.get("kind"),
+            fmt_bytes(art.get("size")), art.get("url"),
+            art.get("sha256")))
+    if result.get("notes_url"):
+        lines.append(_("Notas: %s") % result["notes_url"])
+    lines.append(_("Descarga el artefacto, verifica su SHA-256 aquí "
+                   "abajo y flashea según la documentación. Marock "
+                   "no instala nada solo."))
+    return headline, lines
+
+
+# ------------------------------------------------------- postura (pura)
+def _enabled_value(value):
+    """True/False/None desde un bool o un dict {'enabled': ...}."""
+    if isinstance(value, dict):
+        value = value.get("enabled")
+    if value is None:
+        return None
+    return bool(value)
+
+
+def _first(mapping, keys):
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+    return None
+
+
+def posture_score(status, tracking):
+    """Puntuación de postura de seguridad 0-100 (función pura, sin Gtk).
+
+    Lee defensivamente los dicts de ``status`` y ``tracking_status``
+    del daemon; los campos ausentes se omiten y el total se
+    reescala a 100, pero un campo presente y desconocido (None)
+    cuenta 0 dentro de su peso, sin inflar la nota. Pesos: modo
+    Secure 20, Tor 20, cámara
+    apagada 10, micrófono apagado 10, GPS apagado 10, Bluetooth
+    apagado 10, firewall Lockdown 20 / Secure 15 / Normal 5 (si el
+    campo está presente; si no, se omite y se reescala).
+
+    Devuelve {"score": int, "level": texto_es, "unknown_count": int,
+    "coverage": int 0-100 (% de comprobaciones con datos),
+    "checks": [(ok|None, texto_es), ...],
+    "recommendations": [texto_es, ...], "recommendation": texto_es}.
+    """
+    status = status if isinstance(status, dict) else {}
+    tracking = tracking if isinstance(tracking, dict) else {}
+    checks = []          # (ok, texto)
+    lost = []            # (puntos_perdidos, orden, recomendación)
+    earned = 0
+    maximum = 0
+    order = [0]
+
+    def add(ok, weight, points, label_ok, label_fail, recommendation=None,
+            label_unknown=None, priority=0):
+        nonlocal earned, maximum
+        if ok is None:
+            if label_unknown:
+                maximum += weight  # desconocido: 0 puntos, no se omite
+                checks.append((None, label_unknown))
+            return
+        maximum += weight
+        earned += points if ok else 0
+        checks.append((ok, label_ok if ok else label_fail))
+        if not ok and recommendation:
+            order[0] += 1
+            # Puntos realmente perdidos (antes: weight-points, que en
+            # checks todo-o-nada daba 0 y enterraba la recomendación).
+            lost.append((weight + priority, order[0], recommendation))
+
+    # Modo de arranque (20)
+    mode = _first(status, ("boot_mode", "mode"))
+    mode = mode.lower() if isinstance(mode, str) else None
+    if mode in ("secure", "normal"):
+        add(mode == "secure", 20, 20,
+            _("Modo Secure activado"),
+            _("Modo Normal (particiones cifradas sin tocar)"),
+            _("Arranca en modo Secure cuando necesites el cifrado y la "
+              "persistencia de Marock."))
+    # Tor (20)
+    if status:
+        tor = _enabled_value(_first(status, ("tor", "tor_active")))
+        add(tor, 20, 20,
+            _("Tor conectado"),
+            _("Tor sin conexión"),
+            _("Espera a que Tor conecte; sin Tor no hay anonimato de red."),
+            label_unknown=_("Tor: sin datos"), priority=5)
+        # Cámara / micrófono apagados (10 + 10)
+        cam = _enabled_value(_first(status, ("camera", "camera_enabled")))
+        add(None if cam is None else not cam, 10, 10,
+            _("Cámara desactivada a nivel sistema"),
+            _("Cámara activada"),
+            _("Desactiva la cámara en «Cámara y Micrófono» si no la usas."),
+            label_unknown=_("Cámara: sin datos"))
+        mic = _enabled_value(_first(status, ("mic", "mic_enabled",
+                                             "microphone")))
+        add(None if mic is None else not mic, 10, 10,
+            _("Micrófono desactivado a nivel sistema"),
+            _("Micrófono activado"),
+            _("Desactiva el micrófono en «Cámara y Micrófono» si no lo usas."),
+            label_unknown=_("Micrófono: sin datos"))
+    # GPS / Bluetooth apagados (10 + 10, desde tracking_status)
+    if tracking:
+        gps = _enabled_value(_first(tracking, ("gps", "gps_enabled",
+                                               "location")))
+        add(None if gps is None else not gps, 10, 10,
+            _("GPS / ubicación desactivado"),
+            _("GPS / ubicación activado"),
+            _("Desactiva el GPS/ubicación para no filtrar dónde estás."),
+            label_unknown=_("GPS / ubicación: sin datos"))
+        bt = _enabled_value(_first(tracking, ("bluetooth",
+                                              "bluetooth_enabled")))
+        add(None if bt is None else not bt, 10, 10,
+            _("Bluetooth desactivado"),
+            _("Bluetooth activado"),
+            _("Apaga el Bluetooth: su radio puede delatar tu presencia."),
+            label_unknown=_("Bluetooth: sin datos"))
+    # Firewall (Lockdown 20 / Secure 15 / Normal 5; omitir si ausente)
+    fw = _first(status, ("firewall_mode", "firewall"))
+    if isinstance(fw, dict):
+        fw = fw.get("mode")
+    fw = fw.lower() if isinstance(fw, str) else None
+    if fw in ("lockdown", "secure", "normal"):
+        points = {"lockdown": 20, "secure": 15, "normal": 5}[fw]
+        # Secure/Lockdown cuentan como ✓; Normal como ✗ (pero suma 5).
+        maximum += 20
+        earned += points
+        checks.append((fw != "normal",
+                       _("Firewall en modo %s") % fw.capitalize()))
+        if fw == "normal":
+            order[0] += 1
+            lost.append((20 - points, order[0],
+                         _("Sube el firewall a Secure o Lockdown en "
+                           "«Firewall y Anti-Chupón».")))
+
+    score = int(round(100.0 * earned / maximum)) if maximum else 0
+    recommendations = [rec for _pts, _ord, rec in
+                       sorted(lost, key=lambda item: (-item[0], item[1]))]
+    if recommendations:
+        top = recommendations[0]
+    elif any(ok is None for ok, _text in checks):
+        top = _("Faltan datos del agente: comprueba que marock-agentd "
+                "está en marcha.")
+    elif maximum:
+        top = _("Sin recomendaciones urgentes: la postura es buena.")
+    else:
+        top = _("Sin datos del agente: comprueba que marock-agentd "
+                "está en marcha.")
+    unknown_count = sum(1 for ok, _t in checks if ok is None)
+    coverage = (int(round(100.0 * (len(checks) - unknown_count)
+                           / len(checks))) if checks else 0)
+    return {"score": score, "level": posture_level(score, bool(checks)),
+            "unknown_count": unknown_count, "coverage": coverage,
+            "checks": checks, "recommendations": recommendations,
+            "recommendation": top}
+
+
+def posture_level(score, has_data=True):
+    """Nivel textual de la postura (pura, traducible)."""
+    if not has_data:
+        return _("sin datos")
+    if score >= 90:
+        return _("excelente")
+    if score >= 75:
+        return _("buena")
+    if score >= 50:
+        return _("media")
+    if score >= 25:
+        return _("baja")
+    return _("crítica")
+
+
 # ------------------------------------------------------------------- GUI
 def run_gui(start_page):
     try:
         import gi
         gi.require_version("Gtk", "3.0")
-        from gi.repository import Gtk, GLib
+        from gi.repository import Gdk, Gtk, GLib
     except Exception as exc:  # Gtk ausente: error claro, sin traceback feo
         sys.stderr.write(
             "Marock Control Center necesita Gtk 3 (python3-gi), "
             "no disponible en este sistema: %s\n" % exc)
         return 2
 
+    # Branding compartido Marock (mismo en todas las apps ML).
     css = b"""
-    window { background-color: #000000; }
-    label, button, entry, combobox, checkbutton, radiobutton { color: #ffffff; }
-    button { background-color: #1a1a1a; border: 1px solid #444444;
+    * { background-image: none; }
+    window, dialog, notebook, scrolledwindow, viewport, stack,
+    headerbar, messagedialog { background-color: #000000; color: #ffffff; }
+    window { background-color: #000000; color: #ffffff; }
+    headerbar { background-color: #111111; color: #ffffff;
+                border-bottom: 1px solid #333333; }
+    label, button, entry, combobox, checkbutton, radiobutton
+        { color: #ffffff; }
+    button { background-color: #111111; border: 1px solid #333333;
              border-radius: 6px; padding: 6px 14px; }
-    button:hover { background-color: #2a2a2a; }
-    entry { background-color: #111111; border: 1px solid #444444; }
-    .title { font-size: 28px; font-weight: bold; }
-    .subtitle { color: #aaaaaa; }
-    .danger { color: #ff5555; font-weight: bold; }
-    .ok { color: #55ff88; }
-    notebook tab { background-color: #111111; color: #ffffff; padding: 8px; }
+    button:hover { background-color: #1c1c1c; }
+    button:disabled { color: #9e9e9e; }
+    entry { background-color: #111111; border: 1px solid #333333; }
+    switch:checked { background-color: #00e5ff; }
+    .title { font-size: 26px; font-weight: bold; color: #ffffff; }
+    .subtitle { color: #9e9e9e; }
+    .danger { color: #ff5252; font-weight: bold; }
+    .ok { color: #3ddc84; }
+    .warn { color: #ffb300; }
+    .accent { color: #00e5ff; font-weight: bold; }
+    .card { background-color: #0d0d0d; border: 1px solid #262626;
+            border-radius: 10px; padding: 12px; }
+    .score { font-size: 44px; font-weight: bold; }
+    notebook, notebook header { background-color: #000000; }
+    notebook tab { background-color: #111111; color: #ffffff;
+                   padding: 8px; border: 1px solid #333333; }
+    notebook tab:checked { color: #00e5ff; }
     """
     provider = Gtk.CssProvider()
     provider.load_from_data(css)
@@ -107,18 +434,53 @@ def run_gui(start_page):
 
     class App(Gtk.Window):
         def __init__(self):
-            super().__init__(title="Marock Control Center")
-            self.set_default_size(880, 620)
+            super().__init__(title="ML · Marock Control Center")
+            self.set_default_size(920, 640)
+            self.set_position(Gtk.WindowPosition.CENTER)
+            self.set_icon_name("security-high")
+            header = Gtk.HeaderBar()
+            header.set_title("ML · Marock Control Center")
+            header.set_subtitle("Privacidad y cifrado — Marock Linux")
+            header.set_show_close_button(True)
+            self.set_titlebar(header)
+
+            self._pending = 0
+            self._syncing_switches = False
+            self._refresh_busy = set()
+            self._refresh_queued = set()
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.add(root)
             self.notebook = Gtk.Notebook()
-            self.add(self.notebook)
+            root.pack_start(self.notebook, True, True, 0)
+            status_bar = Gtk.Box(
+                orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            status_bar.set_border_width(6)
+            self.spinner = Gtk.Spinner()
+            self.status_label = Gtk.Label(label="", xalign=0)
+            try:
+                self.status_label.get_accessible().set_name(
+                    _("Estado del agente de Marock"))
+                self.spinner.get_accessible().set_name(
+                    _("Consultando al agente"))
+            except Exception:
+                pass
+            self.status_label.get_style_context().add_class("subtitle")
+            status_bar.pack_start(self.spinner, False, False, 0)
+            status_bar.pack_start(self.status_label, True, True, 0)
+            root.pack_start(status_bar, False, False, 0)
+
+            # Mnemónicos de pestaña únicos: P, F, e, C, i, s, D, A.
             self.builders = {
-                "dashboard": ("Panel", self.page_dashboard),
-                "firewall": ("Firewall y Anti-Chupón", self.page_firewall),
-                "appnet": ("Red por App", self.page_appnet),
-                "privacy": ("Cámara y Micrófono", self.page_privacy),
-                "encryption": ("Cifrado", self.page_encryption),
-                "persistence": ("Persistencia", self.page_persistence),
-                "duress": ("Duress PIN", self.page_duress),
+                "dashboard": (_("_Panel"), self.page_dashboard),
+                "firewall": (_("_Firewall y Anti-Chupón"),
+                             self.page_firewall),
+                "appnet": (_("R_ed por App"), self.page_appnet),
+                "privacy": (_("_Cámara y Micrófono"), self.page_privacy),
+                "encryption": (_("C_ifrado"), self.page_encryption),
+                "persistence": (_("Persi_stencia"), self.page_persistence),
+                "duress": (_("_Duress PIN"), self.page_duress),
+                "updates": (_("_Actualizaciones"), self.page_updates),
             }
             self.boxes = {}
             for name in PAGES:
@@ -127,25 +489,55 @@ def run_gui(start_page):
                 box.set_border_width(16)
                 scroll = Gtk.ScrolledWindow()
                 scroll.add(box)
-                self.notebook.append_page(scroll, Gtk.Label(label=title))
+                tab = Gtk.Label.new_with_mnemonic(title)
+                tab.set_mnemonic_widget(scroll)
+                try:
+                    tab.get_accessible().set_name(title.replace("_", ""))
+                except Exception:
+                    pass
+                self.notebook.append_page(scroll, tab)
                 self.boxes[name] = box
                 builder(box)
             self.notebook.set_current_page(PAGES.index(start_page))
+            self.connect("key-press-event", self.on_key_press)
+            self.notebook.grab_focus()
             self.connect("destroy", Gtk.main_quit)
             self.show_all()
             GLib.timeout_add_seconds(5, self.refresh_dashboard)
+            GLib.idle_add(self.maybe_show_welcome)
+
+        def on_key_press(self, _widget, event):
+            """Ctrl+1..8 cambia de página; F5 refresca la actual."""
+            if event.keyval == Gdk.KEY_F5:
+                refreshers = (self.refresh_dashboard, self.refresh_fw,
+                              self.refresh_appnet, self.refresh_privacy,
+                              self.refresh_enc, self.refresh_per,
+                              self.refresh_duress, self.refresh_updates)
+                refreshers[self.notebook.get_current_page()]()
+                return True
+            if event.state & Gdk.ModifierType.CONTROL_MASK:
+                digit = Gdk.keyval_to_unicode(event.keyval)
+                if 49 <= digit <= 48 + len(PAGES):  # '1'..'8'
+                    self.notebook.set_current_page(digit - 49)
+                    return True
+            return False
 
         # ---------- helpers ----------
-        def label(self, box, text, cls=None, wrap=True):
+        def label(self, box, text, cls=None, wrap=True, selectable=False):
             lab = Gtk.Label(label=text, xalign=0)
             lab.set_line_wrap(wrap)
+            lab.set_selectable(selectable)
             if cls:
                 lab.get_style_context().add_class(cls)
             box.pack_start(lab, False, False, 0)
             return lab
 
         def button(self, box, text, handler):
-            btn = Gtk.Button(label=text)
+            btn = Gtk.Button.new_with_mnemonic(text)
+            try:
+                btn.get_accessible().set_name(text.replace("_", ""))
+            except Exception:
+                pass
             btn.connect("clicked", handler)
             box.pack_start(btn, False, False, 0)
             return btn
@@ -153,16 +545,38 @@ def run_gui(start_page):
         def entry(self, box, placeholder, secret=False):
             ent = Gtk.Entry()
             ent.set_placeholder_text(placeholder)
+            ent.set_tooltip_text(placeholder)
+            try:
+                # El placeholder no es nombre accesible: fijarlo para
+                # lector de pantalla (Orca/ATK).
+                ent.get_accessible().set_name(placeholder)
+            except Exception:
+                pass
             ent.set_visibility(not secret)
             box.pack_start(ent, False, False, 0)
             return ent
 
+        def switch(self, tooltip):
+            sw = Gtk.Switch()
+            sw.set_tooltip_text(tooltip)
+            try:
+                sw.get_accessible().set_name(tooltip)
+            except Exception:
+                pass
+            return sw
+
         def error_dialog(self, msg):
+            text = str(msg)
+            if ("marock-agentd" in text or "agente" in text
+                    or SOCKET_PATH in text):
+                text += ("\n\nSugerencia: comprueba que el servicio "
+                         "marock-agentd está en marcha y vuelve a "
+                         "intentarlo.")
             dlg = Gtk.MessageDialog(
                 transient_for=self, modal=True,
                 message_type=Gtk.MessageType.ERROR,
-                buttons=Gtk.ButtonsType.OK, text="Marock")
-            dlg.format_secondary_text(str(msg))
+                buttons=Gtk.ButtonsType.OK, text="Marock — Error")
+            dlg.format_secondary_text(text)
             dlg.run()
             dlg.destroy()
 
@@ -175,53 +589,247 @@ def run_gui(start_page):
             dlg.run()
             dlg.destroy()
 
-        def call(self, action, params=None):
-            """agent_call con diálogo de error; None si falló."""
+        def confirm_dialog(self, msg):
+            dlg = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.YES_NO, text="Marock — Confirmar")
+            dlg.format_secondary_text(str(msg))
+            response = dlg.run()
+            dlg.destroy()
+            return response == Gtk.ResponseType.YES
+
+        # ---------- llamadas asíncronas al daemon ----------
+        def call_async(self, action, params, on_done, widget=None,
+                       status_text=None, timeout=30):
+            """agent_call en un hilo; on_done(data, error_str) en el
+            hilo principal (vía GLib.idle_add). Mientras tanto desactiva
+            ``widget`` y muestra el spinner/estado. Gtk solo se toca
+            en el hilo principal."""
+            self._pending += 1
+            self.spinner.start()
+            self.status_label.set_text(
+                status_text or "Consultando al agente de Marock…")
+            if widget is not None:
+                try:
+                    widget.set_sensitive(False)
+                except Exception:
+                    pass
+
+            def worker():
+                data, error = None, None
+                try:
+                    data = agent_call(action, params, timeout=timeout)
+                except AgentError as exc:
+                    error = str(exc)
+                except Exception as exc:  # nunca dejar el hilo colgado
+                    error = "Error inesperado: %s" % exc
+                GLib.idle_add(finish, data, error)
+
+            def finish(data, error):
+                self._pending = max(0, self._pending - 1)
+                if self._pending == 0:
+                    self.spinner.stop()
+                    self.status_label.set_text("")
+                if widget is not None:
+                    try:
+                        widget.set_sensitive(True)
+                    except Exception:
+                        pass
+                on_done(data, error)
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def call_or_dialog(self, action, params, on_ok, widget=None,
+                           status_text=None, timeout=30):
+            """call_async mostrando el diálogo de error si falla;
+            on_ok(data) solo si tuvo éxito."""
+            def done(data, error):
+                if error is not None:
+                    self.error_dialog(error)
+                else:
+                    on_ok(data)
+            self.call_async(action, params, done, widget=widget,
+                            status_text=status_text, timeout=timeout)
+
+        def _refresh_begin(self, name):
+            """Evita refrescos solapados; si ya hay uno en curso, se
+            encola una repetición al terminar (sin apilar llamadas)."""
+            if name in self._refresh_busy:
+                self._refresh_queued.add(name)
+                return False
+            self._refresh_busy.add(name)
+            return True
+
+        def _refresh_end(self, name, rerun):
+            self._refresh_busy.discard(name)
+            if name in self._refresh_queued:
+                self._refresh_queued.discard(name)
+                rerun()
+
+        # ---------- bienvenida (primer arranque) ----------
+        def maybe_show_welcome(self):
+            marker = welcome_marker_path()
+            if os.path.exists(marker):
+                return False
+            dlg = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.INFO,
+                text="Bienvenido a Marock Linux")
+            dlg.format_secondary_text(
+                "Modo Normal: el sistema funciona como Tails, sin tocar "
+                "las particiones cifradas de Marock.\n\n"
+                "Modo Secure: pide tu contraseña de arranque y desbloquea "
+                "el sistema cifrado; la persistencia cifrada tiene su "
+                "propia frase de paso y no se abre sola.\n\n"
+                "Desde aquí controlas el firewall y el Anti-Chupón, la "
+                "red por app, la cámara, el micrófono, el GPS y el "
+                "Bluetooth, el cifrado, la persistencia y el Duress PIN. "
+                "Todo pasa por el agente marock-agentd.\n\n"
+                "Límites honestos: Marock es experimental. No es una "
+                "versión estable ni ha pasado una auditoría de "
+                "seguridad independiente; no confíes tu vida a él "
+                "todavía.")
+            dlg.add_button("_Entendido", Gtk.ResponseType.OK)
+            dlg.run()
+            dlg.destroy()
             try:
-                return agent_call(action, params)
-            except AgentError as exc:
-                self.error_dialog(exc)
-                return None
+                os.makedirs(os.path.dirname(marker), exist_ok=True)
+                with open(marker, "w", encoding="utf-8") as fh:
+                    fh.write("seen\n")
+            except OSError:
+                pass
+            return False
 
         # ---------- dashboard ----------
         def page_dashboard(self, box):
             self.label(box, "ML — Marock Linux", "title")
+            self.label(box, "Privacidad y cifrado — Marock Linux",
+                       "subtitle")
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            card.get_style_context().add_class("card")
+            box.pack_start(card, False, False, 0)
+            self.label(card, "Postura de seguridad", "accent")
+            self.dash_score = self.label(card, "— / 100", "score")
+            self.dash_checks = self.label(
+                card, _("Consultando al agente…"), selectable=True)
+            self.dash_recommendation = self.label(
+                card, "", "warn", selectable=True)
             self.dash_mode = self.label(box, "")
             self.dash_tor = self.label(box, "")
             self.dash_cam = self.label(box, "")
             self.dash_mic = self.label(box, "")
             self.dash_anti = self.label(box, "")
-            self.button(box, "Actualizar", lambda *_: self.refresh_dashboard())
+            self.button(box, "_Actualizar",
+                        lambda *_: self.refresh_dashboard())
             self.refresh_dashboard()
 
         def refresh_dashboard(self):
+            if not self._refresh_begin("dashboard"):
+                return True  # el temporizador sigue vivo, sin apilar
             mode = boot_mode()
+            mode_text = {"secure": "Secure",
+                         "setup": "Setup (primer arranque)"}.get(
+                             mode, "Normal")
             self.dash_mode.set_text(
                 "Modo de arranque: %s%s" % (
-                    "Secure" if mode == "secure" else "Normal",
+                    mode_text,
                     "" if mode == "secure" else
                     " (sin tocar las particiones cifradas)"))
-            try:
-                st = agent_call("status")
-            except AgentError as exc:
-                self.dash_tor.set_text("Agente Marock: no disponible (%s)" % exc)
-                return True
-            self.dash_tor.set_text("Tor: %s" % (
-                "conectado" if st.get("tor") else "sin conexión / arrancando"))
-            self.dash_cam.set_text("Cámara: %s" % (
-                "ACTIVA" if st.get("camera") else "desactivada a nivel sistema"))
-            self.dash_mic.set_text("Micrófono: %s" % (
-                "ACTIVO" if st.get("mic") else "desactivado a nivel sistema"))
-            try:
-                stats = agent_call("antichupon_stats")
+            results = {}
+            remaining = [3]
+
+            def collect(key):
+                def done(data, error):
+                    results[key] = (data, error)
+                    remaining[0] -= 1
+                    if remaining[0] == 0:
+                        self._apply_dashboard(mode, results)
+                        self._refresh_end("dashboard",
+                                          self.refresh_dashboard)
+                return done
+
+            self.call_async("status", None, collect("status"))
+            self.call_async("tracking_status", None, collect("tracking"))
+            self.call_async("antichupon_stats", None, collect("stats"))
+            return True
+
+        def _apply_dashboard(self, mode, results):
+            st, st_error = results.get("status", (None, None))
+            tracking, _tr_error = results.get("tracking", (None, None))
+            stats, stats_error = results.get("stats", (None, None))
+            if st_error is not None or st is None:
+                self.dash_tor.set_text(
+                    "Agente Marock: no disponible (%s)" % st_error)
+                self.dash_cam.set_text("")
+                self.dash_mic.set_text("")
+                st = {}
+            else:
+                self.dash_tor.set_text("Tor: %s" % (
+                    "conectado" if st.get("tor")
+                    else "sin conexión / arrancando"))
+                self.dash_cam.set_text("Cámara: %s" % state_text(
+                    st.get("camera"), "ACTIVA",
+                    "desactivada a nivel sistema"))
+                self.dash_mic.set_text("Micrófono: %s" % state_text(
+                    st.get("mic"), "ACTIVO",
+                    "desactivado a nivel sistema"))
+            if stats_error is not None or stats is None:
+                self.dash_anti.set_text("Anti-Chupón: sin datos")
+            else:
                 self.dash_anti.set_text(
-                    "Anti-Chupón: %s enviados, %s recibidos, %s bloqueados" % (
+                    "Anti-Chupón: %s enviados, %s recibidos, "
+                    "%s bloqueados" % (
                         fmt_bytes(stats.get("tx_bytes")),
                         fmt_bytes(stats.get("rx_bytes")),
                         fmt_bytes(stats.get("blocked_bytes"))))
-            except AgentError:
-                self.dash_anti.set_text("Anti-Chupón: sin datos")
-            return True
+            posture_input = dict(st)
+            posture_input.setdefault("boot_mode", mode)
+            # El modo de firewall vive en antichupon_stats, no en
+            # status: sin esto la postura omitía el firewall siempre.
+            if isinstance(stats, dict) and stats.get("firewall_mode"):
+                posture_input.setdefault("firewall_mode",
+                                         stats["firewall_mode"])
+            posture = posture_score(posture_input, tracking)
+            if not posture["checks"]:
+                self.dash_score.set_text("— / 100")
+                self._set_score_class(None)
+                self.dash_checks.set_text(
+                    _("Sin datos del agente de Marock."))
+            else:
+                self.dash_score.set_text(
+                    "%d / 100 · %s" % (posture["score"],
+                                       posture["level"]))
+                self._set_score_class(posture["score"])
+                try:
+                    self.dash_score.get_accessible().set_name(
+                        _("Postura de seguridad: %d de 100, nivel %s")
+                        % (posture["score"], posture["level"]))
+                except Exception:
+                    pass
+                lines = []
+                for ok, text in posture["checks"]:
+                    mark = "✓" if ok else ("✗" if ok is False else "?")
+                    lines.append("%s %s" % (mark, text))
+                if posture["unknown_count"]:
+                    lines.append(
+                        _("⚠ %d comprobación(es) sin datos "
+                          "(cobertura %d%%): no cuentan como buenas.")
+                        % (posture["unknown_count"],
+                           posture["coverage"]))
+                self.dash_checks.set_text("\n".join(lines))
+            self.dash_recommendation.set_text(
+                _("Recomendación: %s") % posture["recommendation"])
+
+        def _set_score_class(self, score):
+            ctx = self.dash_score.get_style_context()
+            for cls in ("ok", "warn", "danger"):
+                ctx.remove_class(cls)
+            if score is None:
+                return
+            ctx.add_class("ok" if score >= 80
+                          else "warn" if score >= 50 else "danger")
 
         # ---------- firewall ----------
         def page_firewall(self, box):
@@ -237,44 +845,64 @@ def run_gui(start_page):
                                 ("lockdown", "Lockdown (máximo)")):
                 self.fw_mode.append(value, text)
             self.fw_mode.set_active(1)
+            self.fw_mode.set_tooltip_text(_("Modo de firewall"))
+            try:
+                self.fw_mode.get_accessible().set_name(
+                    _("Modo de firewall"))
+            except Exception:
+                pass
             box.pack_start(self.fw_mode, False, False, 0)
-            self.button(box, "Aplicar modo de firewall", self.on_fw_apply)
+            self.button(box, "_Aplicar modo de firewall", self.on_fw_apply)
             self.fw_table = Gtk.Grid(column_spacing=16, row_spacing=4)
             box.pack_start(self.fw_table, False, False, 0)
-            self.button(box, "Actualizar contadores", lambda *_: self.refresh_fw())
+            self.button(box, "Actualizar _contadores",
+                        lambda *_: self.refresh_fw())
             self.refresh_fw()
 
-        def on_fw_apply(self, _btn):
+        def on_fw_apply(self, btn):
             mode = self.fw_mode.get_active_id()
-            if self.call("firewall_set", {"mode": mode}) is not None:
+            def applied(_data):
                 self.info_dialog("Modo de firewall aplicado: %s" % mode)
+                self.refresh_fw()
+            self.call_or_dialog(
+                "firewall_set", {"mode": mode}, applied,
+                widget=btn, status_text="Aplicando modo de firewall…")
 
         def refresh_fw(self):
+            if not self._refresh_begin("firewall"):
+                return
             for child in list(self.fw_table.get_children()):
                 self.fw_table.remove(child)
             headers = ["App / UID", "Enviado", "Recibido", "Bloqueado"]
             for col, h in enumerate(headers):
                 self.fw_table.attach(Gtk.Label(label=h, xalign=0), col, 0, 1, 1)
-            try:
-                stats = agent_call("antichupon_stats")
-            except AgentError as exc:
-                self.fw_table.attach(
-                    Gtk.Label(label=str(exc), xalign=0), 0, 1, 4, 1)
-                self.fw_table.show_all()
-                return
-            rows = stats.get("apps") or []
-            for r, app in enumerate(rows, start=1):
-                vals = [str(app.get("app_id", "?")),
-                        fmt_bytes(app.get("tx_bytes")),
-                        fmt_bytes(app.get("rx_bytes")),
-                        fmt_bytes(app.get("blocked_bytes"))]
-                for col, v in enumerate(vals):
-                    self.fw_table.attach(
-                        Gtk.Label(label=v, xalign=0), col, r, 1, 1)
-            if not rows:
-                self.fw_table.attach(Gtk.Label(
-                    label="Sin tráfico registrado todavía.", xalign=0), 0, 1, 4, 1)
             self.fw_table.show_all()
+
+            def done(stats, error):
+                if error is not None:
+                    self.fw_table.attach(
+                        Gtk.Label(label=error, xalign=0), 0, 1, 4, 1)
+                else:
+                    fw_mode = (stats or {}).get("firewall_mode")
+                    if fw_mode in ("normal", "secure", "lockdown"):
+                        self.fw_mode.set_active_id(fw_mode)
+                    rows = (stats or {}).get("apps") or []
+                    for r, app in enumerate(rows, start=1):
+                        vals = [str(app.get("app_id", "?")),
+                                fmt_bytes(app.get("tx_bytes")),
+                                fmt_bytes(app.get("rx_bytes")),
+                                fmt_bytes(app.get("blocked_bytes"))]
+                        for col, v in enumerate(vals):
+                            self.fw_table.attach(
+                                Gtk.Label(label=v, xalign=0), col, r, 1, 1)
+                    if not rows:
+                        self.fw_table.attach(Gtk.Label(
+                            label="Sin tráfico registrado todavía.",
+                            xalign=0), 0, 1, 4, 1)
+                self.fw_table.show_all()
+                self._refresh_end("firewall", self.refresh_fw)
+
+            self.call_async("antichupon_stats", None, done)
 
         # ---------- appnet ----------
         def page_appnet(self, box):
@@ -286,36 +914,59 @@ def run_gui(start_page):
             self.appnet_box = Gtk.Box(
                 orientation=Gtk.Orientation.VERTICAL, spacing=6)
             box.pack_start(self.appnet_box, False, False, 0)
-            self.button(box, "Actualizar lista", lambda *_: self.refresh_appnet())
+            self.button(box, "_Actualizar lista",
+                        lambda *_: self.refresh_appnet())
             self.refresh_appnet()
 
         def refresh_appnet(self):
-            for child in list(self.appnet_box.get_children()):
-                self.appnet_box.remove(child)
-            try:
-                data = agent_call("appnet_list")
-            except AgentError as exc:
-                self.label(self.appnet_box, str(exc), "danger")
-                self.appnet_box.show_all()
+            if not self._refresh_begin("appnet"):
                 return
-            for app in data.get("apps") or []:
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-                row.pack_start(Gtk.Label(
-                    label=app.get("name") or app.get("app_id", "?"), xalign=0),
-                    True, True, 0)
-                toggle = Gtk.Switch()
-                toggle.set_active(app.get("mode") == "tor")
-                toggle.connect("state-set", self.on_appnet_toggle,
-                               app.get("app_id"))
-                row.pack_start(Gtk.Label(label="Tor / Sin red"), False, False, 0)
-                row.pack_start(toggle, False, False, 0)
-                self.appnet_box.pack_start(row, False, False, 0)
-            self.appnet_box.show_all()
 
-        def on_appnet_toggle(self, _switch, state, app_id):
+            def done(data, error):
+                for child in list(self.appnet_box.get_children()):
+                    self.appnet_box.remove(child)
+                if error is not None:
+                    self.label(self.appnet_box, error, "danger")
+                else:
+                    apps = (data or {}).get("apps") or []
+                    if not apps:
+                        self.label(self.appnet_box,
+                                   "No se encontraron apps instaladas.",
+                                   "subtitle")
+                    for app in apps:
+                        name = app.get("name") or app.get("app_id", "?")
+                        row = Gtk.Box(
+                            orientation=Gtk.Orientation.HORIZONTAL,
+                            spacing=10)
+                        row.pack_start(Gtk.Label(label=name, xalign=0),
+                                       True, True, 0)
+                        toggle = self.switch(
+                            "Permitir red vía Tor para %s "
+                            "(apagado: sin red)" % name)
+                        toggle.set_active(app.get("mode") == "tor")
+                        toggle.connect("state-set", self.on_appnet_toggle,
+                                       app.get("app_id"))
+                        row.pack_start(Gtk.Label(label="Tor / Sin red"),
+                                       False, False, 0)
+                        row.pack_start(toggle, False, False, 0)
+                        self.appnet_box.pack_start(row, False, False, 0)
+                self.appnet_box.show_all()
+                self._refresh_end("appnet", self.refresh_appnet)
+
+            self.call_async("appnet_list", None, done)
+
+        def on_appnet_toggle(self, switch, state, app_id):
             mode = "tor" if state else "nonet"
-            if self.call("appnet_set", {"app_id": app_id, "mode": mode}) is None:
-                self.refresh_appnet()
+
+            def done(_data, error):
+                if error is not None:
+                    self.error_dialog(error)
+                    self.refresh_appnet()
+
+            self.call_async("appnet_set",
+                            {"app_id": app_id, "mode": mode}, done,
+                            widget=switch,
+                            status_text="Aplicando red por app…")
             return False
 
         # ---------- privacy ----------
@@ -327,10 +978,14 @@ def run_gui(start_page):
                             "geoclue + sensores; Bluetooth apaga la "
                             "radio (rfkill) y enmascara el servicio.",
                        "subtitle")
-            self.cam_switch = Gtk.Switch()
-            self.mic_switch = Gtk.Switch()
-            self.gps_switch = Gtk.Switch()
-            self.bt_switch = Gtk.Switch()
+            self.cam_switch = self.switch(
+                "Activar o desactivar la cámara a nivel sistema")
+            self.mic_switch = self.switch(
+                "Activar o desactivar el micrófono a nivel sistema")
+            self.gps_switch = self.switch(
+                "Activar o desactivar el GPS / ubicación del sistema")
+            self.bt_switch = self.switch(
+                "Activar o desactivar el Bluetooth (radio rfkill)")
             for text, switch, action in (
                     ("Cámara", self.cam_switch, "camera_set"),
                     ("Micrófono", self.mic_switch, "mic_set"),
@@ -338,7 +993,7 @@ def run_gui(start_page):
                     ("Bluetooth", self.bt_switch, "bluetooth_set")):
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
                 lab = Gtk.Label(label=text, xalign=0)
-                lab.get_style_context().add_class("title")
+                lab.get_style_context().add_class("accent")
                 row.pack_start(lab, True, True, 0)
                 row.pack_start(switch, False, False, 0)
                 box.pack_start(row, False, False, 0)
@@ -351,37 +1006,77 @@ def run_gui(start_page):
                             "off + interfaces cableadas down) hasta "
                             "que lo pulses otra vez. Independiente "
                             "del killswitch de Tor.", "subtitle")
-            self.net_kill_btn = Gtk.Button(
-                label="⛔ Matar Wi-Fi + Ethernet")
+            self.net_kill_btn = Gtk.Button.new_with_mnemonic(
+                "_Matar Wi-Fi + Ethernet")
             self.net_kill_btn.connect("clicked",
                                       self.on_network_kill)
             box.pack_start(self.net_kill_btn, False, False, 0)
             self.net_killed = False
             self.refresh_privacy()
 
+        def _set_net_kill_label(self):
+            self.net_kill_btn.set_use_underline(True)
+            self.net_kill_btn.set_label(
+                "_Restaurar Wi-Fi + Ethernet" if self.net_killed
+                else "_Matar Wi-Fi + Ethernet")
+
         def refresh_privacy(self):
-            try:
-                st = agent_call("status")
-            except AgentError as exc:
-                self.privacy_state.set_text(str(exc))
+            if not self._refresh_begin("privacy"):
                 return
-            self.cam_switch.set_active(bool(st.get("camera")))
-            self.mic_switch.set_active(bool(st.get("mic")))
-            self.privacy_state.set_text(
-                "Cámara %s · Micrófono %s" % (
-                    "activa" if st.get("camera") else "desactivada",
-                    "activo" if st.get("mic") else "desactivado"))
-            try:
-                tr = agent_call("tracking_status")
-            except AgentError as exc:
+            results = {}
+            remaining = [3]
+
+            def collect(key):
+                def done(data, error):
+                    results[key] = (data, error)
+                    remaining[0] -= 1
+                    if remaining[0] == 0:
+                        self._apply_privacy(results)
+                        self._refresh_end("privacy", self.refresh_privacy)
+                return done
+
+            self.call_async("status", None, collect("status"))
+            self.call_async("tracking_status", None, collect("tracking"))
+            self.call_async("network_kill_status", None, collect("netkill"))
+
+        def _apply_privacy(self, results):
+            st, st_error = results.get("status", (None, None))
+            tr, tr_error = results.get("tracking", (None, None))
+            netkill, _nk_error = results.get("netkill", (None, None))
+            if netkill is not None:
+                self.net_killed = bool(netkill.get("killed"))
+                self._set_net_kill_label()
+            if st_error is not None or st is None:
+                self.privacy_state.set_text(st_error or "")
+            else:
+                self._syncing_switches = True
+                try:
+                    self.cam_switch.set_active(bool(st.get("camera")))
+                    self.mic_switch.set_active(bool(st.get("mic")))
+                finally:
+                    self._syncing_switches = False
+                self.privacy_state.set_text(
+                    "Cámara %s · Micrófono %s" % (
+                        state_text(st.get("camera"), "activa",
+                                   "desactivada"),
+                        state_text(st.get("mic"), "activo",
+                                   "desactivado")))
+            if tr_error is not None or tr is None:
                 self.tracking_label.set_text(
-                    "Anti-rastreo: sin datos (%s)" % exc)
+                    "Anti-rastreo: sin datos (%s)" % tr_error)
                 return
-            self.refresh_network_kill()
-            gps_on = bool((tr.get("gps") or {}).get("enabled"))
-            bt_on = bool((tr.get("bluetooth") or {}).get("enabled"))
-            self.gps_switch.set_active(gps_on)
-            self.bt_switch.set_active(bt_on)
+            gps_on = bool((tr.get("gps") or {}).get("enabled")
+                          if isinstance(tr.get("gps"), dict)
+                          else tr.get("gps"))
+            bt_on = bool((tr.get("bluetooth") or {}).get("enabled")
+                         if isinstance(tr.get("bluetooth"), dict)
+                         else tr.get("bluetooth"))
+            self._syncing_switches = True
+            try:
+                self.gps_switch.set_active(gps_on)
+                self.bt_switch.set_active(bt_on)
+            finally:
+                self._syncing_switches = False
             mac = tr.get("wifi_mac_randomization") or {}
             self.tracking_label.set_text(
                 "Anti-rastreo — GPS/ubicación %s · Bluetooth %s · "
@@ -397,86 +1092,124 @@ def run_gui(start_page):
                     tr.get("timezone") or "?"))
 
         def refresh_network_kill(self):
-            try:
-                st = agent_call("network_kill_status")
-            except AgentError:
-                return
-            self.net_killed = bool(st.get("killed"))
-            self.net_kill_btn.set_label(
-                "✅ Restaurar Wi-Fi + Ethernet" if self.net_killed
-                else "⛔ Matar Wi-Fi + Ethernet")
+            def done(st, error):
+                if error is None and st is not None:
+                    self.net_killed = bool(st.get("killed"))
+                    self._set_net_kill_label()
+            self.call_async("network_kill_status", None, done)
 
-        def on_network_kill(self, _btn):
+        def on_network_kill(self, btn):
             target = not self.net_killed
-            if self.call("network_kill_set",
-                         {"killed": target}) is not None:
-                self.net_killed = target
-                self.net_kill_btn.set_label(
-                    "✅ Restaurar Wi-Fi + Ethernet" if target
-                    else "⛔ Matar Wi-Fi + Ethernet")
-            self.refresh_network_kill()
 
-        def on_device_toggle(self, _switch, state, action):
-            if self.call(action, {"enabled": bool(state)}) is None:
+            def ok(_data):
+                self.net_killed = target
+                self._set_net_kill_label()
+                self.refresh_network_kill()
+
+            def done(data, error):
+                if error is not None:
+                    self.error_dialog(error)
+                    self.refresh_network_kill()
+                else:
+                    ok(data)
+
+            self.call_async("network_kill_set", {"killed": target}, done,
+                            widget=btn,
+                            status_text="Aplicando corte de red…")
+
+        def on_device_toggle(self, switch, state, action):
+            if self._syncing_switches:
+                return False  # set_active programático, no del usuario
+            def done(_data, error):
+                if error is not None:
+                    self.error_dialog(error)
                 self.refresh_privacy()
-            else:
-                self.refresh_privacy()
+
+            self.call_async(action, {"enabled": bool(state)}, done,
+                            widget=switch,
+                            status_text="Aplicando cambio de dispositivo…")
             return False
 
         # ---------- encryption ----------
         def page_encryption(self, box):
             self.label(box, "Cifrado", "title")
             self.enc_status = self.label(box, "")
-            self.button(box, "Actualizar estado", lambda *_: self.refresh_enc())
+            self.button(box, "_Actualizar estado",
+                        lambda *_: self.refresh_enc())
             self.label(box, "Cambiar contraseña de arranque", "subtitle")
             self.enc_old = self.entry(box, "Contraseña actual", secret=True)
             self.enc_new = self.entry(box, "Contraseña nueva (fuerte)", secret=True)
             self.enc_new2 = self.entry(box, "Repite la nueva", secret=True)
-            self.button(box, "Cambiar contraseña", self.on_pw_change)
+            self.button(box, "_Cambiar contraseña", self.on_pw_change)
             self.label(box, "Añadir passphrase de recuperación (slot extra "
                             "LUKS; guárdala fuera del USB)", "subtitle")
             self.enc_rec_current = self.entry(
                 box, "Contraseña de arranque actual", secret=True)
             self.enc_rec = self.entry(box, "Passphrase de recuperación",
                                       secret=True)
-            self.button(box, "Añadir recuperación", self.on_recovery_add)
+            self.button(box, "Añadir _recuperación", self.on_recovery_add)
             self.refresh_enc()
 
         def refresh_enc(self):
-            try:
-                st = agent_call("encryption_status")
-            except AgentError as exc:
-                self.enc_status.set_text(str(exc))
+            if not self._refresh_begin("encryption"):
                 return
-            lines = []
-            for part in st.get("partitions") or []:
-                lines.append("%s: %s%s" % (
-                    part.get("name", "?"),
-                    "LUKS2" if part.get("luks") else "sin cifrar",
-                    " (desbloqueada)" if part.get("unlocked") else ""))
-            self.enc_status.set_text(
-                "\n".join(lines) or "Sin particiones cifradas detectadas. "
-                "En Normal Mode no se tocan.")
 
-        def on_pw_change(self, _btn):
-            if self.enc_new.get_text() != self.enc_new2.get_text():
-                self.error_dialog("La contraseña nueva no coincide.")
+            def done(st, error):
+                if error is not None:
+                    self.enc_status.set_text(error)
+                else:
+                    lines = encryption_lines(st or {})
+                    self.enc_status.set_text(
+                        "\n".join(lines)
+                        or "Sin particiones cifradas detectadas. "
+                        "En Normal Mode no se tocan.")
+                self._refresh_end("encryption", self.refresh_enc)
+
+            self.call_async("encryption_status", None, done)
+
+        def on_pw_change(self, btn):
+            if not self.enc_old.get_text():
+                self.error_dialog("Escribe tu contraseña actual.")
                 return
-            if self.call("boot_password_change", {
-                    "old": self.enc_old.get_text(),
-                    "new": self.enc_new.get_text()}) is not None:
+            err = passphrase_error(self.enc_new.get_text(),
+                                   self.enc_new2.get_text())
+            if err:
+                self.error_dialog(err)
+                return
+            if self.enc_new.get_text() == self.enc_old.get_text():
+                self.error_dialog(
+                    "La contraseña nueva debe ser distinta de la actual.")
+                return
+
+            def ok(_data):
                 self.info_dialog("Contraseña de arranque cambiada.")
                 for ent in (self.enc_old, self.enc_new, self.enc_new2):
                     ent.set_text("")
 
-        def on_recovery_add(self, _btn):
-            if self.call("recovery_add", {
-                    "passphrase": self.enc_rec.get_text(),
-                    "current": self.enc_rec_current.get_text()}
-                    ) is not None:
+            self.call_or_dialog(
+                "boot_password_change",
+                {"old": self.enc_old.get_text(),
+                 "new": self.enc_new.get_text()}, ok, widget=btn,
+                status_text="Cambiando contraseña de arranque…")
+
+        def on_recovery_add(self, btn):
+            if not self.enc_rec_current.get_text():
+                self.error_dialog("Escribe tu contraseña de arranque actual.")
+                return
+            err = passphrase_error(self.enc_rec.get_text())
+            if err:
+                self.error_dialog(err)
+                return
+            def ok(_data):
                 self.info_dialog("Passphrase de recuperación añadida.")
                 self.enc_rec.set_text("")
                 self.enc_rec_current.set_text("")
+
+            self.call_or_dialog(
+                "recovery_add",
+                {"passphrase": self.enc_rec.get_text(),
+                 "current": self.enc_rec_current.get_text()}, ok,
+                widget=btn, status_text="Añadiendo recuperación…")
 
         # ---------- persistence ----------
         def page_persistence(self, box):
@@ -487,7 +1220,8 @@ def run_gui(start_page):
                             "(sin presets de bind-mount). En Normal Mode "
                             "NO se desbloquea automáticamente.", "subtitle")
             self.per_status = self.label(box, "")
-            self.button(box, "Actualizar estado", lambda *_: self.refresh_per())
+            self.button(box, "_Actualizar estado",
+                        lambda *_: self.refresh_per())
 
             self.label(box, "Crear persistencia cifrada", "subtitle")
             self.per_new = self.entry(box, "Passphrase nueva (fuerte)",
@@ -497,86 +1231,130 @@ def run_gui(start_page):
             for gib in ("1", "2", "4", "8", "16"):
                 self.per_size.append(gib, "%s GiB" % gib)
             self.per_size.set_active(2)
+            self.per_size.set_tooltip_text(
+                _("Tamaño de la persistencia cifrada"))
+            try:
+                self.per_size.get_accessible().set_name(
+                    _("Tamaño de la persistencia cifrada"))
+            except Exception:
+                pass
             box.pack_start(self.per_size, False, False, 0)
-            self.button(box, "Crear persistencia", self.on_per_create)
+            self.button(box, "_Crear persistencia", self.on_per_create)
 
             self.label(box, "Desbloquear / bloquear", "subtitle")
             self.per_pass = self.entry(box, "Passphrase de persistencia",
                                        secret=True)
-            self.button(box, "Desbloquear", self.on_per_unlock)
-            self.button(box, "Bloquear", self.on_per_lock)
+            self.button(box, "_Desbloquear", self.on_per_unlock)
+            self.button(box, "B_loquear", self.on_per_lock)
 
             self.label(box, "Cambiar passphrase", "subtitle")
             self.per_old = self.entry(box, "Passphrase actual", secret=True)
             self.per_chg = self.entry(box, "Passphrase nueva", secret=True)
-            self.button(box, "Cambiar passphrase", self.on_per_change)
+            self.button(box, "Cambiar _passphrase", self.on_per_change)
 
             self.label(box, "⚠ BORRADO CRIPTOGRÁFICO: destruye las claves "
                             "LUKS. Los datos quedan irrecuperables para "
                             "siempre, ni con la passphrase. Escribe BORRAR "
                             "para confirmar.", "danger")
             self.per_erase = self.entry(box, "Escribe BORRAR")
-            self.button(box, "Borrar persistencia para siempre",
+            self.button(box, "_Borrar persistencia para siempre",
                         self.on_per_erase)
             self.refresh_per()
 
         def refresh_per(self):
-            try:
-                st = agent_call("persistence_status")
-            except AgentError as exc:
-                self.per_status.set_text(str(exc))
+            if not self._refresh_begin("persistence"):
                 return
-            if not st.get("exists"):
-                self.per_status.set_text(
-                    "No existe persistencia cifrada todavía.")
-                return
-            self.per_status.set_text(
-                "Existe: sí · Desbloqueada: %s · Montada: %s · Tamaño: %s" % (
-                    "sí" if st.get("unlocked") else "no",
-                    "sí" if st.get("mounted") else "no",
-                    fmt_bytes(st.get("size_bytes"))))
 
-        def on_per_create(self, _btn):
-            if self.per_new.get_text() != self.per_new2.get_text():
-                self.error_dialog("La passphrase no coincide.")
+            def done(st, error):
+                if error is not None:
+                    self.per_status.set_text(error)
+                elif not (st or {}).get("exists"):
+                    self.per_status.set_text(
+                        "No existe persistencia cifrada todavía.")
+                else:
+                    self.per_status.set_text(
+                        "Existe: sí · Desbloqueada: %s · Montada: %s · "
+                        "Tamaño: %s" % (
+                            "sí" if st.get("unlocked") else "no",
+                            "sí" if st.get("mounted") else "no",
+                            fmt_bytes(st.get("size_bytes"))))
+                self._refresh_end("persistence", self.refresh_per)
+
+            self.call_async("persistence_status", None, done)
+
+        def on_per_create(self, btn):
+            err = passphrase_error(self.per_new.get_text(),
+                                   self.per_new2.get_text())
+            if err:
+                self.error_dialog(err)
                 return
-            if self.call("persistence_create", {
-                    "passphrase": self.per_new.get_text(),
-                    "size_gib": int(self.per_size.get_active_id())}) is not None:
+
+            def ok(_data):
                 self.info_dialog("Persistencia cifrada creada.")
                 self.per_new.set_text("")
                 self.per_new2.set_text("")
                 self.refresh_per()
 
-        def on_per_unlock(self, _btn):
-            if self.call("persistence_unlock",
-                         {"passphrase": self.per_pass.get_text()}) is not None:
+            self.call_or_dialog(
+                "persistence_create",
+                {"passphrase": self.per_new.get_text(),
+                 "size_gib": int(self.per_size.get_active_id())}, ok,
+                widget=btn, status_text="Creando persistencia cifrada…")
+
+        def on_per_unlock(self, btn):
+            if not self.per_pass.get_text():
+                self.error_dialog("Escribe la frase de paso de persistencia.")
+                return
+            def ok(_data):
                 self.info_dialog("Persistencia desbloqueada.")
                 self.per_pass.set_text("")
                 self.refresh_per()
 
-        def on_per_lock(self, _btn):
-            if self.call("persistence_lock") is not None:
+            self.call_or_dialog(
+                "persistence_unlock",
+                {"passphrase": self.per_pass.get_text()}, ok, widget=btn,
+                status_text="Desbloqueando persistencia…")
+
+        def on_per_lock(self, btn):
+            def ok(_data):
                 self.info_dialog("Persistencia bloqueada.")
                 self.refresh_per()
 
-        def on_per_change(self, _btn):
-            if self.call("persistence_change_passphrase", {
-                    "old": self.per_old.get_text(),
-                    "new": self.per_chg.get_text()}) is not None:
+            self.call_or_dialog("persistence_lock", None, ok, widget=btn,
+                                status_text="Bloqueando persistencia…")
+
+        def on_per_change(self, btn):
+            if not self.per_old.get_text():
+                self.error_dialog("Escribe la frase de paso actual.")
+                return
+            err = passphrase_error(self.per_chg.get_text())
+            if err:
+                self.error_dialog(err)
+                return
+            def ok(_data):
                 self.info_dialog("Passphrase de persistencia cambiada.")
                 self.per_old.set_text("")
                 self.per_chg.set_text("")
 
-        def on_per_erase(self, _btn):
+            self.call_or_dialog(
+                "persistence_change_passphrase",
+                {"old": self.per_old.get_text(),
+                 "new": self.per_chg.get_text()}, ok, widget=btn,
+                status_text="Cambiando passphrase…")
+
+        def on_per_erase(self, btn):
             if self.per_erase.get_text() != "BORRAR":
                 self.error_dialog("Escribe BORRAR exactamente para confirmar.")
                 return
-            if self.call("persistence_erase",
-                         {"confirm": "BORRAR"}) is not None:
+
+            def ok(_data):
                 self.info_dialog("Persistencia borrada criptográficamente.")
                 self.per_erase.set_text("")
                 self.refresh_per()
+
+            self.call_or_dialog(
+                "persistence_erase", {"confirm": "BORRAR"}, ok, widget=btn,
+                status_text="Borrando persistencia…")
 
         # ---------- duress ----------
         def page_duress(self, box):
@@ -586,51 +1364,243 @@ def run_gui(start_page):
                             "de tu contraseña ejecuta la acción de "
                             "emergencia configurada.", "subtitle")
             self.dur_status = self.label(box, "")
-            self.button(box, "Actualizar estado", lambda *_: self.refresh_duress())
+            self.dur_configured = False
+            self.button(box, "_Actualizar estado",
+                        lambda *_: self.refresh_duress())
             self.label(box, "Configurar Duress PIN", "subtitle")
             self.label(box, "⚠ Si activas el borrado, al disparar el PIN "
                             "la persistencia se borra criptográficamente "
                             "y NO se puede recuperar. Piénsalo bien.",
                        "danger")
-            self.dur_pin = self.entry(box, "PIN de emergencia", secret=True)
-            self.dur_pin2 = self.entry(box, "Repite el PIN", secret=True)
-            self.dur_erase = Gtk.CheckButton(
-                label="Al disparar: borrar la persistencia cifrada")
+            self.label(box, "Si ya hay un Duress PIN configurado, "
+                            "escribe el PIN actual para poder cambiarlo; "
+                            "sin él, el cambio se rechaza.", "subtitle")
+            self.dur_current_pin = self.entry(
+                box, "PIN actual (solo para cambiarlo)", secret=True)
+            self.dur_pin = self.entry(box, "PIN de emergencia nuevo",
+                                      secret=True)
+            self.dur_pin2 = self.entry(box, "Repite el PIN nuevo",
+                                       secret=True)
+            self.dur_erase = Gtk.CheckButton.new_with_mnemonic(
+                "Al disparar: _borrar la persistencia cifrada")
             box.pack_start(self.dur_erase, False, False, 0)
-            self.button(box, "Guardar Duress PIN", self.on_duress_setup)
+            self.button(box, "_Guardar Duress PIN", self.on_duress_setup)
             self.label(box, "Disparar ahora (prueba / emergencia)", "subtitle")
             self.dur_trigger_pin = self.entry(box, "PIN", secret=True)
-            self.button(box, "Disparar Duress PIN", self.on_duress_trigger)
+            self.button(box, "_Disparar Duress PIN", self.on_duress_trigger)
             self.refresh_duress()
 
         def refresh_duress(self):
-            try:
-                st = agent_call("duress_status")
-            except AgentError as exc:
-                self.dur_status.set_text(str(exc))
+            if not self._refresh_begin("duress"):
                 return
-            self.dur_status.set_text("Duress PIN: %s%s" % (
-                "configurado" if st.get("configured") else "sin configurar",
-                " (con borrado de persistencia)"
-                if st.get("erase_persistence") else ""))
 
-        def on_duress_setup(self, _btn):
+            def done(st, error):
+                if error is not None:
+                    self.dur_status.set_text(error)
+                else:
+                    st = st or {}
+                    self.dur_configured = bool(st.get("configured"))
+                    self.dur_status.set_text("Duress PIN: %s%s" % (
+                        "configurado" if st.get("configured")
+                        else "sin configurar",
+                        " (con borrado de persistencia)"
+                        if st.get("erase_persistence") else ""))
+                self._refresh_end("duress", self.refresh_duress)
+
+            self.call_async("duress_status", None, done)
+
+        def on_duress_setup(self, btn):
+            err = pin_error(self.dur_pin.get_text())
+            if err:
+                self.error_dialog(err)
+                return
             if self.dur_pin.get_text() != self.dur_pin2.get_text():
                 self.error_dialog("El PIN no coincide.")
                 return
-            if self.call("duress_setup", {
-                    "pin": self.dur_pin.get_text(),
-                    "erase_persistence": self.dur_erase.get_active()}) is not None:
+            current_pin = self.dur_current_pin.get_text()
+            if current_pin:
+                err = pin_error(current_pin)
+                if err:
+                    self.error_dialog("PIN actual: " + err)
+                    return
+            elif getattr(self, "dur_configured", False):
+                self.error_dialog(
+                    "Ya hay un Duress PIN configurado: escribe el PIN "
+                    "actual para poder cambiarlo.")
+                return
+            if self.dur_erase.get_active() and not self.confirm_dialog(
+                    "Vas a activar el borrado criptográfico de la "
+                    "persistencia al disparar el Duress PIN. Es "
+                    "irreversible. ¿Continuar?"):
+                return
+
+            params = {"pin": self.dur_pin.get_text(),
+                      "erase_persistence": self.dur_erase.get_active()}
+            if current_pin:
+                params["current_pin"] = current_pin
+            # The current PIN has been captured; don't leave it sitting
+            # in the entry while the (async) call runs.
+            self.dur_current_pin.set_text("")
+
+            def ok(_data):
                 self.info_dialog("Duress PIN configurado.")
                 self.dur_pin.set_text("")
                 self.dur_pin2.set_text("")
                 self.refresh_duress()
 
-        def on_duress_trigger(self, _btn):
-            if self.call("duress_trigger",
-                         {"pin": self.dur_trigger_pin.get_text()}) is not None:
+            self.call_or_dialog(
+                "duress_setup", params, ok,
+                widget=btn, status_text="Guardando Duress PIN…")
+
+        def on_duress_trigger(self, btn):
+            err = pin_error(self.dur_trigger_pin.get_text())
+            if err:
+                self.error_dialog(err)
+                return
+            if not self.confirm_dialog(
+                    "Esto ejecuta AHORA la acción de emergencia del "
+                    "Duress PIN (puede apagar el equipo y, si lo "
+                    "configuraste, borrar la persistencia). "
+                    "¿Seguro que quieres dispararlo?"):
+                return
+            def ok(_data):
                 self.info_dialog("Acción de emergencia ejecutada.")
                 self.dur_trigger_pin.set_text("")
+
+            self.call_or_dialog(
+                "duress_trigger", {"pin": self.dur_trigger_pin.get_text()},
+                ok, widget=btn, status_text="Disparando Duress PIN…")
+
+        # ---------- actualizaciones firmadas ----------
+        def page_updates(self, box):
+            self.label(box, "Actualizaciones", "title")
+            self.label(box, "Manifiesto firmado con Ed25519 (llave "
+                            "offline), descargado por Tor y con "
+                            "anti-rollback: una versión vieja firmada "
+                            "no puede degradarte. Sin llave fijada, "
+                            "la comprobación falla cerrada. Marock "
+                            "nunca se actualiza solo.", "subtitle")
+            self.upd_status = self.label(box, "", selectable=True)
+            self.button(box, "Actualizar _estado",
+                        lambda *_: self.refresh_updates())
+            self.label(box, "Canal", "subtitle")
+            self.upd_channel = Gtk.ComboBoxText()
+            for value, text in (
+                    ("experimental",
+                     "Experimental (actual, sin stable firmado)"),
+                    ("stable", "Stable")):
+                self.upd_channel.append(value, text)
+            self.upd_channel.set_active(0)
+            self.upd_channel.set_tooltip_text(_("Canal de actualizaciones"))
+            try:
+                self.upd_channel.get_accessible().set_name(
+                    _("Canal de actualizaciones"))
+            except Exception:
+                pass
+            box.pack_start(self.upd_channel, False, False, 0)
+            self.button(box, "_Guardar canal", self.on_update_set_channel)
+            self.button(box, "_Buscar actualizaciones",
+                        self.on_update_check)
+            self.upd_result = self.label(box, "", selectable=True)
+            self.label(box, "Verificar un archivo descargado", "subtitle")
+            self.label(box, "Elige el .img/.iso descargado y pega el "
+                            "SHA-256 del manifiesto firmado. Si no "
+                            "coincide, NO lo flashees.", "subtitle")
+            self.upd_file = Gtk.FileChooserButton.new(
+                _("Archivo descargado"), Gtk.FileChooserAction.OPEN)
+            try:
+                self.upd_file.get_accessible().set_name(
+                    _("Archivo descargado a verificar"))
+            except Exception:
+                pass
+            box.pack_start(self.upd_file, False, False, 0)
+            self.upd_sha = self.entry(box, "SHA-256 esperado (64 hex)")
+            self.button(box, "_Verificar archivo",
+                        self.on_update_verify)
+            self.refresh_updates()
+
+        def refresh_updates(self):
+            if not self._refresh_begin("updates"):
+                return
+
+            def done(st, error):
+                if error is not None:
+                    self.upd_status.set_text(error)
+                else:
+                    st = st or {}
+                    self.upd_status.set_text(
+                        "\n".join(update_status_lines(st)))
+                    if st.get("channel") in ("stable", "experimental"):
+                        self.upd_channel.set_active_id(st["channel"])
+                self._refresh_end("updates", self.refresh_updates)
+
+            self.call_async("update_status", None, done)
+
+        def on_update_set_channel(self, btn):
+            channel = self.upd_channel.get_active_id()
+            if channel not in ("stable", "experimental"):
+                self.error_dialog("Elige un canal válido.")
+                return
+
+            def ok(_data):
+                self.info_dialog("Canal guardado: %s" % channel)
+                self.refresh_updates()
+
+            self.call_or_dialog(
+                "update_set_channel", {"channel": channel}, ok,
+                widget=btn, status_text="Guardando canal…")
+
+        def on_update_check(self, btn):
+            channel = self.upd_channel.get_active_id()
+            self.upd_result.set_text(
+                "Comprobando por Tor (puede tardar)…")
+
+            def done(result, error):
+                if error is not None:
+                    # Verbatim: un fallo de firma/red jamás se
+                    # disfraza de «estás al día».
+                    self.upd_result.set_text(
+                        "⚠ La comprobación falló; no se ha "
+                        "verificado ninguna actualización:\n%s" % error)
+                else:
+                    headline, lines = update_check_lines(result)
+                    self.upd_result.set_text(
+                        "\n".join([headline] + lines))
+                    arts = (result or {}).get("artifacts") or []
+                    if len(arts) == 1 and isinstance(arts[0], dict) \
+                            and arts[0].get("sha256"):
+                        self.upd_sha.set_text(arts[0]["sha256"])
+                self.refresh_updates()
+
+            self.call_async(
+                "update_check", {"channel": channel}, done, widget=btn,
+                status_text="Buscando actualizaciones por Tor…",
+                timeout=180)
+
+        def on_update_verify(self, btn):
+            path = self.upd_file.get_filename()
+            if not path:
+                self.error_dialog("Elige primero el archivo descargado.")
+                return
+            err = sha256_error(self.upd_sha.get_text())
+            if err:
+                self.error_dialog(err)
+                return
+
+            def ok(data):
+                self.info_dialog(
+                    "SHA-256 correcto ✔\n%s\n%s (%s)\nPuedes "
+                    "flashearlo según la documentación." % (
+                        (data or {}).get("path", path),
+                        (data or {}).get("sha256", ""),
+                        fmt_bytes((data or {}).get("size"))))
+
+            self.call_or_dialog(
+                "update_verify_artifact",
+                {"path": path,
+                 "sha256": self.upd_sha.get_text().strip()}, ok,
+                widget=btn, status_text="Calculando SHA-256…",
+                timeout=300)
 
     App()
     Gtk.main()

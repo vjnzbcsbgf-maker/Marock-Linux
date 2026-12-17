@@ -1,5 +1,10 @@
 # Anti-Chupón — transparent anti-data-drain layer
 
+> **Design/model document** (Tails 7.19 baseline; current base 7.19.1).
+> Present-tense statements describe the intended model; implementation
+> is experimental and not yet leak-/hardware-tested end to end. Current
+> state: `README.md` honest limits.
+
 *Agent 16. Binds to `docs/BASELINE.md`: Tails' Tor enforcement is preserved
 untouched; Anti-Chupón only accounts, detects and alerts on top of it.*
 

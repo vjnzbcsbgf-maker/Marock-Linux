@@ -1,5 +1,11 @@
 {
   "tor_processes": ["tor"],
   "background_bytes_threshold": 1000000,
-  "blocked_packets_threshold": 1
+  "blocked_packets_threshold": 1,
+  "session_tx_bytes_threshold": 524288000,
+  "session_rx_bytes_threshold": 1073741824,
+  "process_bytes_threshold": 0,
+  "rate_bytes_per_sec_threshold": 0,
+  "blocked_bytes_threshold": 1048576,
+  "history_limit": 288
 }

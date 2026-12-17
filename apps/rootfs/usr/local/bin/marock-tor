@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Tor — Mapa de Relays y utilidades Tor (GUI Gtk3, español).
 
 Globo 3D (proyección ortográfica con cairo) con los relays reales del
@@ -6,6 +8,10 @@ consenso de Tor, circuitos actuales, rotación de circuitos configurable
 y utilidades Tor. Todos los datos vienen del daemon marock-agentd
 (acciones tor_*) por /run/marock/agent.sock; si el daemon o Tor no
 responden se muestra el error, NUNCA relays inventados.
+
+Todas las llamadas al daemon van en hilos secundarios y vuelven al
+hilo principal con GLib.idle_add, para que la animación del globo y
+la interfaz no se congelen mientras Tor responde.
 
 Advertencias de anonimato (también visibles en la UI):
   * Fijar países de entrada/salida reduce tu conjunto de anonimato y
@@ -16,7 +22,7 @@ Advertencias de anonimato (también visibles en la UI):
   * "Nueva identidad" (NEWNYM) no cambia tu guard de entrada.
   * Rotar circuitos muy seguido puede dañar el anonimato.
   * La "ubicación Tor" en vivo es el país del relay de salida según
-    geoip (aproximado), no tu ubicación real.
+    GeoIP (aproximado), no tu ubicación real.
   * Bridges ocultan a tu ISP que usas Tor, sin garantía absoluta;
     VPN-sobre-Tor no se ofrece (suele dañar el anonimato).
 """
@@ -25,10 +31,108 @@ import hashlib
 import json
 import math
 import socket
-import time
 import sys
+import threading
+import time
 
 SOCKET_PATH = "/run/marock/agent.sock"
+# Rendering caps: consensus is ~7k relays; rendering all rows/dots
+# every frame freezes modest hardware. Table = top rows by
+# bandwidth, globe = top dots; full list stays in memory.
+TABLE_MAX_ROWS = 100
+GLOBE_MAX_DOTS = 400
+ZOOM_MIN, ZOOM_MAX = 0.7, 2.2
+
+# Branding compartido Marock (mismos valores en CSS y en el globo).
+COLOR_BG = "#000000"
+COLOR_SURFACE = "#111111"
+COLOR_BORDER = "#333333"
+COLOR_ACCENT = "#00e5ff"
+COLOR_OK = "#3ddc84"
+COLOR_WARN = "#ffb300"
+COLOR_DANGER = "#ff5252"
+COLOR_MUTED = "#9e9e9e"
+COLOR_TEXT = "#ffffff"
+
+
+def _hex_rgb(hexcolor):
+    """'#00e5ff' -> (0.0, 0.898, 1.0) para cairo / Gdk.RGBA."""
+    h = hexcolor.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def clamp_zoom(zoom):
+    """Zoom del globo acotado (rueda/teclas nunca lo pierden)."""
+    try:
+        zoom = float(zoom)
+    except (TypeError, ValueError):
+        return 1.0
+    return max(ZOOM_MIN, min(ZOOM_MAX, zoom))
+
+
+def format_bandwidth(kbs):
+    """KB/s del consenso -> texto corto legible (KB/s o MB/s)."""
+    try:
+        kbs = max(0, int(kbs))
+    except (TypeError, ValueError):
+        return "? KB/s"
+    if kbs >= 1024:
+        return "%.1f MB/s" % (kbs / 1024.0)
+    return "%d KB/s" % kbs
+
+
+def relay_dot_color(flags):
+    """Color del punto según flags (única fuente: leyenda y globo)."""
+    flags = flags or []
+    if "Guard" in flags and "Exit" in flags:
+        return COLOR_DANGER
+    if "Guard" in flags:
+        return COLOR_OK
+    if "Exit" in flags:
+        return COLOR_WARN
+    return COLOR_ACCENT
+
+
+def filter_relays(relays, query):
+    """Filtro local de la tabla: nombre, país, huella o flags.
+
+    Sin consulta devuelve la lista tal cual; nunca inventa relays,
+    solo recorta los ya cargados del consenso real.
+    """
+    q = (query or "").strip().lower()
+    if not q:
+        return list(relays or [])
+    out = []
+    for relay in relays or []:
+        haystack = " ".join([
+            str(relay.get("name") or ""), str(relay.get("country") or ""),
+            str(relay.get("fingerprint") or ""),
+            " ".join(relay.get("flags") or [])]).lower()
+        if q in haystack:
+            out.append(relay)
+    return out
+
+
+def nearest_projected(points, px, py, max_dist=12.0):
+    """Índice del punto visible más cercano a (px, py) o None.
+
+    points: [(x, y, visible), ...] en píxeles del widget. Para el
+    hover del globo: solo cara visible y a <= max_dist.
+    """
+    best, best_d2 = None, float(max_dist) ** 2
+    for i, (x, y, visible) in enumerate(points):
+        if not visible:
+            continue
+        d2 = (x - px) ** 2 + (y - py) ** 2
+        if d2 <= best_d2:
+            best, best_d2 = i, d2
+    return best
+
+
+def pulse_radius(now, base=16.0):
+    """Radio pulsante del anillo de salida (suave, 14..18 px)."""
+    return base + 2.0 * math.sin(now * 2.4)
+
 
 WARNING_PIN_RELAY = (
     "⚠⚠ Fijar UN relay concreto es la opción MÁS identificable de "
@@ -45,6 +149,10 @@ WARNING_PIN = (
     "pocos usuarios comparten tus preferencias exactas de nodos y eso "
     "puede identificarte. La selección automática de Tor es lo seguro. "
     "¿Continuar de todos modos?")
+HINT_DAEMON = ("Comprueba que Tor y el agente de Marock "
+               "(marock-agentd) estén en marcha e inténtalo de nuevo. "
+               "No se ha aplicado ningún cambio a medias: o la acción "
+               "se confirma arriba, o no se hizo.")
 
 
 class AgentError(Exception):
@@ -129,21 +237,66 @@ def run_gui():
             % exc)
         return 2
 
-    css = b"""
-    window { background-color: #000000; }
-    label, button, entry, combobox, checkbutton, spinbutton { color: #ffffff; }
-    button { background-color: #1a1a1a; border: 1px solid #444444;
+    css = ("""
+    window { background-color: %(bg)s; }
+    headerbar { background-color: %(bg)s; color: %(text)s;
+                border-bottom: 1px solid %(border)s; }
+    headerbar .title { color: %(text)s; font-size: 15px;
+                       font-weight: bold; }
+    headerbar .subtitle { color: %(muted)s; font-size: 11px; }
+    label, button, entry, combobox, checkbutton, spinbutton {
+        color: %(text)s; }
+    button { background-color: %(surface)s;
+             border: 1px solid %(border)s;
              border-radius: 6px; padding: 6px 14px; }
-    button:hover { background-color: #2a2a2a; }
-    entry, spinbutton { background-color: #111111; border: 1px solid #444444; }
-    .title { font-size: 24px; font-weight: bold; }
-    .subtitle { color: #aaaaaa; }
-    .warn { color: #ffaa33; }
-    .danger { color: #ff5555; font-weight: bold; }
-    .ok { color: #55ff88; }
-    notebook tab { background-color: #111111; color: #ffffff; padding: 8px; }
-    treeview { background-color: #0a0a0a; color: #ffffff; }
-    """
+    button:hover { border-color: %(accent)s; }
+    button:active { background-color: %(border)s; }
+    button:disabled { color: %(muted)s; background-color: %(bg)s; }
+    button:focus, entry:focus, spinbutton:focus, combobox:focus {
+        border-color: %(accent)s; }
+    entry, spinbutton { background-color: %(surface)s;
+                        border: 1px solid %(border)s;
+                        border-radius: 6px; padding: 4px 8px; }
+    entry:disabled, spinbutton:disabled { color: %(muted)s; }
+    combobox button { background-color: %(surface)s; }
+    checkbutton check { background-color: %(surface)s;
+                        border: 1px solid %(border)s; }
+    checkbutton check:checked { background-color: %(accent)s;
+                                color: %(bg)s; }
+    spinner { color: %(accent)s; }
+    progressbar trough { background-color: %(surface)s;
+                         border: 1px solid %(border)s;
+                         border-radius: 6px; min-height: 14px; }
+    progressbar progress { background-color: %(accent)s;
+                           border-radius: 6px; min-height: 14px; }
+    progressbar text { color: %(text)s; font-size: 10px; }
+    .title { font-size: 24px; font-weight: bold; color: %(text)s; }
+    .subtitle { color: %(muted)s; }
+    .accent { color: %(accent)s; }
+    .ok { color: %(ok)s; }
+    .warn { color: %(warn)s; }
+    .danger { color: %(danger)s; font-weight: bold; }
+    .card { background-color: %(surface)s;
+            border: 1px solid %(border)s; border-radius: 8px;
+            padding: 8px; }
+    notebook { background-color: %(bg)s; }
+    notebook header { background-color: %(bg)s;
+                      border-bottom: 1px solid %(border)s; }
+    notebook tab { background-color: %(surface)s; color: %(muted)s;
+                   border: 1px solid %(border)s; padding: 8px 14px; }
+    notebook tab:checked { color: %(accent)s;
+                           border-bottom-color: %(accent)s; }
+    treeview { background-color: %(bg)s; color: %(text)s; }
+    treeview:selected { background-color: %(accent)s; color: %(bg)s; }
+    treeview header button { background-color: %(surface)s;
+                             color: %(muted)s; }
+    scrolledwindow { border: 1px solid %(border)s; border-radius: 6px; }
+    tooltip { background-color: %(surface)s; color: %(text)s;
+              border: 1px solid %(border)s; }
+    """ % {"bg": COLOR_BG, "surface": COLOR_SURFACE,
+           "border": COLOR_BORDER, "accent": COLOR_ACCENT,
+           "ok": COLOR_OK, "warn": COLOR_WARN, "danger": COLOR_DANGER,
+           "muted": COLOR_MUTED, "text": COLOR_TEXT}).encode("utf-8")
     provider = Gtk.CssProvider()
     provider.load_from_data(css)
     Gtk.StyleContext.add_provider_for_screen(
@@ -152,34 +305,80 @@ def run_gui():
 
     class App(Gtk.Window):
         def __init__(self):
-            super().__init__(title="Marock Tor — Mapa de Relays")
+            super().__init__(title="ML · Marock Tor")
             self.set_default_size(1040, 780)
+            self.set_position(Gtk.WindowPosition.CENTER)
+            self.set_icon_name("network-vpn")
             self.relays = []
+            self.dots = []
             self.circuits = []
             self.status_data = {}
             self.lat0, self.lon0 = 20.0, -30.0
+            self.zoom = 1.0
+            self.hover_idx = None
+            self._table_source = []
             self.auto_rotate = True
             self.drag_last = None
             self.exit_country = None
             self.location_log = []
+            # Estado asíncrono: contadores de spinner / botones
+            # deshabilitados y guardas anti-solape de poll/refresh.
+            self._action_buttons = []
+            self._spinner_count = 0
+            self._disable_count = 0
+            self._polling = False
+            self._refreshing = False
+            self._refresh_queued = False
+            self._loading_relays = False
+            self._destroyed = False
+            self.connect("destroy", self._on_destroy)
+            self.connect("key-press-event", self._on_key_press)
+
+            headerbar = Gtk.HeaderBar()
+            headerbar.set_title("ML · Marock Tor")
+            headerbar.set_subtitle("Mapa de relays y circuitos")
+            headerbar.set_show_close_button(True)
+            refresh = self._button(
+                "_Actualizar",
+                "Recargar estado de Tor, relays del consenso y "
+                "circuitos actuales (Alt+A)")
+            refresh.connect("clicked", lambda *_: self.refresh())
+            headerbar.pack_end(refresh)
+            self.set_titlebar(headerbar)
 
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             self.add(root)
-            header = Gtk.Box(spacing=10)
-            title = Gtk.Label(label="🧅 Marock Tor — Mapa de Relays")
-            title.get_style_context().add_class("title")
-            header.pack_start(title, False, False, 8)
-            self.status_label = Gtk.Label(label="Cargando…")
+
+            status_row = Gtk.Box(spacing=8)
+            status_row.get_style_context().add_class("card")
+            self.spinner = Gtk.Spinner()
+            self.spinner.set_no_show_all(True)
+            self.spinner.set_tooltip_text(
+                "Trabajando: esperando respuesta del agente de Marock")
+            status_row.pack_start(self.spinner, False, False, 2)
+            self.status_label = Gtk.Label(label="Cargando relays…")
             self.status_label.get_style_context().add_class("subtitle")
-            header.pack_start(self.status_label, False, False, 8)
-            refresh = Gtk.Button(label="↻ Actualizar")
-            refresh.connect("clicked", lambda *_: self.refresh())
-            header.pack_end(refresh, False, False, 8)
-            root.pack_start(header, False, False, 4)
+            self.status_label.set_xalign(0)
+            self.status_label.set_line_wrap(True)
+            status_row.pack_start(self.status_label, True, True, 2)
+            self.bootstrap_bar = Gtk.ProgressBar()
+            self.bootstrap_bar.set_show_text(True)
+            self.bootstrap_bar.set_text("bootstrap —")
+            self.bootstrap_bar.set_tooltip_text(
+                "Progreso de arranque de Tor (bootstrap). Al 100% "
+                "Tor ya puede construir circuitos")
+            self.bootstrap_bar.set_size_request(150, -1)
+            status_row.pack_end(self.bootstrap_bar, False, False, 2)
+            root.pack_start(status_row, False, False, 4)
+
             self.location_label = Gtk.Label(
                 label="📍 Ubicación Tor (salida): cargando…")
             self.location_label.get_style_context().add_class("title")
             self.location_label.set_xalign(0)
+            self.location_label.set_line_wrap(True)
+            self.location_label.set_tooltip_text(
+                "País del relay de salida según GeoIP (aproximado); "
+                "no es tu ubicación real")
             root.pack_start(self.location_label, False, False, 2)
             self.location_log_label = Gtk.Label(label="")
             self.location_log_label.get_style_context().add_class(
@@ -190,39 +389,71 @@ def run_gui():
 
             self.globe = Gtk.DrawingArea()
             self.globe.set_size_request(640, 420)
+            self.globe.set_can_focus(True)
+            self.globe.set_tooltip_text(
+                "Globo de relays reales del consenso. Arrastra para "
+                "girarlo, rueda para zoom, pasa el ratón sobre un "
+                "punto para ver el relay. Con el globo enfocado: "
+                "flechas giran, +/− zoom, 0 restablece, Espacio "
+                "pausa o reanuda la rotación automática")
+            try:
+                self.globe.get_accessible().set_name(
+                    "Globo 3D de relays de Tor")
+                self.globe.get_accessible().set_description(
+                    "Relays reales del consenso y circuitos actuales; "
+                    "la tabla de la pestaña Relays tiene los mismos "
+                    "datos en texto")
+            except Exception:
+                pass
             self.globe.add_events(Gdk.EventMask.BUTTON_PRESS_MASK
                                   | Gdk.EventMask.BUTTON_RELEASE_MASK
-                                  | Gdk.EventMask.POINTER_MOTION_MASK)
+                                  | Gdk.EventMask.POINTER_MOTION_MASK
+                                  | Gdk.EventMask.SCROLL_MASK
+                                  | Gdk.EventMask.LEAVE_NOTIFY_MASK)
             self.globe.connect("draw", self.on_draw)
             self.globe.connect("button-press-event", self.on_press)
             self.globe.connect("button-release-event", self.on_release)
             self.globe.connect("motion-notify-event", self.on_motion)
+            self.globe.connect("scroll-event", self.on_scroll)
+            self.globe.connect("leave-notify-event",
+                               self._on_globe_leave)
             root.pack_start(self.globe, True, True, 0)
 
             legend = Gtk.Box(spacing=14)
-            for text, color in (("● Guard", "#55ff88"),
-                                ("● Salida (Exit)", "#ffaa33"),
-                                ("● Guard+Salida", "#ff5555"),
-                                ("● Intermedio", "#66aaff"),
-                                ("— Circuito actual", "#ffffff")):
+            legend.get_style_context().add_class("card")
+            for text, color in (("● Guard (entrada)", COLOR_OK),
+                                ("● Salida (exit)", COLOR_WARN),
+                                ("● Guard + salida", COLOR_DANGER),
+                                ("● Intermedio", COLOR_ACCENT),
+                                ("— Circuito actual", COLOR_TEXT)):
                 lab = Gtk.Label(label=text)
-                lab.override_color(Gtk.StateFlags.NORMAL,
-                                   Gdk.RGBA(*self._rgb(color)))
+                lab.override_color(
+                    Gtk.StateFlags.NORMAL,
+                    Gdk.RGBA(*(_hex_rgb(color) + (1.0,))))
                 legend.pack_start(lab, False, False, 4)
-            self.rotate_check = Gtk.CheckButton(label="Rotación automática")
+            self.rotate_check = Gtk.CheckButton.new_with_mnemonic(
+                "_Rotación automática")
             self.rotate_check.set_active(True)
+            self.rotate_check.set_tooltip_text(
+                "Girar el globo solo (Alt+R). También puedes pausarlo "
+                "con Espacio cuando el globo tiene el foco")
             self.rotate_check.connect(
                 "toggled",
                 lambda w: setattr(self, "auto_rotate", w.get_active()))
+            hint = Gtk.Label(label="Rueda: zoom · doble clic en la "
+                                   "tabla: centrar relay")
+            hint.get_style_context().add_class("subtitle")
+            legend.pack_end(hint, False, False, 8)
             legend.pack_end(self.rotate_check, False, False, 8)
             root.pack_start(legend, False, False, 2)
 
             notebook = Gtk.Notebook()
-            notebook.append_page(self.page_relays(), Gtk.Label(label="Relays"))
-            notebook.append_page(self.page_rotation(),
-                                 Gtk.Label(label="Rotación"))
-            notebook.append_page(self.page_utils(),
-                                 Gtk.Label(label="Utilidades"))
+            for page, title in ((self.page_relays(), "R_elays"),
+                                (self.page_rotation(), "R_otación"),
+                                (self.page_utils(), "_Utilidades")):
+                tab = Gtk.Label.new_with_mnemonic(title)
+                tab.set_mnemonic_widget(page)
+                notebook.append_page(page, tab)
             root.pack_start(notebook, False, False, 4)
 
             warn = Gtk.Label(label="⚠ Fijar países o un relay concreto "
@@ -239,73 +470,237 @@ def run_gui():
             self.refresh()
             self.poll_location()
 
-        @staticmethod
-        def _rgb(hexcolor):
-            h = hexcolor.lstrip("#")
-            return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)) \
-                + (1.0,)
+        def _on_destroy(self, *_args):
+            self._destroyed = True
+            Gtk.main_quit()
+
+        def _on_key_press(self, _widget, event):
+            # Teclas del globo SOLO con el foco en el globo (o sin
+            # foco en ningún control): en botones/entradas cada
+            # tecla conserva su función normal.
+            focus = self.get_focus()
+            if focus is not None and focus is not self.globe:
+                return False
+            key = event.keyval
+            if key == Gdk.KEY_space:
+                self.rotate_check.set_active(
+                    not self.rotate_check.get_active())
+            elif key == Gdk.KEY_Left:
+                self.lon0 = (self.lon0 - 6.0) % 360.0
+            elif key == Gdk.KEY_Right:
+                self.lon0 = (self.lon0 + 6.0) % 360.0
+            elif key == Gdk.KEY_Up:
+                self.lat0 = max(-80.0, min(80.0, self.lat0 + 5.0))
+            elif key == Gdk.KEY_Down:
+                self.lat0 = max(-80.0, min(80.0, self.lat0 - 5.0))
+            elif key in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+                self.zoom = clamp_zoom(self.zoom * 1.15)
+            elif key in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+                self.zoom = clamp_zoom(self.zoom / 1.15)
+            elif key in (Gdk.KEY_0, Gdk.KEY_KP_0):
+                self.zoom, self.lat0, self.lon0 = 1.0, 20.0, -30.0
+            else:
+                return False
+            self.globe.queue_draw()
+            return True
+
+        # ------------------------------------------------- async helpers
+        def _button(self, label, tooltip=None):
+            """Botón principal: mnemónico, tooltip y registro para
+            deshabilitarlo mientras una acción está en curso."""
+            btn = Gtk.Button.new_with_mnemonic(label)
+            if tooltip:
+                btn.set_tooltip_text(tooltip)
+            self._action_buttons.append(btn)
+            if self._disable_count > 0:
+                btn.set_sensitive(False)
+            return btn
+
+        def _busy_delta(self, spinner, disable, delta):
+            if spinner:
+                self._spinner_count = max(0, self._spinner_count + delta)
+                active = self._spinner_count > 0
+                self.spinner.set_visible(active)
+                if active:
+                    self.spinner.start()
+                else:
+                    self.spinner.stop()
+            if disable:
+                self._disable_count = max(0, self._disable_count + delta)
+                sensitive = self._disable_count == 0
+                for btn in self._action_buttons:
+                    btn.set_sensitive(sensitive)
+
+        def _run_async(self, work, on_done, status=None,
+                       spinner=True, disable=True):
+            """Ejecuta work() (solo llamadas al daemon) en un hilo y
+            entrega on_done(resultado, error) en el hilo principal.
+
+            spinner/disable se cuentan por separado para que el poll
+            de ubicación (cada 5 s) no haga parpadear la UI ni bloquee
+            botones, y para que cargas de fondo muestren spinner sin
+            deshabilitar acciones.
+            """
+            if status:
+                self.status_label.set_text(status)
+            self._busy_delta(spinner, disable, +1)
+
+            def finish(result, error):
+                self._busy_delta(spinner, disable, -1)
+                if not self._destroyed:
+                    on_done(result, error)
+                return False
+
+            def runner():
+                try:
+                    result, error = work(), None
+                except Exception as exc:  # AgentError u otro fallo
+                    result, error = None, exc
+                GLib.idle_add(finish, result, error)
+
+            threading.Thread(target=runner, daemon=True).start()
 
         # ---------------------------------------------------------- data
+        def set_relays(self, relays):
+            """Store relays; precompute capped globe dots once (jitter
+            hash + flag color per relay per frame was the main cost)."""
+            self.relays = relays
+            self.hover_idx = None
+            dots = []
+            for relay in relays[:GLOBE_MAX_DOTS]:
+                if relay.get("lat") is None:
+                    continue
+                dlat, dlon = jitter(relay.get("fingerprint"))
+                color = relay_dot_color(relay.get("flags"))
+                label = "%s · %s · %s%s" % (
+                    relay.get("name") or "?",
+                    relay.get("country") or "??",
+                    format_bandwidth(relay.get("bandwidth", 0)),
+                    (" · " + " ".join(relay.get("flags") or []))
+                    if relay.get("flags") else "")
+                dots.append((relay["lat"] + dlat, relay["lon"] + dlon,
+                             _hex_rgb(color) + (0.85,), label))
+            self.dots = dots
+
         def refresh(self):
-            try:
-                self.status_data = agent_call("tor_status")
-                data = agent_call("tor_relays", {"limit": 600})
-                self.relays = data.get("relays", [])
-                circ = agent_call("tor_circuits")
-                self.circuits = circ.get("circuits", [])
-                s = self.status_data
-                self.status_label.set_text(
-                    "Tor %s · bootstrap %s%% · %d circuitos · %d relays "
-                    "en consenso" % (
-                        s.get("version", "?"),
-                        s.get("bootstrap_percent", "?"),
-                        s.get("built_circuits", 0),
-                        data.get("total", 0)))
-                self.fill_relay_table(self.relays[:120])
-            except AgentError as exc:
-                self.status_label.set_text("⚠ " + str(exc))
-                self.relays, self.circuits = [], []
+            if self._refreshing:
+                # Ya hay una carga en curso: repetir al terminar para
+                # no mostrar datos anteriores a la última acción.
+                self._refresh_queued = True
+                return
+            self._refreshing = True
+            self._loading_relays = True
             self.globe.queue_draw()
 
+            def work():
+                status = agent_call("tor_status")
+                data = agent_call("tor_relays", {"limit": 600})
+                circ = agent_call("tor_circuits")
+                return status, data, circ
+
+            def done(result, error):
+                self._refreshing = False
+                self._loading_relays = False
+                if error is not None:
+                    self.status_label.set_text("⚠ " + str(error))
+                    self.set_relays([])
+                    self.circuits = []
+                    self.fill_relay_table(
+                        [], "Sin relays: no se pudo contactar con Tor "
+                            "a través del agente. Revisa el aviso de "
+                            "arriba y pulsa «Actualizar».")
+                else:
+                    self.status_data, data, circ = result
+                    self.set_relays(data.get("relays", []))
+                    self.circuits = circ.get("circuits", [])
+                    s = self.status_data
+                    self.status_label.set_text(
+                        "Tor %s · arranque (bootstrap) %s%% · %d "
+                        "circuitos · %d relays en consenso" % (
+                            s.get("version", "?"),
+                            s.get("bootstrap_percent", "?"),
+                            s.get("built_circuits", 0),
+                            data.get("total", 0)))
+                    try:
+                        pct = max(0, min(100, int(
+                            s.get("bootstrap_percent") or 0)))
+                    except (TypeError, ValueError):
+                        pct = 0
+                    self.bootstrap_bar.set_fraction(pct / 100.0)
+                    self.bootstrap_bar.set_text("bootstrap %d%%" % pct)
+                    if "rotation_minutes" in s:
+                        self.rotation_spin.set_value(
+                            s.get("rotation_minutes") or 0)
+                    self.fill_relay_table(self.relays)
+                self.globe.queue_draw()
+                if self._refresh_queued:
+                    self._refresh_queued = False
+                    self.refresh()
+
+            self._run_async(work, done, status="Cargando relays…")
+
         def poll_location(self):
-            """Live exit-location view: poll every 5 s, log changes."""
-            try:
+            """Ubicación de salida en vivo: cada 5 s, sin solaparse.
+
+            Si la consulta anterior sigue en curso se salta este
+            ciclo (guarda _polling); nunca se acumulan hilos ni se
+            bloquea la animación del globo.
+            """
+            if self._polling or self._destroyed:
+                return True
+            self._polling = True
+
+            def work():
                 loc = agent_call("tor_location")
                 circ = agent_call("tor_circuits")
+                return loc, circ
+
+            def done(result, error):
+                self._polling = False
+                if error is not None:
+                    self.location_label.set_text(
+                        "📍 Ubicación Tor: sin datos (%s)" % error)
+                    return
+                loc, circ = result
                 self.circuits = circ.get("circuits", [])
-            except AgentError as exc:
+                exit_relay = loc.get("exit") or {}
+                country = loc.get("exit_country") or "??"
                 self.location_label.set_text(
-                    "📍 Ubicación Tor: sin datos (%s)" % exc)
-                return True
-            exit_relay = loc.get("exit") or {}
-            country = loc.get("exit_country") or "??"
-            self.location_label.set_text(
-                "📍 Ubicación Tor (salida): %s · %s · guard %s "
-                "(aproximado, geoip)" % (
-                    country, exit_relay.get("name") or "?",
-                    loc.get("guard_country") or "??"))
-            if country != "??" and country != self.exit_country:
-                if self.exit_country is not None:
-                    stamp = time.strftime("%H:%M:%S")
-                    self.location_log.append(
-                        "%s salida %s → %s" % (
-                            stamp, self.exit_country, country))
-                    self.location_log = self.location_log[-5:]
-                    self.location_log_label.set_text(
-                        "Cambios de ubicación: "
-                        + " · ".join(self.location_log))
-                self.exit_country = country
-                self.globe.queue_draw()
+                    "📍 Ubicación Tor (salida): %s · %s · guard %s "
+                    "(aproximado, GeoIP)" % (
+                        country, exit_relay.get("name") or "?",
+                        loc.get("guard_country") or "??"))
+                if country != "??" and country != self.exit_country:
+                    if self.exit_country is not None:
+                        stamp = time.strftime("%H:%M:%S")
+                        self.location_log.append(
+                            "%s salida %s → %s" % (
+                                stamp, self.exit_country, country))
+                        self.location_log = self.location_log[-5:]
+                        self.location_log_label.set_text(
+                            "Cambios de ubicación: "
+                            + " · ".join(self.location_log))
+                    self.exit_country = country
+                    self.globe.queue_draw()
+
+            self._run_async(work, done, spinner=False, disable=False)
             return True
 
         # --------------------------------------------------------- globe
         def tick(self):
-            if self.auto_rotate and self.drag_last is None:
+            if not self.get_visible():
+                return True  # ventana oculta: cero CPU de animación
+            rotating = self.auto_rotate and self.drag_last is None
+            if rotating:
                 self.lon0 = (self.lon0 + 0.35) % 360.0
+            # Pulso del anillo de salida + arcos animados también
+            # con la rotación pausada (solo si hay algo que animar).
+            if rotating or self.circuits or self.exit_country:
                 self.globe.queue_draw()
             return True
 
-        def on_press(self, _w, event):
+        def on_press(self, widget, event):
+            widget.grab_focus()
             self.drag_last = (event.x, event.y)
 
         def on_release(self, _w, _event):
@@ -313,6 +708,7 @@ def run_gui():
 
         def on_motion(self, _w, event):
             if self.drag_last is None:
+                self._update_hover(event.x, event.y)
                 return
             dx = event.x - self.drag_last[0]
             dy = event.y - self.drag_last[1]
@@ -321,21 +717,71 @@ def run_gui():
             self.lat0 = max(-80.0, min(80.0, self.lat0 + dy * 0.3))
             self.globe.queue_draw()
 
+        def _on_globe_leave(self, *_args):
+            if self.hover_idx is not None:
+                self.hover_idx = None
+                self.globe.queue_draw()
+            return False
+
+        def _globe_geometry(self):
+            alloc = self.globe.get_allocation()
+            cx, cy = alloc.width / 2.0, alloc.height / 2.0
+            return cx, cy, (min(cx, cy) - 12) * self.zoom
+
+        def _update_hover(self, px, py):
+            cx, cy, radius = self._globe_geometry()
+            points = []
+            for lat, lon, _rgba, _label in self.dots:
+                x, y, visible = project(lat, lon, self.lat0, self.lon0)
+                points.append((cx + x * radius, cy - y * radius,
+                               visible))
+            idx = nearest_projected(points, px, py)
+            if idx != self.hover_idx:
+                self.hover_idx = idx
+                self.globe.set_tooltip_text(
+                    self.dots[idx][3] if idx is not None else
+                    "Globo de relays reales del consenso. Arrastra "
+                    "para girarlo; rueda para zoom")
+                self.globe.queue_draw()
+
+        def on_scroll(self, _w, event):
+            if event.direction == Gdk.ScrollDirection.UP:
+                self.zoom = clamp_zoom(self.zoom * 1.12)
+            elif event.direction == Gdk.ScrollDirection.DOWN:
+                self.zoom = clamp_zoom(self.zoom / 1.12)
+            else:
+                return False
+            self.globe.queue_draw()
+            return True
+
         def on_draw(self, widget, cr):
             alloc = widget.get_allocation()
             cx, cy = alloc.width / 2.0, alloc.height / 2.0
-            radius = min(cx, cy) - 12
-            cr.set_source_rgb(0, 0, 0)
+            radius = (min(cx, cy) - 12) * self.zoom
+            cr.set_source_rgb(*_hex_rgb(COLOR_BG))
             cr.paint()
-            # Ocean disc + rim
+            # Halo atmosférico suave + disco oceánico con luz
+            # desplazada (volumen sin imágenes ni degradados caros)
+            for scale, alpha in ((1.06, 0.05), (1.03, 0.08)):
+                cr.arc(cx, cy, radius * scale, 0, 2 * math.pi)
+                cr.set_source_rgba(*(_hex_rgb(COLOR_ACCENT) + (alpha,)))
+                cr.fill()
             cr.arc(cx, cy, radius, 0, 2 * math.pi)
-            cr.set_source_rgb(0.02, 0.05, 0.10)
+            cr.set_source_rgb(*_hex_rgb(COLOR_SURFACE))
             cr.fill_preserve()
-            cr.set_source_rgb(0.25, 0.45, 0.70)
+            cr.set_source_rgba(*(_hex_rgb(COLOR_ACCENT) + (0.55,)))
             cr.set_line_width(1.5)
             cr.stroke()
-            # Graticule
-            cr.set_source_rgba(0.3, 0.5, 0.8, 0.35)
+            cr.save()
+            cr.arc(cx, cy, radius, 0, 2 * math.pi)
+            cr.clip()
+            cr.arc(cx - radius * 0.35, cy - radius * 0.4,
+                   radius * 0.75, 0, 2 * math.pi)
+            cr.set_source_rgba(*(_hex_rgb(COLOR_ACCENT) + (0.05,)))
+            cr.fill()
+            cr.restore()
+            # Retícula
+            cr.set_source_rgba(*(_hex_rgb(COLOR_ACCENT) + (0.22,)))
             cr.set_line_width(0.6)
             for lat in range(-60, 61, 30):
                 self._draw_path(cr, cx, cy, radius,
@@ -343,7 +789,7 @@ def run_gui():
             for lon in range(-180, 180, 30):
                 self._draw_path(cr, cx, cy, radius,
                                 [(lat, lon) for lat in range(-88, 89, 4)])
-            # Highlight current exit country (live location)
+            # Anillo sobre el país de salida actual (ubicación en vivo)
             for relay in self.relays:
                 if (self.exit_country
                         and relay.get("country") == self.exit_country
@@ -351,48 +797,50 @@ def run_gui():
                     x, y, visible = project(relay["lat"], relay["lon"],
                                             self.lat0, self.lon0)
                     if visible:
-                        cr.set_source_rgba(1, 0.2, 0.2, 0.9)
+                        cr.set_source_rgba(
+                            *(_hex_rgb(COLOR_DANGER) + (0.9,)))
                         cr.set_line_width(2.0)
-                        cr.arc(cx + x * radius, cy - y * radius, 16,
+                        cr.arc(cx + x * radius, cy - y * radius,
+                               pulse_radius(time.monotonic()),
                                0, 2 * math.pi)
                         cr.stroke()
-                    break
-            # Relay dots
-            for relay in self.relays:
-                if relay.get("lat") is None:
-                    continue
-                dlat, dlon = jitter(relay.get("fingerprint"))
-                x, y, visible = project(relay["lat"] + dlat,
-                                        relay["lon"] + dlon,
-                                        self.lat0, self.lon0)
+                        break
+            # Puntos de relays (precalculados en set_relays, con cap)
+            for i, (lat, lon, rgba, _label) in enumerate(self.dots):
+                x, y, visible = project(lat, lon, self.lat0, self.lon0)
                 if not visible:
                     continue
-                flags = relay.get("flags", [])
-                if "Guard" in flags and "Exit" in flags:
-                    color = (1.0, 0.33, 0.33)
-                elif "Guard" in flags:
-                    color = (0.33, 1.0, 0.53)
-                elif "Exit" in flags:
-                    color = (1.0, 0.67, 0.2)
-                else:
-                    color = (0.4, 0.67, 1.0)
-                cr.set_source_rgba(*color, 0.85)
-                cr.arc(cx + x * radius, cy - y * radius, 2.2,
+                cr.set_source_rgba(*rgba)
+                cr.arc(cx + x * radius, cy - y * radius,
+                       4.5 if i == self.hover_idx else 2.2,
                        0, 2 * math.pi)
                 cr.fill()
-            # Current circuit arcs
-            cr.set_source_rgba(1, 1, 1, 0.9)
-            cr.set_line_width(1.6)
+                if i == self.hover_idx:
+                    cr.set_source_rgba(*(_hex_rgb(COLOR_TEXT) + (0.95,)))
+                    cr.set_line_width(1.4)
+                    cr.arc(cx + x * radius, cy - y * radius, 8,
+                           0, 2 * math.pi)
+                    cr.stroke()
+            # Arcos de los circuitos actuales: blanco, nodos en acento
+            built = 0
             for circuit in self.circuits:
                 if circuit.get("status") != "BUILT":
                     continue
+                built += 1
                 hops = [h for h in circuit.get("path", [])
                         if h.get("lat") is not None]
+                cr.set_source_rgba(*(_hex_rgb(COLOR_TEXT) + (0.9,)))
+                cr.set_line_width(1.6)
+                # Guiones en movimiento: sentido guard -> salida
+                cr.set_dash([7, 5], -time.monotonic() * 24.0)
                 for first, second in zip(hops, hops[1:]):
                     self._draw_path(
                         cr, cx, cy, radius,
                         slerp_points(first["lat"], first["lon"],
                                      second["lat"], second["lon"]))
+                cr.set_dash([])
+                cr.set_source_rgba(*(_hex_rgb(COLOR_ACCENT) + (0.95,)))
+                cr.set_line_width(1.8)
                 for hop in hops:
                     x, y, visible = project(hop["lat"], hop["lon"],
                                             self.lat0, self.lon0)
@@ -400,11 +848,28 @@ def run_gui():
                         cr.arc(cx + x * radius, cy - y * radius, 4,
                                0, 2 * math.pi)
                         cr.stroke()
-            if not self.relays:
-                cr.set_source_rgb(1, 0.67, 0.2)
-                cr.set_font_size(15)
-                cr.move_to(cx - 190, cy)
-                cr.show_text("Sin datos de relays (¿Tor arrancando?)")
+            # Estados vacío / cargando, centrados sobre el globo
+            if self._loading_relays:
+                self._draw_centered(cr, cx, cy, "Cargando relays…",
+                                    COLOR_ACCENT, 15)
+            elif not self.relays:
+                self._draw_centered(
+                    cr, cx, cy,
+                    "Sin datos de relays (¿Tor arrancando?)",
+                    COLOR_WARN, 15)
+            elif not built:
+                self._draw_centered(
+                    cr, cx, cy + radius - 18,
+                    "Sin circuitos construidos todavía",
+                    COLOR_MUTED, 12)
+
+        @staticmethod
+        def _draw_centered(cr, cx, cy, text, color, size):
+            cr.set_source_rgb(*_hex_rgb(color))
+            cr.set_font_size(size)
+            extents = cr.text_extents(text)
+            cr.move_to(cx - extents.width / 2.0, cy)
+            cr.show_text(text)
 
         def _draw_path(self, cr, cx, cy, radius, points):
             pen_down = False
@@ -425,146 +890,316 @@ def run_gui():
         def page_relays(self):
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             controls = Gtk.Box(spacing=8)
-            controls.pack_start(Gtk.Label(label="País (ISO, ej. DE):"),
-                                False, False, 4)
+            country_lab = Gtk.Label()
+            country_lab.set_text_with_mnemonic("_País (ISO, ej. DE):")
+            controls.pack_start(country_lab, False, False, 4)
             self.country_entry = Gtk.Entry()
+            country_lab.set_mnemonic_widget(self.country_entry)
+            self.country_entry.get_accessible().set_name(
+                "País, código ISO de dos letras; vacío es todos")
             self.country_entry.set_max_length(2)
             self.country_entry.set_width_chars(5)
+            self.country_entry.set_placeholder_text("DE")
+            self.country_entry.set_tooltip_text(
+                "Código ISO de país de 2 letras (ej. DE, NL, US). "
+                "Vacío = todos los países")
+            self.country_entry.connect(
+                "activate", lambda *_: self.on_search_country(None))
             controls.pack_start(self.country_entry, False, False, 0)
-            search = Gtk.Button(label="Buscar relays")
+            search = self._button(
+                "_Buscar relays",
+                "Mostrar en el globo y la tabla los relays de ese "
+                "país (Alt+B); vacío muestra el consenso")
             search.connect("clicked", self.on_search_country)
             controls.pack_start(search, False, False, 0)
-            for label, action in (
-                    ("Fijar salida en este país", "tor_set_exit_country"),
-                    ("Fijar entrada en este país", "tor_set_entry_country"),
-                    ("Excluir este país", "tor_exclude_country")):
-                btn = Gtk.Button(label=label)
+            for label, action, tooltip in (
+                    ("Fijar _salida en este país", "tor_set_exit_country",
+                     "Forzar salidas en ese país. Reduce tu anonimato; "
+                     "se pedirá confirmación"),
+                    ("Fijar _entrada en este país",
+                     "tor_set_entry_country",
+                     "Forzar guards en ese país. Reduce tu anonimato; "
+                     "se pedirá confirmación"),
+                    ("E_xcluir este país", "tor_exclude_country",
+                     "Excluir ese país de tus circuitos. Reduce tu "
+                     "anonimato; se pedirá confirmación")):
+                btn = self._button(label, tooltip)
                 btn.connect("clicked", self.on_pin_country, action)
                 controls.pack_start(btn, False, False, 0)
             box.pack_start(controls, False, False, 4)
+            filter_row = Gtk.Box(spacing=8)
+            filter_row.pack_start(Gtk.Label(label="Filtrar tabla:"),
+                                  False, False, 4)
+            self.filter_entry = Gtk.Entry()
+            self.filter_entry.set_placeholder_text(
+                "nombre, país, huella o flag (ej. Guard)")
+            self.filter_entry.set_tooltip_text(
+                "Filtra solo los relays ya cargados; no consulta "
+                "nada nuevo ni cambia Tor")
+            self.filter_entry.connect(
+                "changed", lambda *_: self._refill_table())
+            filter_row.pack_start(self.filter_entry, True, True, 0)
+            self.filter_count = Gtk.Label(label="")
+            self.filter_count.get_style_context().add_class("subtitle")
+            filter_row.pack_start(self.filter_count, False, False, 4)
+            box.pack_start(filter_row, False, False, 2)
 
             self.store = Gtk.ListStore(str, str, str, str, str, str)
             view = Gtk.TreeView(model=self.store)
+            view.get_accessible().set_name(
+                "Tabla de relays Tor del consenso")
             self.relay_view = view
+            view.set_tooltip_text(
+                "Relays reales del consenso de Tor. Selecciona uno "
+                "para fijarlo como entrada o salida (muy "
+                "identificable; se pedirá confirmación)")
             for i, title in enumerate(
-                    ("Relay", "País", "Ancho de banda", "Flags",
-                     "Fingerprint")):
+                    ("Relay", "País", "Ancho de banda",
+                     "Indicadores (flags)", "Huella (fingerprint)")):
                 view.append_column(Gtk.TreeViewColumn(
                     title, Gtk.CellRendererText(), text=i))
+            view.connect("row-activated", self.on_row_activated)
             scroll = Gtk.ScrolledWindow()
             scroll.set_size_request(-1, 150)
             scroll.add(view)
             box.pack_start(scroll, True, True, 0)
+            self.relay_empty_label = Gtk.Label(
+                label="Sin relays para mostrar todavía. Pulsa "
+                      "«Actualizar» o busca por país.")
+            self.relay_empty_label.get_style_context().add_class(
+                "subtitle")
+            self.relay_empty_label.set_line_wrap(True)
+            self.relay_empty_label.set_no_show_all(True)
+            box.pack_start(self.relay_empty_label, False, False, 2)
             pick = Gtk.Box(spacing=8)
-            for label, action in (
-                    ("Usar relay seleccionado como salida",
-                     "tor_set_exit_relay"),
-                    ("Usar relay seleccionado como entrada",
-                     "tor_set_entry_relay")):
-                btn = Gtk.Button(label=label)
+            for label, action, tooltip in (
+                    ("_Usar relay seleccionado como salida",
+                     "tor_set_exit_relay",
+                     "Fijar UN relay concreto como salida: lo más "
+                     "identificable. Se pedirá confirmación"),
+                    ("Usar relay seleccionado como e_ntrada",
+                     "tor_set_entry_relay",
+                     "Fijar UN relay concreto como guard: lo más "
+                     "identificable. Se pedirá confirmación")):
+                btn = self._button(label, tooltip)
                 btn.connect("clicked", self.on_pin_relay, action)
                 pick.pack_start(btn, False, False, 0)
             box.pack_start(pick, False, False, 4)
             random_row = Gtk.Box(spacing=8)
             random_row.pack_start(Gtk.Label(label="🎲 Relay aleatorio:"),
                                   False, False, 4)
-            for label, role in (("Salida", "exit"), ("Entrada", "entry"),
-                                ("Ambos", "both")):
-                btn = Gtk.Button(label=label)
+            for label, role, tooltip in (
+                    ("Sa_lida", "exit",
+                     "Forzar una salida aleatoria del consenso. No es "
+                     "como elige Tor; se pedirá confirmación"),
+                    ("En_trada", "entry",
+                     "Forzar un guard aleatorio del consenso. No es "
+                     "como elige Tor; se pedirá confirmación"),
+                    ("Amb_os", "both",
+                     "Forzar guard y salida aleatorios. No es como "
+                     "elige Tor; se pedirá confirmación")):
+                btn = self._button(label, tooltip)
                 btn.connect("clicked", self.on_random_relay, role)
                 random_row.pack_start(btn, False, False, 0)
-            auto_btn = Gtk.Button(label="↩ Volver a automático (seguro)")
+            auto_btn = self._button(
+                "↩ _Volver a automático (seguro)",
+                "Quitar países/relays fijados y dejar que Tor elija "
+                "como siempre: la opción segura (Alt+V)")
             auto_btn.connect("clicked", lambda *_: self.call_and_report(
-                "tor_clear_node_prefs"))
+                "tor_clear_node_prefs",
+                status="Volviendo a la selección automática de Tor…"))
             random_row.pack_end(auto_btn, False, False, 0)
             box.pack_start(random_row, False, False, 4)
             return box
 
-        def fill_relay_table(self, relays):
-            self.store.clear()
-            for relay in relays:
-                self.store.append([
-                    relay.get("name") or "?",
-                    relay.get("country") or "??",
-                    "%d KB/s" % (relay.get("bandwidth", 0)),
-                    " ".join(relay.get("flags", [])),
-                    (relay.get("fingerprint") or "")[:16] + "…",
-                    relay.get("fingerprint") or "",
-                ])
+        def on_row_activated(self, _view, path, _column):
+            """Doble clic: centra el globo en ese relay (sin tocar Tor)."""
+            tree_iter = self.store.get_iter(path)
+            fingerprint = self.store.get_value(tree_iter, 5)
+            for relay in self.relays:
+                if (relay.get("fingerprint") == fingerprint
+                        and relay.get("lat") is not None):
+                    self.lat0 = max(-80.0, min(80.0, relay["lat"]))
+                    self.lon0 = relay["lon"] % 360.0
+                    self.rotate_check.set_active(False)
+                    self.status_label.set_text(
+                        "◎ Globo centrado en %s (%s); rotación "
+                        "pausada" % (relay.get("name") or "?",
+                                     relay.get("country") or "??"))
+                    self.globe.queue_draw()
+                    return
+
+        def _refill_table(self):
+            self.fill_relay_table(self._table_source, keep_source=True)
+
+        def fill_relay_table(self, relays, empty_text=None,
+                             keep_source=False):
+            # Cap rendered rows + detach model while filling: appending
+            # to a live TreeView redraws/layouts per row.
+            if not keep_source:
+                self._table_source = list(relays or [])
+            query = (self.filter_entry.get_text()
+                     if getattr(self, "filter_entry", None) else "")
+            relays = filter_relays(relays, query)
+            if getattr(self, "filter_count", None) is not None:
+                self.filter_count.set_text(
+                    "%d de %d" % (len(relays), len(self._table_source))
+                    if query.strip() else "")
+            view = getattr(self, "relay_view", None)
+            if view is not None:
+                view.set_model(None)
+            try:
+                self.store.clear()
+                for relay in relays[:TABLE_MAX_ROWS]:
+                    self.store.append([
+                        relay.get("name") or "?",
+                        relay.get("country") or "??",
+                        format_bandwidth(relay.get("bandwidth", 0)),
+                        " ".join(relay.get("flags", [])),
+                        (relay.get("fingerprint") or "")[:16] + "…",
+                        relay.get("fingerprint") or "",
+                    ])
+            finally:
+                if view is not None:
+                    view.set_model(self.store)
+            if empty_text:
+                self.relay_empty_label.set_text(empty_text)
+            elif query.strip() and not relays:
+                self.relay_empty_label.set_text(
+                    "Ningún relay cargado coincide con «%s». Borra "
+                    "el filtro para verlos todos." % query.strip())
+            self.relay_empty_label.set_visible(not relays)
 
         def on_search_country(self, _btn):
             cc = self.country_entry.get_text().strip().upper() or None
-            try:
-                data = agent_call("tor_relays",
-                                  {"limit": 600, "country": cc})
-                self.relays = data.get("relays", [])
-                self.fill_relay_table(self.relays[:200])
-                self.status_label.set_text(
-                    "%d relays%s" % (len(self.relays),
-                                     (" en " + cc) if cc else ""))
-            except AgentError as exc:
-                self.show_error(str(exc))
+            self._loading_relays = True
             self.globe.queue_draw()
+
+            def done(result, error):
+                self._loading_relays = False
+                if error is not None:
+                    self.status_label.set_text("⚠ " + str(error))
+                    self.show_error(
+                        str(error),
+                        title="No se pudieron cargar los relays")
+                else:
+                    self.set_relays(result.get("relays", []))
+                    self.fill_relay_table(
+                        self.relays,
+                        "Sin relays%s en el consenso. Prueba con otro "
+                        "país o deja el campo vacío para ver todos."
+                        % ((" en " + cc) if cc else ""))
+                    self.status_label.set_text(
+                        "mostrando %d de %d relays%s (tabla: top %d "
+                        "por ancho de banda)" % (
+                            result.get("returned", len(self.relays)),
+                            result.get("total", 0),
+                            (" en " + cc) if cc else "",
+                            TABLE_MAX_ROWS))
+                self.globe.queue_draw()
+
+            self._run_async(
+                lambda: agent_call("tor_relays",
+                                   {"limit": 600, "country": cc}),
+                done, status="Cargando relays…")
 
         def on_pin_country(self, _btn, action):
             cc = self.country_entry.get_text().strip().upper()
             if len(cc) != 2:
-                self.show_error("Escribe un código de país ISO de 2 letras.")
+                self.show_error(
+                    "Escribe un código de país ISO de 2 letras "
+                    "(ej. DE) en el campo «País» y vuelve a intentarlo.",
+                    title="Falta el país",
+                    hint="No se ha cambiado nada en Tor.")
+                self.country_entry.grab_focus()
                 return
             if not self.confirm(WARNING_PIN):
                 return
-            self.call_and_report(action, {"country": cc})
+            self.call_and_report(
+                action, {"country": cc},
+                status="Aplicando preferencia de país (%s)…" % cc)
 
         def on_pin_relay(self, _btn, action):
             selection = self.relay_view.get_selection()
             _model, tree_iter = selection.get_selected()
             if tree_iter is None:
-                self.show_error("Selecciona primero un relay de la tabla.")
+                self.show_error(
+                    "Selecciona primero un relay de la tabla.",
+                    title="Ningún relay seleccionado",
+                    hint="No se ha cambiado nada en Tor.")
                 return
             fingerprint = self.store.get_value(tree_iter, 5)
             name = self.store.get_value(tree_iter, 0)
             if not fingerprint:
-                self.show_error("Ese relay no tiene fingerprint válido.")
+                self.show_error(
+                    "Ese relay no tiene una huella (fingerprint) válida.",
+                    title="Relay sin huella válida",
+                    hint="Actualiza la lista y elige otro relay; no se "
+                         "ha cambiado nada en Tor.")
                 return
             if not self.confirm(
                     WARNING_PIN_RELAY + "\n\nRelay: %s\n%s"
                     % (name, fingerprint)):
                 return
-            self.call_and_report(action, {"fingerprint": fingerprint})
+            self.call_and_report(
+                action, {"fingerprint": fingerprint},
+                status="Fijando el relay %s…" % name)
 
         def on_random_relay(self, _btn, role):
             if not self.confirm(WARNING_RANDOM):
                 return
-            try:
-                data = agent_call("tor_random_relay", {"role": role})
-            except AgentError as exc:
-                self.show_error(str(exc))
-                return
-            chosen = data.get("chosen") or {}
-            parts = ["%s: %s (%s)" % (r, (v or {}).get("name") or "?",
-                                      (v or {}).get("country") or "??")
-                     for r, v in chosen.items()]
-            self.status_label.set_text(
-                "🎲 Relay aleatorio → " + ", ".join(parts))
-            self.refresh()
-            self.poll_location()
+
+            def done(result, error):
+                if error is not None:
+                    self.show_error(
+                        str(error),
+                        title="No se pudo fijar el relay aleatorio")
+                    return
+                chosen = result.get("chosen") or {}
+                parts = ["%s: %s (%s)" % (r, (v or {}).get("name") or "?",
+                                          (v or {}).get("country")
+                                          or "??")
+                         for r, v in chosen.items()]
+                self.status_label.set_text(
+                    "🎲 Relay aleatorio → " + ", ".join(parts))
+                self.refresh()
+                self.poll_location()
+
+            self._run_async(
+                lambda: agent_call("tor_random_relay", {"role": role}),
+                done, status="Eligiendo relay aleatorio…")
 
         def page_rotation(self):
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             row = Gtk.Box(spacing=8)
-            row.pack_start(Gtk.Label(
-                label="Cambiar circuitos cada (minutos, 0 = desactivado):"),
-                False, False, 4)
+            rot_lab = Gtk.Label()
+            rot_lab.set_text_with_mnemonic(
+                "Cambiar circuitos _cada (minutos, 0 = desactivado):")
+            row.pack_start(rot_lab, False, False, 4)
             self.rotation_spin = Gtk.SpinButton.new_with_range(0, 1440, 5)
+            rot_lab.set_mnemonic_widget(self.rotation_spin)
+            self.rotation_spin.get_accessible().set_name(
+                "Cambiar circuitos cada cuántos minutos; "
+                "0 es desactivado")
             self.rotation_spin.set_value(
                 self.status_data.get("rotation_minutes", 0))
+            self.rotation_spin.set_tooltip_text(
+                "Minutos entre rotaciones automáticas de circuito. "
+                "0 = desactivado (lo que Tor hace por defecto); "
+                "menos de ~10 puede dañar tu anonimato")
             row.pack_start(self.rotation_spin, False, False, 0)
-            apply_btn = Gtk.Button(label="Aplicar rotación")
+            apply_btn = self._button(
+                "Aplicar _rotación",
+                "Guardar el intervalo de rotación de circuitos")
             apply_btn.connect("clicked", self.on_apply_rotation)
             row.pack_start(apply_btn, False, False, 0)
-            newnym = Gtk.Button(label="🧅 Nueva identidad ahora")
+            newnym = self._button(
+                "🧅 _Nueva identidad ahora",
+                "Pedir circuitos nuevos ya (NEWNYM). No cambia tu "
+                "guard de entrada (Alt+N)")
             newnym.connect("clicked", lambda *_: self.call_and_report(
-                "tor_new_identity"))
+                "tor_new_identity",
+                status="Solicitando nueva identidad a Tor…"))
             row.pack_start(newnym, False, False, 0)
             box.pack_start(row, False, False, 4)
             note = Gtk.Label(label=(
@@ -584,28 +1219,38 @@ def run_gui():
                     "⚠ Rotar cada %d min es muy frecuente y puede dañar "
                     "tu anonimato. ¿Continuar?" % minutes):
                 return
-            self.call_and_report("tor_set_rotation",
-                                 {"minutes": minutes})
+            self.call_and_report(
+                "tor_set_rotation", {"minutes": minutes},
+                status="Aplicando rotación de circuitos…")
 
         def page_utils(self):
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             row = Gtk.Box(spacing=8)
-            for label, action in (
-                    ("Reiniciar Tor", "tor_restart"),
-                    ("Limpiar preferencias de nodos",
-                     "tor_clear_node_prefs"),
-                    ("Ver circuitos", None),
-                    ("Copiar fingerprint guard/salida", "copy")):
-                btn = Gtk.Button(label=label)
-                if action is None:
-                    btn.connect("clicked", self.on_show_circuits)
-                elif action == "copy":
-                    btn.connect("clicked", self.on_copy_fingerprints)
-                else:
-                    btn.connect("clicked",
-                                lambda _b, a=action:
-                                self.call_and_report(a))
+            for label, action, tooltip in (
+                    ("Rei_niciar Tor", "tor_restart",
+                     "Reiniciar el servicio Tor; los circuitos se "
+                     "reconstruyen desde cero"),
+                    ("_Limpiar preferencias de nodos",
+                     "tor_clear_node_prefs",
+                     "Quitar países/relays fijados y volver a la "
+                     "selección automática de Tor (seguro)")):
+                btn = self._button(label, tooltip)
+                btn.connect("clicked",
+                            lambda _b, a=action: self.call_and_report(
+                                a, status="Aplicando cambios en Tor…"))
                 row.pack_start(btn, False, False, 0)
+            circuits_btn = self._button(
+                "Ver _circuitos",
+                "Listar los circuitos actuales y sus saltos "
+                "(guard → intermedio → salida)")
+            circuits_btn.connect("clicked", self.on_show_circuits)
+            row.pack_start(circuits_btn, False, False, 0)
+            copy_btn = self._button(
+                "Copiar _huellas guard/salida",
+                "Copiar al portapapeles las huellas (fingerprints) "
+                "del guard y la salida del circuito actual")
+            copy_btn.connect("clicked", self.on_copy_fingerprints)
+            row.pack_start(copy_btn, False, False, 0)
             box.pack_start(row, False, False, 4)
             self.utils_label = Gtk.Label(label=(
                 "Comprueba que navegas por Tor en "
@@ -613,27 +1258,40 @@ def run_gui():
                 "El firewall y Anti-Chupón de Marock vigilan que solo "
                 "Tor salga a la red; míralos en Marock Control Center."))
             self.utils_label.set_line_wrap(True)
+            self.utils_label.set_xalign(0)
             box.pack_start(self.utils_label, False, False, 4)
             isp_title = Gtk.Label(label="🛡 Protección ante ISP")
             isp_title.get_style_context().add_class("title")
             isp_title.set_xalign(0)
             box.pack_start(isp_title, False, False, 4)
-            self.isp_label = Gtk.Label(label="Cargando estado ISP…")
+            self.isp_label = Gtk.Label(
+                label="Cargando estado de protección ante ISP…")
             self.isp_label.set_line_wrap(True)
             self.isp_label.set_xalign(0)
             box.pack_start(self.isp_label, False, False, 4)
             bridge_row = Gtk.Box(spacing=8)
-            bridge_row.pack_start(Gtk.Label(label="Bridges:"),
-                                  False, False, 4)
+            bridge_lab = Gtk.Label()
+            bridge_lab.set_text_with_mnemonic("_Bridges:")
+            bridge_row.pack_start(bridge_lab, False, False, 4)
             self.bridge_combo = Gtk.ComboBoxText()
+            bridge_lab.set_mnemonic_widget(self.bridge_combo)
+            self.bridge_combo.get_accessible().set_name(
+                "Modo de bridges Tor")
             for mode, text in (("off", "Sin bridges"),
                                ("obfs4", "obfs4"),
                                ("snowflake", "Snowflake"),
                                ("meek", "meek")):
                 self.bridge_combo.append(mode, text)
             self.bridge_combo.set_active_id("off")
+            self.bridge_combo.set_tooltip_text(
+                "Transporte puente para ocultar a tu ISP que usas "
+                "Tor. Solo funciona si ese modo está configurado en "
+                "la pantalla de bienvenida")
             bridge_row.pack_start(self.bridge_combo, False, False, 0)
-            apply_bridge = Gtk.Button(label="Aplicar bridges")
+            apply_bridge = self._button(
+                "Aplicar _bridges",
+                "Aplicar el modo de bridges elegido y recargar el "
+                "estado de protección ante ISP")
             apply_bridge.connect("clicked", self.on_apply_bridges)
             bridge_row.pack_start(apply_bridge, False, False, 0)
             box.pack_start(bridge_row, False, False, 4)
@@ -641,56 +1299,85 @@ def run_gui():
             return box
 
         def refresh_isp(self):
-            try:
-                isp = agent_call("tor_isp_status")
-                st = agent_call("status")
-            except AgentError as exc:
-                self.isp_label.set_text("⚠ " + str(exc))
-                return
-            firewall = st.get("firewall_mode") or "?"
-            leaks = ("firewall modo %s (solo Tor sale; DNS solo vía "
-                     "Tor; IPv6/LAN denegados en secure/lockdown)"
-                     % firewall)
-            if isp.get("bridges_in_use"):
-                state = ("bridges ACTIVOS (%s): tu ISP ve tráfico "
-                         "disfrazado, no Tor evidente"
-                         % (", ".join(isp.get("transports") or [])
-                            or "transporte desconocido"))
-            else:
-                state = ("sin bridges: tu ISP VE que usas Tor "
-                         "(no qué haces dentro)")
-            configured = isp.get("configured_bridge_modes") or []
             self.isp_label.set_text(
-                "%s. Bridges configurados en torrc: %s. "
-                "Protección anti-fugas: %s. Sin garantía absoluta; "
-                "VPN-sobre-Tor no se ofrece (daña el anonimato). "
-                "Si un modo no está configurado, actívalo en la "
-                "pantalla de bienvenida (Welcome Screen)." % (
-                    state, ", ".join(configured) or "ninguno", leaks))
+                "Cargando estado de protección ante ISP…")
+
+            def work():
+                return (agent_call("tor_isp_status"),
+                        agent_call("status"))
+
+            def done(result, error):
+                if error is not None:
+                    self.isp_label.set_text("⚠ " + str(error))
+                    return
+                isp, st = result
+                firewall = st.get("firewall_mode") or "?"
+                leaks = ("firewall modo %s (solo Tor sale; DNS solo vía "
+                         "Tor; IPv6/LAN denegados en secure/lockdown)"
+                         % firewall)
+                if isp.get("bridges_in_use"):
+                    state = ("bridges ACTIVOS (%s): tu ISP ve tráfico "
+                             "disfrazado, no Tor evidente"
+                             % (", ".join(isp.get("transports") or [])
+                                or "transporte desconocido"))
+                else:
+                    state = ("sin bridges: tu ISP VE que usas Tor "
+                             "(no qué haces dentro)")
+                configured = isp.get("configured_bridge_modes") or []
+                warnings = isp.get("warnings") or []
+                warn_text = (" ⚠ " + " ".join(str(w) for w in warnings)
+                             if warnings else "")
+                # Sync the selector with the mode Tor is really using,
+                # so it never shows "Sin bridges" while bridges run.
+                active = isp.get("active_bridge_modes") or []
+                self.bridge_combo.set_active_id(
+                    active[0] if len(active) == 1 else "off")
+                self.isp_label.set_text(
+                    "%s.%s Bridges configurados en torrc: %s. "
+                    "Protección anti-fugas: %s. Sin garantía absoluta; "
+                    "VPN-sobre-Tor no se ofrece (daña el anonimato). "
+                    "El cambio es solo de esta sesión: al reiniciar "
+                    "manda la pantalla de bienvenida. Si un modo no "
+                    "está configurado, actívalo ahí." % (
+                        state, warn_text,
+                        ", ".join(configured) or "ninguno", leaks))
+
+            # Carga de fondo: spinner sí, bloquear botones no.
+            self._run_async(work, done, disable=False)
 
         def on_apply_bridges(self, _btn):
             mode = self.bridge_combo.get_active_id() or "off"
-            self.call_and_report("tor_set_bridges", {"mode": mode})
-            self.refresh_isp()
+            self.call_and_report(
+                "tor_set_bridges", {"mode": mode},
+                status="Aplicando bridges (%s)…" % mode,
+                after=self.refresh_isp)
 
         def on_show_circuits(self, _btn):
-            try:
-                data = agent_call("tor_circuits")
-                self.circuits = data.get("circuits", [])
-            except AgentError as exc:
-                self.show_error(str(exc))
-                return
-            lines = []
-            for circuit in self.circuits:
-                path = " → ".join(
-                    "%s (%s)" % (h.get("name") or "?",
-                                 h.get("country") or "??")
-                    for h in circuit.get("path", []))
-                lines.append("#%s %s %s" % (circuit.get("id"),
-                                            circuit.get("status"), path))
-            self.utils_label.set_text(
-                "\n".join(lines) or "Sin circuitos todavía.")
-            self.globe.queue_draw()
+            def done(result, error):
+                if error is not None:
+                    self.show_error(
+                        str(error),
+                        title="No se pudieron cargar los circuitos")
+                    return
+                self.circuits = result.get("circuits", [])
+                lines = []
+                for circuit in self.circuits:
+                    path = " → ".join(
+                        "%s (%s)" % (h.get("name") or "?",
+                                     h.get("country") or "??")
+                        for h in circuit.get("path", []))
+                    lines.append("#%s %s %s" % (circuit.get("id"),
+                                                circuit.get("status"),
+                                                path))
+                self.utils_label.set_text(
+                    "\n".join(lines) or
+                    "Sin circuitos todavía. Tor puede estar arrancando; "
+                    "espera unos segundos y pulsa «Ver circuitos» de "
+                    "nuevo.")
+                self.globe.queue_draw()
+
+            self._run_async(lambda: agent_call("tor_circuits"), done,
+                            status="Cargando circuitos…")
 
         def on_copy_fingerprints(self, _btn):
             fps = []
@@ -700,41 +1387,62 @@ def run_gui():
                     fps.append("exit=" + circuit["path"][-1]["fingerprint"])
                     break
             if not fps:
-                self.show_error("No hay circuito construido todavía.")
+                self.show_error(
+                    "No hay ningún circuito construido todavía, así "
+                    "que no hay huellas que copiar.",
+                    title="Sin circuito construido",
+                    hint="Espera a que Tor termine de arrancar y pulsa "
+                         "«Actualizar».")
                 return
             clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
             clipboard.set_text(" ".join(fps), -1)
-            self.status_label.set_text("Fingerprints copiados.")
+            self.status_label.set_text(
+                "✓ Huellas de guard y salida copiadas al portapapeles.")
 
         # -------------------------------------------------------- helpers
-        def call_and_report(self, action, params=None):
-            try:
-                data = agent_call(action, params)
-                note = data.get("warning") or data.get("note") or "OK"
+        def call_and_report(self, action, params=None, status=None,
+                            after=None):
+            """Acción del daemon en segundo plano: spinner + botones
+            deshabilitados hasta que responde; al terminar refresca
+            relays/circuitos para mostrar el estado real."""
+            def done(result, error):
+                if error is not None:
+                    self.status_label.set_text("⚠ " + str(error))
+                    self.show_error(str(error))
+                    return
+                note = result.get("warning") or result.get("note") \
+                    or "Hecho"
                 self.status_label.set_text("✓ " + str(note))
                 self.refresh()
-            except AgentError as exc:
-                self.show_error(str(exc))
+                if after is not None:
+                    after()
+
+            self._run_async(lambda: agent_call(action, params), done,
+                            status=status or "Aplicando cambios en Tor…")
 
         def confirm(self, text):
             dialog = Gtk.MessageDialog(
                 transient_for=self, modal=True,
                 message_type=Gtk.MessageType.WARNING,
-                buttons=Gtk.ButtonsType.YES_NO, text=text)
+                buttons=Gtk.ButtonsType.YES_NO,
+                text="Confirmar cambio en Tor", secondary_text=text)
+            dialog.set_title("ML · Marock Tor — Confirmación")
             response = dialog.run()
             dialog.destroy()
             return response == Gtk.ResponseType.YES
 
-        def show_error(self, text):
+        def show_error(self, text, title=None, hint=None):
             dialog = Gtk.MessageDialog(
                 transient_for=self, modal=True,
                 message_type=Gtk.MessageType.ERROR,
-                buttons=Gtk.ButtonsType.OK, text=text)
+                buttons=Gtk.ButtonsType.OK,
+                text=title or "No se pudo completar la acción",
+                secondary_text="%s\n\n%s" % (text, hint or HINT_DAEMON))
+            dialog.set_title("ML · Marock Tor — Error")
             dialog.run()
             dialog.destroy()
 
     app = App()
-    app.connect("destroy", Gtk.main_quit)
     app.show_all()
     Gtk.main()
     return 0

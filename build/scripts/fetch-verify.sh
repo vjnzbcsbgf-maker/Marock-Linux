@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Download the official Tails ISO and verify it two independent ways:
 #   1. SHA-256 + size against the official IDF on tails.net (HTTPS), and
 #      against the pins in build/config.env (live IDF must match the pins).

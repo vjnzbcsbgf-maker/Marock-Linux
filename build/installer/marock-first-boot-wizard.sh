@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock first-boot TTY setup wizard (BASELINE amendments v3-v5).
 #
 # Runs before any OS boot on the installer medium. Creates the single boot

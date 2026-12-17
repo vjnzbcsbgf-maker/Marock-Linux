@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — verify the effective kernel config of a booted system
 # against kernel/config/marock-hardening.config. Read-only: changes nothing,
 # so no --dry-run is needed. Exit: 0 pass, 1 check failed, 2 usage error.

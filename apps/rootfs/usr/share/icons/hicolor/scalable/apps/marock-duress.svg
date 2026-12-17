@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 the Marock Linux contributors -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<title>Marock Linux</title>
+<rect x="2" y="2" width="60" height="60" rx="13" fill="#000000" stroke="#ffffff" stroke-width="2.5"/>
+<g fill="none" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"><path d="M32 13 53 49H11Z"/><path d="M32 27v11" stroke="#e01b24" stroke-width="5.5"/><circle cx="32" cy="43.5" r="2.8" fill="#e01b24" stroke="none"/></g>
+</svg>

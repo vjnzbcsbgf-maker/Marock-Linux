@@ -1,26 +1,39 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Anti-Chupon: transparent anti-data-drain accounting and alerting.
 
 Reads interface counters (/proc/net/dev), nftables named counters
 (`nft -j list counters`), conntrack flows (`conntrack -L -o extended` or
 /proc/net/nf_conntrack text) and socket->process mapping (`ss -tunap`).
 It NEVER changes firewall rules, never bypasses Tor, and provides no
-carrier-billing circumvention. Enforcement stays with Tails' Tor firewall;
-this layer accounts, detects unexpected/background traffic, and publishes a
-clear OK / ALERT / BLOCKED indicator.
+carrier-billing circumvention: it cannot make traffic free, unmetered or
+invisible to an ISP, and it never tries. Enforcement stays with Tails'
+Tor firewall; this layer accounts, detects unexpected/background traffic,
+tracks the session (totals, rates, bounded history), checks volume/rate
+thresholds, and publishes a clear OK / ALERT / BLOCKED indicator plus a
+GUI-ready JSON summary.
 
-Privacy: destination addresses are hashed by default (--show-destinations
-to opt out, for local debugging only). No telemetry, no network I/O.
+Privacy: destination addresses are HMAC-hashed with a per-session salt
+kept only in the 0600 state file (--show-destinations to opt out, for
+local debugging only). History stores counters/rates/alert kinds only --
+never destinations, never payloads. No telemetry, no network I/O.
+State lives in RAM-backed paths on Marock (/run/...), so the session
+history dies with the session, as amnesia requires.
 Exit codes: 0 = OK, 2 = alerts present, 1 = usage/parse error.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import ipaddress
 import json
+import os
 import re
+import secrets
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -31,12 +44,58 @@ DEFAULT_CONFIG = {
     "known_processes": ["tor", "firefox", "thunderbird", "NetworkManager",
                         "wpa_supplicant", "dhclient", "systemd-resolved"],
     "dns_ports": [53, 853],
+    # Cleartext application protocols: direct egress is already critical;
+    # these additionally flag that content itself would be readable.
+    "cleartext_ports": [21, 23, 80, 110, 143],
     "background_bytes_threshold": 1_000_000,   # per window, unknown process
     "blocked_packets_threshold": 1,            # any blocked packet is shown
+    # Volume/rate thresholds. 0 disables. Session totals accumulate in the
+    # state file across runs; without --state only the current snapshot's
+    # interface counters are compared (labelled as such in the report).
+    "session_tx_bytes_threshold": 0,
+    "session_rx_bytes_threshold": 0,
+    "process_bytes_threshold": 0,              # any single process, window
+    "rate_bytes_per_sec_threshold": 0,         # tx+rx between samples
+    "blocked_bytes_threshold": 0,              # blocked bytes in window
+    "history_limit": 288,                      # samples kept (e.g. 24h @5min)
     "local_networks": ["127.0.0.0/8", "::1/128", "169.254.0.0/16",
                        "fe80::/10", "10.0.0.0/8", "172.16.0.0/12",
-                       "192.168.0.0/16"],
+                       "192.168.0.0/16", "100.64.0.0/10"],
 }
+
+_INT_KEYS = ("background_bytes_threshold", "blocked_packets_threshold",
+             "session_tx_bytes_threshold", "session_rx_bytes_threshold",
+             "process_bytes_threshold", "rate_bytes_per_sec_threshold",
+             "blocked_bytes_threshold", "history_limit")
+_LIST_KEYS = ("tor_processes", "known_processes", "local_networks")
+_PORT_KEYS = ("dns_ports", "cleartext_ports")
+
+
+def validate_config(config: dict) -> dict:
+    """Reject typos and nonsense instead of silently mis-alerting."""
+    unknown = set(config) - set(DEFAULT_CONFIG)
+    if unknown:
+        raise ValueError(f"unknown config keys: {sorted(unknown)}")
+    cfg = dict(DEFAULT_CONFIG)
+    cfg.update(config)
+    for key in _INT_KEYS:
+        value = cfg[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{key} must be a non-negative integer")
+    if cfg["history_limit"] < 1:
+        raise ValueError("history_limit must be >= 1")
+    for key in _LIST_KEYS:
+        if not isinstance(cfg[key], list) or not all(
+                isinstance(v, str) and v for v in cfg[key]):
+            raise ValueError(f"{key} must be a list of non-empty strings")
+    for net in cfg["local_networks"]:
+        ipaddress.ip_network(net, strict=False)  # raises ValueError
+    for key in _PORT_KEYS:
+        if not isinstance(cfg[key], list) or not all(
+                isinstance(p, int) and not isinstance(p, bool)
+                and 1 <= p <= 65535 for p in cfg[key]):
+            raise ValueError(f"{key} must be a list of ports 1-65535")
+    return cfg
 
 
 @dataclass
@@ -55,6 +114,8 @@ class Flow:
     dport: int | None
     bytes_total: int
     process: str | None = None
+    bytes_tx: int = 0   # original direction (approx. upload)
+    bytes_rx: int = 0   # reply direction (approx. download)
 
 
 @dataclass
@@ -65,6 +126,7 @@ class Alert:
     process: str | None = None
     dst_hash: str | None = None
     bytes_total: int = 0
+    count: int = 1  # aggregated occurrences (same kind/process/dst)
 
 
 @dataclass
@@ -75,10 +137,17 @@ class Report:
     nft_counters: dict = field(default_factory=dict)
     per_process_bytes: dict = field(default_factory=dict)
     alerts: list = field(default_factory=list)
+    # GUI-ready extras (additive; older consumers ignore them).
+    generated_at: float = 0.0
+    summary: dict = field(default_factory=dict)
+    thresholds: list = field(default_factory=list)
+    history: dict = field(default_factory=dict)
 
 
-def hash_dst(dst: str) -> str:
-    return hashlib.sha256(dst.encode()).hexdigest()[:12]
+def hash_dst(dst: str, salt: bytes = b"") -> str:
+    """HMAC-SHA256 of a destination. The per-session salt matters: an
+    unsalted hash of an IPv4 address is reversible by enumerating 2^32."""
+    return hmac.new(salt, dst.encode(), hashlib.sha256).hexdigest()[:16]
 
 
 def parse_proc_net_dev(text: str) -> list[InterfaceCounters]:
@@ -88,21 +157,30 @@ def parse_proc_net_dev(text: str) -> list[InterfaceCounters]:
             continue
         name, _, rest = line.partition(":")
         nums = rest.split()
-        if len(nums) < 16 or not nums[0].isdigit():
+        if len(nums) < 16 or not nums[0].isdigit() or not nums[8].isdigit():
             continue
         out.append(InterfaceCounters(name.strip(), int(nums[0]), int(nums[1]),
                                      int(nums[8]), int(nums[9])))
     return out
 
 
+def _counter_value(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 def parse_nft_json(obj: dict) -> dict[str, dict]:
     """Extract named counters from `nft -j list counters` output."""
     counters: dict[str, dict] = {}
+    if not isinstance(obj, dict):
+        return counters
     for entry in obj.get("nftables", []):
-        c = entry.get("counter")
-        if isinstance(c, dict) and "name" in c:
-            counters[c["name"]] = {"packets": int(c.get("packets", 0)),
-                                   "bytes": int(c.get("bytes", 0))}
+        c = entry.get("counter") if isinstance(entry, dict) else None
+        if isinstance(c, dict) and isinstance(c.get("name"), str):
+            counters[c["name"]] = {
+                "packets": _counter_value(c.get("packets", 0)),
+                "bytes": _counter_value(c.get("bytes", 0))}
     return counters
 
 
@@ -125,9 +203,11 @@ def parse_conntrack(text: str) -> list[Flow]:
         byte_vals = [int(v) for k, v in kv if k == "bytes" and v.isdigit()]
         if not dsts:
             continue
+        tx = byte_vals[0] if byte_vals else 0
+        rx = byte_vals[1] if len(byte_vals) > 1 else 0
         flows.append(Flow(proto=proto, dst=dsts[0],
                           dport=int(dports[0]) if dports and dports[0].isdigit() else None,
-                          bytes_total=sum(byte_vals)))
+                          bytes_total=sum(byte_vals), bytes_tx=tx, bytes_rx=rx))
     return flows
 
 
@@ -166,8 +246,32 @@ def _is_local(dst: str, networks: list[str]) -> bool:
     return any(ip in ipaddress.ip_network(n, strict=False) for n in networks)
 
 
+def _delta(current: int, previous: int) -> tuple[int, bool]:
+    """Counter delta; a decrease means the table/interface was reset, so
+    everything since the reset counts (never a negative, never silence)."""
+    if current >= previous:
+        return current - previous, False
+    return current, True
+
+
+def _aggregate(alerts: list[Alert]) -> list[Alert]:
+    """Merge repeats (same kind/process/destination) for a readable GUI."""
+    merged: dict[tuple, Alert] = {}
+    for a in alerts:
+        key = (a.kind, a.process, a.dst_hash)
+        if key in merged:
+            merged[key].count += a.count
+            merged[key].bytes_total += a.bytes_total
+        else:
+            merged[key] = Alert(a.kind, a.severity, a.detail, a.process,
+                                a.dst_hash, a.bytes_total, a.count)
+    rank = {"critical": 0, "warning": 1, "info": 2}
+    return sorted(merged.values(),
+                  key=lambda a: (rank.get(a.severity, 3), -a.bytes_total))
+
+
 def evaluate(flows, nft_counters, config, prev_counters=None,
-             show_destinations=False) -> tuple[list[Alert], dict]:
+             show_destinations=False, salt: bytes = b"") -> tuple[list[Alert], dict]:
     alerts: list[Alert] = []
     per_process: dict[str, int] = {}
     for f in flows:
@@ -176,7 +280,7 @@ def evaluate(flows, nft_counters, config, prev_counters=None,
         if _is_local(f.dst, config["local_networks"]):
             continue
         dst_ref = f.dst if show_destinations else None
-        dh = None if show_destinations else hash_dst(f.dst)
+        dh = None if show_destinations else hash_dst(f.dst, salt)
         is_tor = f.process in config["tor_processes"]
         try:
             is_v6 = ipaddress.ip_address(f.dst).version == 6
@@ -192,6 +296,12 @@ def evaluate(flows, nft_counters, config, prev_counters=None,
                                 f"{f.proto} egress not owned by Tor"
                                 + (f" to {dst_ref}:{f.dport}" if dst_ref else ""),
                                 f.process, dh, f.bytes_total))
+            if f.dport in config.get("cleartext_ports", []):
+                alerts.append(Alert(
+                    "CLEARTEXT_PROTOCOL", "warning",
+                    f"port {f.dport} is a cleartext protocol; content "
+                    "would be readable on the wire",
+                    f.process, dh, f.bytes_total))
         if is_v6 and not is_tor:
             alerts.append(Alert("IPV6_EGRESS", "warning",
                                 "IPv6 egress outside Tor (Tails model is IPv4/Tor)",
@@ -201,26 +311,294 @@ def evaluate(flows, nft_counters, config, prev_counters=None,
                 alerts.append(Alert("BACKGROUND_DRAIN", "warning",
                                     f"unknown process moved {f.bytes_total} B in window",
                                     f.process, dh, f.bytes_total))
+    limit = config.get("process_bytes_threshold", 0)
+    if limit:
+        for proc, total in sorted(per_process.items()):
+            if total >= limit:
+                alerts.append(Alert(
+                    "PROCESS_DRAIN", "warning",
+                    f"{proc} moved {total} B in window "
+                    f"(threshold {limit} B)", proc, None, total))
     # Blocked-traffic counters: any ac_blocked_* counter growing means the
     # default-deny layer stopped something -> surface it, do not hide it.
+    blocked_bytes_window = 0
     for name, cur in sorted(nft_counters.items()):
         if not name.startswith("ac_blocked"):
             continue
         prev = (prev_counters or {}).get(name, {"packets": 0, "bytes": 0})
-        d_pkts = cur["packets"] - prev["packets"]
-        d_bytes = cur["bytes"] - prev["bytes"]
-        if d_pkts >= config["blocked_packets_threshold"]:
-            alerts.append(Alert("BLOCKED_TRAFFIC", "warning",
-                                f"{name}: {d_pkts} packets / {d_bytes} B blocked "
-                                "by default-deny policy in window",
-                                None, None, max(d_bytes, 0)))
-    return alerts, per_process
+        d_pkts, reset = _delta(cur["packets"], prev.get("packets", 0))
+        d_bytes, _ = _delta(cur["bytes"], prev.get("bytes", 0))
+        blocked_bytes_window += d_bytes
+        if d_pkts >= config["blocked_packets_threshold"] and d_pkts > 0:
+            alerts.append(Alert(
+                "BLOCKED_TRAFFIC", "warning",
+                f"{name}: {d_pkts} packets / {d_bytes} B blocked "
+                "by default-deny policy in window"
+                + (" (counter reset detected)" if reset else ""),
+                None, None, d_bytes))
+    blimit = config.get("blocked_bytes_threshold", 0)
+    if blimit and blocked_bytes_window >= blimit:
+        alerts.append(Alert(
+            "BLOCKED_VOLUME", "warning",
+            f"{blocked_bytes_window} B blocked in window "
+            f"(threshold {blimit} B); something is trying hard to leave",
+            None, None, blocked_bytes_window))
+    return _aggregate(alerts), per_process
+
+
+# --------------------------------------------------------------------------
+# Session state / history
+# --------------------------------------------------------------------------
+
+STATE_VERSION = 2
+
+
+def new_state(now: float) -> dict:
+    return {"version": STATE_VERSION, "salt": secrets.token_hex(16),
+            "session_started_at": now, "last_sample_at": None,
+            "nft_counters": {}, "interfaces": {},
+            "session_tx_bytes": 0, "session_rx_bytes": 0,
+            "session_blocked_packets": 0, "session_blocked_bytes": 0,
+            "peak_tx_rate": 0.0, "peak_rx_rate": 0.0,
+            "alert_totals": {}, "samples": []}
+
+
+def load_state(path: Path, now: float) -> tuple[dict, str | None]:
+    """Read state; corrupt/foreign state starts fresh with a note instead
+    of crashing the accounting (alerts must never die on a bad file)."""
+    if not path.exists():
+        return new_state(now), None
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("state is not an object")
+    except (OSError, ValueError) as exc:
+        return new_state(now), f"state unreadable ({exc}); session restarted"
+    state = new_state(now)
+    if data.get("version") == STATE_VERSION:
+        for key in state:
+            if key in data:
+                state[key] = data[key]
+        if not isinstance(state["samples"], list):
+            state["samples"] = []
+        return state, None
+    # v1 state: only nft_counters; keep them so blocked deltas stay honest.
+    if isinstance(data.get("nft_counters"), dict):
+        state["nft_counters"] = data["nft_counters"]
+        return state, "state upgraded from v1"
+    return state, "unknown state format; session restarted"
+
+
+def _atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def update_session(state: dict, interfaces, nft_counters, alerts,
+                   report_state: str, now: float, history_limit: int) -> dict:
+    """Fold one sample into the session; returns the GUI history view."""
+    prev_ifaces = state.get("interfaces") or {}
+    first = state.get("last_sample_at") is None
+    window = 0.0 if first else max(now - state["last_sample_at"], 0.0)
+    d_tx = d_rx = 0
+    resets = []
+    current_ifaces = {}
+    for iface in interfaces:
+        if iface.name == "lo":
+            continue
+        current_ifaces[iface.name] = {"tx_bytes": iface.tx_bytes,
+                                      "rx_bytes": iface.rx_bytes}
+        prev = prev_ifaces.get(iface.name)
+        if prev is None:
+            continue  # new interface: baseline only, no invented traffic
+        dx, reset_x = _delta(iface.tx_bytes, prev.get("tx_bytes", 0))
+        dr, reset_r = _delta(iface.rx_bytes, prev.get("rx_bytes", 0))
+        d_tx += dx
+        d_rx += dr
+        if reset_x or reset_r:
+            resets.append(iface.name)
+    if not first:
+        state["session_tx_bytes"] += d_tx
+        state["session_rx_bytes"] += d_rx
+    tx_rate = d_tx / window if window > 0 else 0.0
+    rx_rate = d_rx / window if window > 0 else 0.0
+    state["peak_tx_rate"] = max(state.get("peak_tx_rate", 0.0), tx_rate)
+    state["peak_rx_rate"] = max(state.get("peak_rx_rate", 0.0), rx_rate)
+
+    d_blocked_pkts = d_blocked_bytes = 0
+    prev_counters = state.get("nft_counters") or {}
+    for name, cur in nft_counters.items():
+        if not name.startswith("ac_blocked"):
+            continue
+        prev = prev_counters.get(name, {"packets": 0, "bytes": 0})
+        dp, _ = _delta(cur["packets"], prev.get("packets", 0))
+        db, _ = _delta(cur["bytes"], prev.get("bytes", 0))
+        d_blocked_pkts += dp
+        d_blocked_bytes += db
+    state["session_blocked_packets"] += d_blocked_pkts
+    state["session_blocked_bytes"] += d_blocked_bytes
+
+    kinds: dict[str, int] = {}
+    for a in alerts:
+        kinds[a["kind"]] = kinds.get(a["kind"], 0) + a.get("count", 1)
+        state["alert_totals"][a["kind"]] = \
+            state["alert_totals"].get(a["kind"], 0) + a.get("count", 1)
+    state["samples"].append({
+        "ts": now, "state": report_state, "window_s": round(window, 3),
+        "tx_bytes": d_tx, "rx_bytes": d_rx,
+        "tx_rate": round(tx_rate, 1), "rx_rate": round(rx_rate, 1),
+        "blocked_packets": d_blocked_pkts, "blocked_bytes": d_blocked_bytes,
+        "alerts": kinds})
+    state["samples"] = state["samples"][-history_limit:]
+    state["interfaces"] = current_ifaces
+    state["nft_counters"] = nft_counters
+    state["last_sample_at"] = now
+    return {
+        "session_started_at": state["session_started_at"],
+        "duration_s": round(now - state["session_started_at"], 1),
+        "window_s": round(window, 3),
+        "session_tx_bytes": state["session_tx_bytes"],
+        "session_rx_bytes": state["session_rx_bytes"],
+        "session_blocked_packets": state["session_blocked_packets"],
+        "session_blocked_bytes": state["session_blocked_bytes"],
+        "window_tx_bytes": d_tx, "window_rx_bytes": d_rx,
+        "tx_rate": round(tx_rate, 1), "rx_rate": round(rx_rate, 1),
+        "peak_tx_rate": round(state["peak_tx_rate"], 1),
+        "peak_rx_rate": round(state["peak_rx_rate"], 1),
+        "counter_resets": resets,
+        "alert_totals": dict(state["alert_totals"]),
+        "samples": state["samples"][-60:],  # GUI sparkline, bounded
+        "samples_total": len(state["samples"]),
+    }
+
+
+_CATEGORY_COUNTERS = {
+    "dns": "ac_out_dns", "ipv6": "ac_out_ipv6", "icmp": "ac_out_icmp",
+    "lan": "ac_out_lan", "loopback": "ac_out_loopback",
+    "amnesia_uid": "ac_out_amnesia", "root_uid": "ac_out_root",
+    "other_uid": "ac_out_other_uid", "out_total": "ac_out_total",
+    "in_total": "ac_in_total",
+}
+
+
+def _summary(interfaces, nft_counters, flows, alerts) -> dict:
+    ext = [i for i in interfaces if i.name != "lo"]
+    categories = {}
+    for label, counter in _CATEGORY_COUNTERS.items():
+        if counter in nft_counters:
+            categories[label] = dict(nft_counters[counter])
+    blocked = {n: dict(c) for n, c in sorted(nft_counters.items())
+               if n.startswith("ac_blocked")}
+    per_proc: dict[str, dict] = {}
+    for f in flows:
+        row = per_proc.setdefault(f.process or "unknown",
+                                  {"process": f.process or "unknown",
+                                   "tx_bytes": 0, "rx_bytes": 0,
+                                   "bytes_total": 0, "flows": 0})
+        row["tx_bytes"] += f.bytes_tx
+        row["rx_bytes"] += f.bytes_rx
+        row["bytes_total"] += f.bytes_total
+        row["flows"] += 1
+    severity = {"critical": 0, "warning": 0, "info": 0}
+    for a in alerts:
+        severity[a["severity"]] = severity.get(a["severity"], 0) + a.get("count", 1)
+    return {
+        "tx_bytes": sum(i.tx_bytes for i in ext),
+        "rx_bytes": sum(i.rx_bytes for i in ext),
+        "categories": categories,
+        "blocked_counters": blocked,
+        "blocked_packets": sum(c["packets"] for c in blocked.values()),
+        "blocked_bytes": sum(c["bytes"] for c in blocked.values()),
+        "alert_counts": severity,
+        "top_processes": sorted(per_proc.values(),
+                                key=lambda r: -r["bytes_total"])[:10],
+    }
+
+
+def _threshold_status(config, history, summary) -> list:
+    rows = []
+
+    def add(name, used, limit, unit="bytes"):
+        if not limit:
+            return
+        rows.append({"name": name, "used": used, "limit": limit,
+                     "unit": unit,
+                     "pct": round(100.0 * used / limit, 1) if limit else 0.0,
+                     "exceeded": used >= limit})
+
+    # Session totals when history exists; snapshot totals otherwise.
+    tx = history.get("session_tx_bytes", summary["tx_bytes"]) if history \
+        else summary["tx_bytes"]
+    rx = history.get("session_rx_bytes", summary["rx_bytes"]) if history \
+        else summary["rx_bytes"]
+    add("session_tx", tx, config.get("session_tx_bytes_threshold", 0))
+    add("session_rx", rx, config.get("session_rx_bytes_threshold", 0))
+    if history:
+        add("rate", round(history["tx_rate"] + history["rx_rate"], 1),
+            config.get("rate_bytes_per_sec_threshold", 0), "bytes_per_sec")
+    top = summary["top_processes"][0]["bytes_total"] \
+        if summary["top_processes"] else 0
+    add("process", top, config.get("process_bytes_threshold", 0))
+    add("blocked_window",
+        history.get("samples", [{}])[-1].get("blocked_bytes", 0)
+        if history and history.get("samples") else summary["blocked_bytes"],
+        config.get("blocked_bytes_threshold", 0))
+    return rows
 
 
 def build_report(interfaces, nft_counters, flows, config, prev_counters=None,
-                 show_destinations=False) -> Report:
+                 show_destinations=False, salt: bytes = b"",
+                 session: dict | None = None, now: float | None = None) -> Report:
+    """session: mutable state dict from load_state(); when given, the sample
+    is folded into it (caller persists it) and history/threshold alerts
+    (session volume, rate) are evaluated."""
+    now = time.time() if now is None else now
     alerts, per_process = evaluate(flows, nft_counters, config, prev_counters,
-                                   show_destinations)
+                                   show_destinations, salt)
+    summary = _summary(interfaces, nft_counters, flows,
+                       [asdict(a) for a in alerts])
+    history: dict = {}
+    if session is not None:
+        # Provisional fold to learn session totals/rates for threshold
+        # alerts; alert kinds are recorded after thresholds are known, so
+        # fold with the base alerts first, then amend totals if needed.
+        history = update_session(session, interfaces, nft_counters,
+                                 [asdict(a) for a in alerts], "OK", now,
+                                 config.get("history_limit", 288))
+        extra = []
+        for name, used, limit in (
+                ("SESSION_TX_DRAIN", history["session_tx_bytes"],
+                 config.get("session_tx_bytes_threshold", 0)),
+                ("SESSION_RX_DRAIN", history["session_rx_bytes"],
+                 config.get("session_rx_bytes_threshold", 0))):
+            if limit and used >= limit:
+                extra.append(Alert(name, "warning",
+                                   f"session moved {used} B "
+                                   f"(threshold {limit} B)", None, None, used))
+        rate_limit = config.get("rate_bytes_per_sec_threshold", 0)
+        rate = history["tx_rate"] + history["rx_rate"]
+        if rate_limit and rate >= rate_limit:
+            extra.append(Alert("RATE_SPIKE", "warning",
+                               f"{rate:.0f} B/s in window "
+                               f"(threshold {rate_limit} B/s)",
+                               None, None, int(rate)))
+        if extra:
+            alerts = _aggregate(alerts + extra)
+            for a in extra:
+                session["alert_totals"][a.kind] = \
+                    session["alert_totals"].get(a.kind, 0) + 1
+                last = session["samples"][-1]
+                last["alerts"][a.kind] = last["alerts"].get(a.kind, 0) + 1
+            history["alert_totals"] = dict(session["alert_totals"])
+            summary = _summary(interfaces, nft_counters, flows,
+                               [asdict(a) for a in alerts])
     blocked = any(a.kind == "BLOCKED_TRAFFIC" for a in alerts)
     critical = any(a.severity == "critical" for a in alerts)
     state = "BLOCKED" if blocked and not critical else ("ALERT" if alerts else "OK")
@@ -230,8 +608,14 @@ def build_report(interfaces, nft_counters, flows, config, prev_counters=None,
         "BLOCKED": "[BLOCKED] Anti-Chupon: default-deny policy blocked traffic "
                    "in this window - see alerts.",
     }[state]
+    if session is not None and session["samples"]:
+        session["samples"][-1]["state"] = state
+        history["samples"] = session["samples"][-60:]
+    thresholds = _threshold_status(config, history, summary)
     return Report(state, indicator, [asdict(i) for i in interfaces],
-                  nft_counters, per_process, [asdict(a) for a in alerts])
+                  nft_counters, per_process, [asdict(a) for a in alerts],
+                  generated_at=now, summary=summary, thresholds=thresholds,
+                  history=history)
 
 
 def _read(path: str | None) -> str:
@@ -245,16 +629,19 @@ def main(argv=None) -> int:
     ap.add_argument("--conntrack", help="file with `conntrack -L` output")
     ap.add_argument("--ss", help="file with `ss -tunap` output")
     ap.add_argument("--config", help="JSON config overriding defaults")
-    ap.add_argument("--state", help="state file for counter deltas (read+write)")
+    ap.add_argument("--state", help="state file for counter deltas + session history (read+write, 0600)")
+    ap.add_argument("--reset-state", action="store_true",
+                    help="discard any existing state and start a new session")
     ap.add_argument("--status-out", help="write indicator JSON here (e.g. /run/marock/anti-chupon/status.json)")
     ap.add_argument("--show-destinations", action="store_true",
                     help="do not hash destination IPs (local debugging only)")
+    ap.add_argument("--now", type=float, help=argparse.SUPPRESS)  # tests
     args = ap.parse_args(argv)
+    now = args.now if args.now is not None else time.time()
 
-    config = dict(DEFAULT_CONFIG)
-    if args.config:
-        config.update(json.loads(Path(args.config).read_text()))
     try:
+        config = validate_config(
+            json.loads(Path(args.config).read_text()) if args.config else {})
         interfaces = parse_proc_net_dev(_read(args.proc_net_dev))
         counters = parse_nft_json(json.loads(_read(args.nft_json))) if args.nft_json else {}
         flows = attribute_flows(parse_conntrack(_read(args.conntrack)),
@@ -263,22 +650,45 @@ def main(argv=None) -> int:
         print(f"anti-chupon: input error: {exc}", file=sys.stderr)
         return 1
 
+    session = None
     prev = None
-    if args.state and Path(args.state).exists():
-        prev = json.loads(Path(args.state).read_text()).get("nft_counters")
+    salt = secrets.token_bytes(16)  # ephemeral unless persisted in state
+    if args.state:
+        state_path = Path(args.state)
+        if args.reset_state:
+            session, note = new_state(now), "session reset by request"
+        else:
+            session, note = load_state(state_path, now)
+        if note:
+            print(f"anti-chupon: {note}", file=sys.stderr)
+        prev = session.get("nft_counters") or None
+        try:
+            salt = bytes.fromhex(session["salt"])
+        except (ValueError, TypeError, KeyError):
+            session["salt"] = secrets.token_hex(16)
+            salt = bytes.fromhex(session["salt"])
     report = build_report(interfaces, counters, flows, config, prev,
-                          args.show_destinations)
+                          args.show_destinations, salt=salt,
+                          session=session, now=now)
     payload = asdict(report)
     print(report.indicator)
     print(json.dumps(payload, indent=2, sort_keys=True))
-    if args.status_out:
-        out = Path(args.status_out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps({"state": report.state,
-                                   "indicator": report.indicator,
-                                   "alerts": report.alerts}, indent=2))
-    if args.state:
-        Path(args.state).write_text(json.dumps({"nft_counters": counters}))
+    try:
+        if args.status_out:
+            _atomic_write(Path(args.status_out), json.dumps({
+                "state": report.state, "indicator": report.indicator,
+                "generated_at": report.generated_at,
+                "alerts": report.alerts, "summary": report.summary,
+                "thresholds": report.thresholds,
+                "history": report.history}, indent=2, sort_keys=True),
+                mode=0o644)
+        if args.state:
+            _atomic_write(Path(args.state),
+                          json.dumps(session, sort_keys=True), mode=0o600)
+    except OSError as exc:
+        print(f"anti-chupon: cannot write state/status: {exc}",
+              file=sys.stderr)
+        return 1
     return 2 if report.alerts else 0
 
 

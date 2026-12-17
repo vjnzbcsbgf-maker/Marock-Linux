@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — provision the OPTIONAL, separate LUKS2 persistence partition.
 # Dry-run by default. Destructive work requires --apply + typed confirmation.
 # The passphrase is read ONLY by cryptsetup's own prompt: never argv/env/file.
@@ -71,7 +73,7 @@ Marock persistence provisioning plan
   device        : $DEVICE ($SIZE_HUMAN, partition)
   existing data : ${EXISTING:-none detected}
   action        : LUKS2 format (Argon2id, aes-xts-plain64, 512-bit key,
-                  SHA-512, iter-time 5000 ms), then ext4 label '$FS_LABEL'
+                  SHA-512, Argon2id 512 MiB/t=4/p=4), then ext4 '$FS_LABEL'
   passphrase    : prompted by cryptsetup; MUST differ from system passphrase
   mode          : $([[ "$APPLY" -eq 1 ]] && echo APPLY || echo "DRY-RUN (nothing will be written)")
 EOF
@@ -92,8 +94,11 @@ read -r CONFIRM
 MOUNTPOINT="$(lsblk -ndo MOUNTPOINT "$DEVICE" | head -n1)"
 [[ -z "${MOUNTPOINT// }" ]] || die "device became mounted at $MOUNTPOINT; aborted"
 
-cryptsetup luksFormat --type luks2 --pbkdf argon2id --iter-time 5000 \
-    --key-size 512 --cipher aes-xts-plain64 --hash sha512 \
+# Explicit Argon2id params: cryptsetup defaults (1 GiB ceiling,
+# calibrated) vary by version/machine and can exceed initramfs RAM.
+cryptsetup luksFormat --type luks2 --pbkdf argon2id \
+    --pbkdf-memory 524288 --pbkdf-parallel 4 --pbkdf-force-iterations 4 \
+    --key-size 512 --cipher aes-xts-plain64 --hash sha512 --sector-size 4096 \
     --label "$FS_LABEL" "$DEVICE"
 
 cryptsetup open "$DEVICE" "$MAPPER"

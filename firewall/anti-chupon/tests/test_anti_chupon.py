@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 import json
 import sys
 import unittest
@@ -99,3 +101,195 @@ class Detection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+import os
+import stat
+import tempfile
+
+
+def iface(tx, rx, name="eth0"):
+    return ac.InterfaceCounters(name, rx, 0, tx, 0)
+
+
+class ConfigValidation(unittest.TestCase):
+    def test_unknown_key_rejected(self):
+        with self.assertRaises(ValueError):
+            ac.validate_config({"session_tx_bytes_treshold": 5})  # typo
+
+    def test_bad_values_rejected(self):
+        for bad in ({"history_limit": 0}, {"dns_ports": [70000]},
+                    {"blocked_bytes_threshold": -1},
+                    {"local_networks": ["not-a-net"]},
+                    {"tor_processes": "tor"},
+                    {"rate_bytes_per_sec_threshold": True}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                ac.validate_config(bad)
+
+    def test_defaults_valid(self):
+        self.assertEqual(ac.validate_config({})["history_limit"], 288)
+
+
+class PrivacyAndAggregation(unittest.TestCase):
+    def test_hash_is_salted(self):
+        a = ac.hash_dst("203.0.113.9", b"salt-one")
+        b = ac.hash_dst("203.0.113.9", b"salt-two")
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, ac.hash_dst("203.0.113.9", b"salt-one"))
+
+    def test_repeated_alerts_aggregate(self):
+        flows = [ac.Flow("udp", "203.0.113.53", 53, 100, "telemetryd"),
+                 ac.Flow("udp", "203.0.113.53", 53, 250, "telemetryd")]
+        r = ac.build_report([], {}, flows, CFG, salt=b"s")
+        dns = [a for a in r.alerts if a["kind"] == "CLEARTEXT_DNS"]
+        self.assertEqual(len(dns), 1)
+        self.assertEqual((dns[0]["count"], dns[0]["bytes_total"]), (2, 350))
+
+    def test_cleartext_protocol_flagged(self):
+        flows = [ac.Flow("tcp", "203.0.113.80", 80, 500, "curl")]
+        kinds = {a["kind"] for a in ac.build_report([], {}, flows, CFG).alerts}
+        self.assertIn("CLEARTEXT_PROTOCOL", kinds)
+        self.assertIn("NON_TOR_EGRESS", kinds)
+
+    def test_process_drain_threshold(self):
+        cfg = ac.validate_config({"process_bytes_threshold": 1_000})
+        flows = [ac.Flow("tcp", "198.51.100.23", 443, 5_000, "tor")]
+        kinds = {a["kind"] for a in ac.build_report([], {}, flows, cfg).alerts}
+        self.assertIn("PROCESS_DRAIN", kinds)
+
+
+class BlockedCounters(unittest.TestCase):
+    def test_counter_reset_still_alerts(self):
+        # Table reloaded: counter went 100 -> 3. Old code computed a
+        # negative delta and stayed silent forever.
+        counters = {"ac_blocked_dns": {"packets": 3, "bytes": 210}}
+        prev = {"ac_blocked_dns": {"packets": 100, "bytes": 7000}}
+        r = ac.build_report([], counters, [], CFG, prev_counters=prev)
+        self.assertEqual(r.state, "BLOCKED")
+        self.assertIn("reset", r.alerts[0]["detail"])
+
+    def test_blocked_volume_threshold(self):
+        cfg = ac.validate_config({"blocked_bytes_threshold": 100})
+        counters = {"ac_blocked_ipv6": {"packets": 5, "bytes": 500}}
+        kinds = {a["kind"] for a in
+                 ac.build_report([], counters, [], cfg).alerts}
+        self.assertIn("BLOCKED_VOLUME", kinds)
+
+
+class SessionHistory(unittest.TestCase):
+    def test_session_totals_rates_and_thresholds(self):
+        cfg = ac.validate_config({"session_tx_bytes_threshold": 1_500,
+                                  "rate_bytes_per_sec_threshold": 100})
+        session = ac.new_state(1000.0)
+        r1 = ac.build_report([iface(10_000, 20_000)], {}, [], cfg,
+                             session=session, now=1000.0)
+        self.assertEqual(r1.history["session_tx_bytes"], 0)  # baseline
+        self.assertEqual(r1.state, "OK")
+        r2 = ac.build_report([iface(12_000, 23_000)], {}, [], cfg,
+                             session=session, now=1010.0)
+        self.assertEqual(r2.history["session_tx_bytes"], 2_000)
+        self.assertEqual(r2.history["session_rx_bytes"], 3_000)
+        self.assertEqual(r2.history["tx_rate"], 200.0)
+        kinds = {a["kind"] for a in r2.alerts}
+        self.assertIn("SESSION_TX_DRAIN", kinds)
+        self.assertIn("RATE_SPIKE", kinds)  # 500 B/s >= 100
+        thr = {t["name"]: t for t in r2.thresholds}
+        self.assertTrue(thr["session_tx"]["exceeded"])
+        self.assertGreater(thr["session_tx"]["pct"], 100)
+        self.assertEqual(r2.history["samples_total"], 2)
+        self.assertEqual(r2.history["alert_totals"]["RATE_SPIKE"], 1)
+
+    def test_history_is_bounded(self):
+        cfg = ac.validate_config({"history_limit": 3})
+        session = ac.new_state(0.0)
+        for i in range(6):
+            ac.build_report([iface(i * 100, 0)], {}, [], cfg,
+                            session=session, now=float(i * 10))
+        self.assertEqual(len(session["samples"]), 3)
+
+    def test_interface_reset_counts_from_zero(self):
+        session = ac.new_state(0.0)
+        ac.build_report([iface(50_000, 0)], {}, [], CFG,
+                        session=session, now=0.0)
+        r = ac.build_report([iface(700, 0)], {}, [], CFG,
+                            session=session, now=10.0)
+        self.assertEqual(r.history["session_tx_bytes"], 700)
+        self.assertEqual(r.history["counter_resets"], ["eth0"])
+
+    def test_summary_gui_fields(self):
+        counters = {"ac_out_dns": {"packets": 2, "bytes": 140},
+                    "ac_out_amnesia": {"packets": 9, "bytes": 900},
+                    "ac_blocked_dns": {"packets": 2, "bytes": 140}}
+        flows = [ac.Flow("tcp", "198.51.100.23", 443, 12, "tor",
+                         bytes_tx=3, bytes_rx=9)]
+        r = ac.build_report([iface(100, 200)], counters, flows, CFG)
+        self.assertEqual(r.summary["tx_bytes"], 100)
+        self.assertEqual(r.summary["categories"]["dns"]["bytes"], 140)
+        self.assertEqual(r.summary["blocked_bytes"], 140)
+        top = r.summary["top_processes"][0]
+        self.assertEqual((top["tx_bytes"], top["rx_bytes"]), (3, 9))
+        json.dumps(r.summary)  # GUI JSON must serialize
+
+
+class StateFiles(unittest.TestCase):
+    def test_v1_state_upgrades_and_corrupt_restarts(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "state.json"
+            p.write_text(json.dumps(
+                {"nft_counters": {"ac_blocked_dns":
+                                  {"packets": 4, "bytes": 280}}}))
+            state, note = ac.load_state(p, 0.0)
+            self.assertIn("upgraded", note)
+            self.assertEqual(state["nft_counters"]["ac_blocked_dns"]
+                             ["packets"], 4)
+            p.write_text("{corrupt")
+            state, note = ac.load_state(p, 0.0)
+            self.assertIn("restarted", note)
+            self.assertEqual(state["samples"], [])
+
+    def test_cli_state_status_and_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            status = Path(td) / "status.json"
+            argv = ["--proc-net-dev", str(S / "proc_net_dev.txt"),
+                    "--nft-json", str(S / "nft_counters.json"),
+                    "--conntrack", str(S / "conntrack.txt"),
+                    "--ss", str(S / "ss.txt"),
+                    "--state", str(state), "--status-out", str(status),
+                    "--now", "1000"]
+            self.assertEqual(ac.main(argv), 2)  # sample alerts
+            self.assertEqual(stat.S_IMODE(os.stat(state).st_mode), 0o600)
+            payload = json.loads(status.read_text())
+            self.assertEqual(payload["state"], "ALERT")
+            self.assertIn("summary", payload)
+            self.assertEqual(payload["history"]["samples_total"], 1)
+            saved = json.loads(state.read_text())
+            self.assertNotIn("203.0.113.53", json.dumps(saved))
+            argv[-1] = "1060"
+            self.assertEqual(ac.main(argv), 2)
+            self.assertEqual(json.loads(state.read_text())
+                             ["samples"].__len__(), 2)
+            self.assertEqual(ac.main(argv + ["--reset-state"]), 2)
+            self.assertEqual(len(json.loads(state.read_text())["samples"]), 1)
+
+    def test_cli_bad_config_exit_1(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "cfg.json"
+            cfg.write_text('{"nope": 1}')
+            self.assertEqual(ac.main(["--config", str(cfg)]), 1)
+
+
+class CountersTable(unittest.TestCase):
+    def test_counters_only_no_verdicts(self):
+        text = (Path(__file__).resolve().parents[1]
+                / "anti-chupon-counters.nft").read_text()
+        body = "\n".join(l for l in text.splitlines()
+                         if not l.strip().startswith("#"))
+        for verdict in ("accept", "drop", "redirect", "dnat", "snat",
+                        "masquerade", "reject"):
+            self.assertNotIn(verdict, body)
+        self.assertIn("priority -400", body)  # beats killswitch -300
+        for counter in ("ac_out_lan", "ac_out_amnesia", "ac_out_root",
+                        "ac_out_other_uid", "ac_out_loopback", "ac_in_dns"):
+            self.assertIn(counter, body)
+        self.assertEqual(body.count("{"), body.count("}"))

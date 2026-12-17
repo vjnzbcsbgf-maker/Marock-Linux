@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Killswitch guard: watch Tor, cut network if it dies.
 
 Idles unless the killswitch is armed in /etc/marock/killswitch.conf
@@ -12,35 +14,92 @@ import time
 
 sys.path.insert(0, "/usr/local/lib/marock")
 import killswitch  # noqa: E402
+try:
+    import notify as marock_notify
+except Exception:  # notifications must never break the guard
+    marock_notify = None
 
-POLL_SECONDS = 5
+POLL_ARMED = 5     # responsive while armed
+POLL_IDLE = 30     # disarmed/triggered: near-zero CPU, config re-read
+ERROR_BACKOFF_MAX = 60
 
 
 def main():
+    os.umask(0o077)
     tor_down_since = None
+    last_retry = 0.0
+    errors = 0
+    last_error = None
     while True:
+        sleep_for = POLL_IDLE
         try:
             conf = killswitch.load_conf()
-            if conf["enabled"] and not os.path.exists(
-                    killswitch.TRIGGERED_PATH):
+            triggered_info = killswitch.triggered_info()
+            if (conf["enabled"] and triggered_info is not None
+                    and triggered_info.get("errors")):
+                # Panic partially failed (e.g. nft missing): retry
+                # the cut instead of assuming the network is dead,
+                # throttled so a permanently broken layer does not
+                # spin nft/rfkill every poll.
+                sleep_for = POLL_ARMED
+                if time.monotonic() - last_retry < 30:
+                    time.sleep(sleep_for)
+                    continue
+                last_retry = time.monotonic()
+                killswitch.panic(reason="tor_down_retry")
+                if marock_notify is not None:
+                    # Send-only (no alerts.json record per retry);
+                    # the helper cooldown caps this to 1 / 10 min
+                    # even though the retry loop runs every 5 s.
+                    marock_notify.send(
+                        "Marock Killswitch: corte incompleto",
+                        "El corte de red falló parcialmente y se "
+                        "está reintentando. Errores: %s"
+                        % triggered_info.get("errors"),
+                        key="killswitch:panic-retry",
+                        urgency="critical")
+            elif conf["enabled"] and triggered_info is None:
+                sleep_for = POLL_ARMED
                 health = killswitch.tor_health()
+                # Monotonic, not wall clock: an NTP step (Tor time
+                # sync) must not trigger early or postpone the cut.
                 trigger, tor_down_since = killswitch.should_trigger(
                     conf, health, killswitch.uptime_seconds(),
-                    tor_down_since, time.time())
+                    tor_down_since, time.monotonic())
                 if trigger:
                     result = killswitch.panic(reason="tor_down")
-                    killswitch.write_alert(
+                    message = (
                         "Killswitch ACTIVADO: Tor caído, red cortada "
                         "(nftables+rfkill). Restaura desde Marock "
                         "Killswitch. Errores: %s" % result["errors"])
+                    if marock_notify is not None:
+                        # Unified alerts.json (preserves stingray
+                        # findings) + desktop notice; 60 s cooldown
+                        # only guards against flap after a manual
+                        # restore, a fresh trigger still notifies.
+                        marock_notify.alert(
+                            "killswitch",
+                            "Marock Killswitch: red cortada", message,
+                            key="killswitch:triggered",
+                            severity="critical", urgency="critical",
+                            cooldown=60)
+                    else:
+                        killswitch.write_alert(message)
                     print("killswitch triggered: %s" % result,
                           flush=True)
                     tor_down_since = None
             else:
                 tor_down_since = None
+            errors = 0
+            last_error = None
         except Exception as exc:  # guard must never die silently
-            print("killswitch guard error: %s" % exc, flush=True)
-        time.sleep(POLL_SECONDS)
+            errors += 1
+            msg = str(exc)
+            if msg != last_error:  # dedupe: no journal spam on repeat
+                print("killswitch guard error: %s" % exc, flush=True)
+                last_error = msg
+            sleep_for = min(ERROR_BACKOFF_MAX, POLL_ARMED * 2 ** errors)
+        time.sleep(sleep_for)
 
 
 if __name__ == "__main__":

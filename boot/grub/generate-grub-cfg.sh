@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Render Marock Linux grub.cfg from grub.cfg.in (same directory).
 #
 # Profiles:

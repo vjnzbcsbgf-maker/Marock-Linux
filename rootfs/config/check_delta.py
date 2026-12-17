@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Validate Marock package-delta policy (Agent 03).
 
 Fails if: a removal/version-change sneaks in, an addition lacks

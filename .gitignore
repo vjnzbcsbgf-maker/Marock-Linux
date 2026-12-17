@@ -5,6 +5,23 @@ build/out/
 releases/artifacts/
 *.key
 *.pem
+*.p12
+*.pfx
+*.kdbx
+*.agekey
+id_rsa*
+id_ed25519*
+id_ecdsa*
+.env
+.env.*
+!.env.example
 *passphrase*
 __pycache__/
 *.pyc
+# Local scratch / test leftovers that must never be committed (may hold
+# key material, LUKS test images or session logs):
+**/.scratch/
+**/.tmp/
+*.log.enc
+marock-wizard.log
+killswitch.log.enc

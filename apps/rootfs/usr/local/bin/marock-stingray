@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 """Marock Anti-Stingray — bloqueo de redes falsas (GUI Gtk3).
 
-Defensa enterprise contra evil twins Wi-Fi y redes rogue: escaneo con
+Defensa contra evil twins Wi-Fi y redes rogue: escaneo con
 hallazgos, fijado de BSSID por SSID, guardia con auto-desconexión,
-detección de gateway/DHCP/DNS falsos y kill de la superficie
+detección de gateway/DHCP/DNS falsos y bloqueo de la superficie
 celular/WWAN. Todo vía daemon marock-agentd (acciones stingray_* /
 cellular_*) en /run/marock/agent.sock; sin daemon se muestra el
 error, nunca éxito simulado.
 
 LÍMITE HONESTO (también en la UI): esta laptop no tiene SDR ni módem
 celular, así que NO puede detectar directamente un IMSI catcher
-celular («Stingray»). La defensa real en este hardware es matar la
-superficie WWAN para que ningún módem se registre a una torre falsa,
-y bloquear el equivalente Wi-Fi: evil twins y redes rogue.
+celular («Stingray»). La defensa real en este hardware es bloquear
+la superficie WWAN para que ningún módem se registre en una torre
+falsa, y bloquear el equivalente Wi-Fi: evil twins y redes rogue.
 """
 import argparse
 import json
 import socket
 import sys
+import threading
 
 SOCKET_PATH = "/run/marock/agent.sock"
 
 SEVERITY_ES = {"info": "Info", "low": "Baja", "medium": "Media",
                "high": "ALTA", "critical": "CRÍTICA"}
-SEVERITY_COLOR = {"info": "#9e9e9e", "low": "#8bc34a",
-                  "medium": "#ffb300", "high": "#ff7043",
-                  "critical": "#e53935"}
+# Paleta compartida Marock: crítica = danger, aviso = warn,
+# info = accent, baja = ok.
+SEVERITY_COLOR = {"info": "#00e5ff", "low": "#3ddc84",
+                  "medium": "#ffb300", "high": "#ffb300",
+                  "critical": "#ff5252"}
 
 
 class AgentError(Exception):
@@ -69,104 +74,276 @@ def run_gui():
             "disponible: %s\n" % exc)
         return 2
 
-    css = Gtk.CssProvider()
-    css.load_from_data(
-        b"window { background-color: #0a0a0a; color: #f5f5f5; }"
-        b"label, checkbutton { color: #f5f5f5; }"
-        b"button { background-image: none; background-color: #1c1c1c;"
-        b" color: #ffffff; border: 1px solid #444; }"
-        b"treeview { background-color: #111111; color: #f5f5f5; }")
+    css = b"""
+    * { background-image: none; }
+    window, dialog, notebook, scrolledwindow, viewport, stack,
+    headerbar, messagedialog { background-color: #000000; color: #ffffff; }
+    window, dialog { background-color: #000000; color: #ffffff; }
+    headerbar { background-color: #111111; color: #ffffff;
+                border-bottom: 1px solid #333333; }
+    headerbar .title { font-size: 15px; }
+    headerbar .subtitle { color: #9e9e9e; font-size: 11px; }
+    label, checkbutton { color: #ffffff; }
+    button { background-image: none; background-color: #111111;
+             color: #ffffff; border: 1px solid #333333;
+             border-radius: 6px; padding: 6px 14px; }
+    button:hover { border-color: #00e5ff; color: #00e5ff; }
+    button:disabled { color: #9e9e9e; border-color: #333333; }
+    spinner { color: #00e5ff; }
+    treeview { background-color: #111111; color: #ffffff; }
+    treeview:selected { background-color: #00333d; color: #00e5ff; }
+    treeview header button { background-color: #111111;
+                             color: #9e9e9e; border: 1px solid #333333; }
+    .title { font-size: 20px; font-weight: bold; color: #ffffff; }
+    .subtitle { color: #9e9e9e; }
+    .accent { color: #00e5ff; }
+    .ok { color: #3ddc84; font-weight: bold; }
+    .warn { color: #ffb300; }
+    .danger { color: #ff5252; font-weight: bold; }
+    .card { background-color: #111111; border: 1px solid #333333;
+            border-radius: 8px; padding: 12px; }
+    .card-active { border: 2px solid #00e5ff; }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
     Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), css,
+        Gdk.Screen.get_default(), provider,
         Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-    win = Gtk.Window(title="Marock Anti-Stingray — Redes falsas")
-    win.set_default_size(880, 680)
+    win = Gtk.Window(title="ML · Marock Anti-Stingray")
+    win.set_default_size(900, 700)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    win.set_icon_name("network-wireless")
     win.connect("destroy", Gtk.main_quit)
+
+    header = Gtk.HeaderBar(title="ML · Marock Anti-Stingray",
+                           subtitle="Redes falsas y WWAN")
+    header.set_show_close_button(True)
+    spinner = Gtk.Spinner()
+    spinner.set_no_show_all(True)
+    spinner.set_tooltip_text("Esperando respuesta del agente de Marock…")
+    header.pack_start(spinner)
+    win.set_titlebar(header)
+
     root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     root.set_border_width(12)
     win.add(root)
-
-    title = Gtk.Label()
-    title.set_markup(
-        "<span size='xx-large' weight='bold'>Marock Anti-Stingray</span>")
-    title.set_xalign(0)
-    root.pack_start(title, False, False, 0)
 
     honest = Gtk.Label(wrap=True, xalign=0)
     honest.set_markup(
         "<b>Límite honesto:</b> esta laptop no tiene SDR ni módem "
         "celular, así que no puede detectar directamente un IMSI "
-        "catcher celular. La defensa enterprise aquí es matar la "
-        "superficie WWAN (ningún módem se registra a una torre falsa) "
-        "y bloquear el equivalente Wi-Fi: <b>evil twins</b>, gateway/"
-        "DHCP/DNS falsos y BSSID no fijados.")
-    root.pack_start(honest, False, False, 0)
+        "catcher celular. La defensa real aquí es bloquear la "
+        "superficie WWAN (ningún módem se registra en una torre "
+        "falsa) y bloquear el equivalente Wi-Fi: <b>evil twins</b>, "
+        "gateway/DHCP/DNS falsos y BSSID no fijados.")
+    honest_box = Gtk.Box()
+    honest_box.get_style_context().add_class("card")
+    honest_box.pack_start(honest, True, True, 0)
+    root.pack_start(honest_box, False, False, 0)
 
-    status_label = Gtk.Label(wrap=True, xalign=0)
-    root.pack_start(status_label, False, False, 0)
+    status_label = Gtk.Label(
+        label="Cargando estado…", wrap=True, xalign=0)
+    status_label.get_style_context().add_class("subtitle")
+    status_label.set_selectable(True)
+    status_box = Gtk.Box()
+    status_box.get_style_context().add_class("card")
+    status_box.pack_start(status_label, True, True, 0)
+    root.pack_start(status_box, False, False, 0)
 
-    # --- toggles + actions row
+    busy_label = Gtk.Label(label="", xalign=0)
+    busy_label.set_no_show_all(True)
+    busy_label.get_style_context().add_class("accent")
+    root.pack_start(busy_label, False, False, 0)
+
+    # --- interruptores + acciones
     row = Gtk.Box(spacing=12)
-    guard_sw = Gtk.CheckButton(label="Guardia activa (cada 30 s)")
-    auto_sw = Gtk.CheckButton(
-        label="Auto-desconectar si me uno a un AP sospechoso")
+    guard_sw = Gtk.CheckButton.new_with_mnemonic(
+        "_Guardia activa (cada 30 s)")
+    guard_sw.set_tooltip_text(
+        "Revisar la conexión cada 30 segundos en busca de redes "
+        "falsas (Alt+G)")
+    auto_sw = Gtk.CheckButton.new_with_mnemonic(
+        "_Auto-desconectar si me uno a un punto de acceso sospechoso")
+    auto_sw.set_tooltip_text(
+        "Desconectarse automáticamente si la red actual parece un "
+        "evil twin o tiene gateway/DHCP/DNS falsos (Alt+A)")
     row.pack_start(guard_sw, False, False, 0)
     row.pack_start(auto_sw, False, False, 0)
     root.pack_start(row, False, False, 0)
 
     btn_row = Gtk.Box(spacing=8)
-    scan_btn = Gtk.Button(label="Escanear redes")
-    check_btn = Gtk.Button(label="Verificar mi conexión")
-    kill_btn = Gtk.Button(label="Matar celular/WWAN")
+    scan_btn = Gtk.Button.new_with_mnemonic("_Escanear redes")
+    scan_btn.set_tooltip_text(
+        "Buscar redes Wi-Fi cercanas y analizarlas en busca de "
+        "evil twins y redes rogue (Alt+E)")
+    check_btn = Gtk.Button.new_with_mnemonic("_Verificar mi conexión")
+    check_btn.set_tooltip_text(
+        "Comprobar ahora la red actual: BSSID fijado, gateway, "
+        "DHCP y DNS (Alt+V)")
+    kill_btn = Gtk.Button.new_with_mnemonic("_Matar celular/WWAN")
+    kill_btn.set_tooltip_text(
+        "Bloquear la superficie celular/WWAN: rfkill, módulos y "
+        "módems (Alt+M)")
     for b in (scan_btn, check_btn, kill_btn):
         btn_row.pack_start(b, False, False, 0)
     root.pack_start(btn_row, False, False, 0)
 
-    # --- AP table
+    # --- tabla de puntos de acceso
+    aps_title = Gtk.Label(label="Redes detectadas", xalign=0)
+    aps_title.get_style_context().add_class("accent")
+    root.pack_start(aps_title, False, False, 0)
     store = Gtk.ListStore(str, str, int, str, int, str)
     tree = Gtk.TreeView(model=store)
+    tree.get_accessible().set_name(
+        "Redes Wi-Fi detectadas: SSID, BSSID, señal, seguridad, "
+        "canal y fijado")
+    tree.set_tooltip_text(
+        "Selecciona una red para fijar o desfijar su BSSID")
     for i, head in enumerate(("SSID", "BSSID", "Señal %", "Seguridad",
                               "Canal", "Fijado")):
-        tree.append_column(Gtk.TreeViewColumn(
-            head, Gtk.CellRendererText(), text=i))
+        col = Gtk.TreeViewColumn(head, Gtk.CellRendererText(), text=i)
+        col.set_resizable(True)
+        if i == 0:
+            col.set_expand(True)
+        tree.append_column(col)
     scroll = Gtk.ScrolledWindow()
-    scroll.set_min_content_height(200)
+    scroll.set_min_content_height(180)
     scroll.add(tree)
     root.pack_start(scroll, True, True, 0)
+    empty_label = Gtk.Label(
+        label="Cargando redes…", xalign=0, wrap=True)
+    empty_label.get_style_context().add_class("subtitle")
+    root.pack_start(empty_label, False, False, 0)
 
     pin_row = Gtk.Box(spacing=8)
-    pin_btn = Gtk.Button(label="Fijar BSSID de la red seleccionada")
-    unpin_btn = Gtk.Button(label="Desfijar")
+    pin_btn = Gtk.Button.new_with_mnemonic(
+        "_Fijar BSSID de la red seleccionada")
+    pin_btn.set_tooltip_text(
+        "Recordar el BSSID y la seguridad de esta red; la guardia "
+        "alertará si aparece otro BSSID con el mismo nombre (Alt+F)")
+    unpin_btn = Gtk.Button.new_with_mnemonic("_Desfijar")
+    unpin_btn.set_tooltip_text(
+        "Olvidar el BSSID fijado para la red seleccionada (Alt+D)")
     pin_row.pack_start(pin_btn, False, False, 0)
     pin_row.pack_start(unpin_btn, False, False, 0)
     root.pack_start(pin_row, False, False, 0)
 
-    findings_label = Gtk.Label(wrap=True, xalign=0, selectable=True)
+    findings_title = Gtk.Label(label="Hallazgos", xalign=0)
+    findings_title.get_style_context().add_class("accent")
+    root.pack_start(findings_title, False, False, 0)
+    findings_label = Gtk.Label(
+        label="Todavía sin resultados: pulsa «Escanear redes».",
+        wrap=True, xalign=0, selectable=True)
+    findings_label.get_style_context().add_class("subtitle")
     fscroll = Gtk.ScrolledWindow()
-    fscroll.set_min_content_height(150)
+    fscroll.set_min_content_height(130)
     fscroll.add(findings_label)
     root.pack_start(fscroll, True, True, 0)
 
-    state = {"pins": {}, "busy": False}
+    state = {"pins": {}, "busy": False, "suppress_toggles": False}
+    controls = [guard_sw, auto_sw, scan_btn, check_btn, kill_btn,
+                pin_btn, unpin_btn]
 
-    def show_error(msg):
+    def selected_ssid():
+        model, it = tree.get_selection().get_selected()
+        if it is None:
+            return None
+        ssid = model[it][0]
+        return None if ssid == "(oculta)" else ssid
+
+    def sync_controls():
+        for widget in controls:
+            widget.set_sensitive(not state["busy"])
+        if not state["busy"]:
+            has_selection = selected_ssid() is not None
+            pin_btn.set_sensitive(has_selection)
+            unpin_btn.set_sensitive(has_selection)
+
+    def set_busy(busy, text=None, scanning=False):
+        state["busy"] = busy
+        if busy:
+            spinner.start()
+            spinner.show()
+            busy_label.set_text(text or "Trabajando…")
+            busy_label.show()
+            if scanning:
+                scan_btn.set_label("Escaneando…")
+                scan_btn.set_use_underline(False)
+        else:
+            spinner.stop()
+            spinner.hide()
+            busy_label.set_text("")
+            busy_label.hide()
+            scan_btn.set_label("_Escanear redes")
+            scan_btn.set_use_underline(True)
+        sync_controls()
+
+    def run_async(work, on_ok, busy_text, scanning=False,
+                  on_error=None):
+        """Ejecuta work() en un hilo; la UI sigue respondiendo."""
+        if state["busy"]:
+            return
+        set_busy(True, busy_text, scanning=scanning)
+
+        def finish_ok(data):
+            set_busy(False)
+            on_ok(data)
+            return False
+
+        def finish_err(exc):
+            set_busy(False)
+            if on_error is not None:
+                on_error(exc)
+            else:
+                show_error(exc)
+            return False
+
+        def worker():
+            try:
+                data = work()
+            except Exception as exc:  # AgentError y errores de E/S
+                GLib.idle_add(finish_err, exc)
+            else:
+                GLib.idle_add(finish_ok, data)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_error(msg, hint=None):
         dlg = Gtk.MessageDialog(
             transient_for=win, modal=True,
             message_type=Gtk.MessageType.ERROR,
-            buttons=Gtk.ButtonsType.OK, text=str(msg))
+            buttons=Gtk.ButtonsType.OK, text="Algo no salió bien")
+        dlg.set_title("Marock — Error")
+        dlg.format_secondary_text(
+            "%s\n\n%s" % (msg, hint or (
+                "Comprueba que el agente de Marock (marock-agentd) "
+                "esté en marcha y vuelve a intentarlo.")))
         dlg.run()
         dlg.destroy()
 
+    def confirm(text, secondary=""):
+        dlg = Gtk.MessageDialog(
+            transient_for=win, modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.OK_CANCEL, text=text)
+        dlg.set_title("Marock — Confirmar")
+        if secondary:
+            dlg.format_secondary_text(secondary)
+        ok = dlg.run() == Gtk.ResponseType.OK
+        dlg.destroy()
+        return ok
+
     def render_findings(findings):
+        findings_label.get_style_context().remove_class("subtitle")
         if not findings:
             findings_label.set_markup(
-                "<span foreground='#8bc34a'><b>Sin hallazgos.</b> "
+                "<span foreground='#3ddc84'><b>Sin hallazgos.</b> "
                 "Ninguna red sospechosa en el entorno.</span>")
             return
         lines = []
         for f in findings:
-            color = SEVERITY_COLOR.get(f.get("severity"), "#ffffff")
+            color = SEVERITY_COLOR.get(f.get("severity"), "#9e9e9e")
             lines.append(
                 "<span foreground='%s'><b>[%s]</b></span> %s" % (
                     color,
@@ -180,8 +357,13 @@ def run_gui():
         cell = data.get("cellular") or {}
         state["pins"] = data.get("pins") or {}
         conf = data.get("config") or {}
-        guard_sw.set_active(bool(conf.get("enabled", True)))
-        auto_sw.set_active(bool(conf.get("autodisconnect", True)))
+        # Al reflejar la configuración no hay que reenviarla al agente.
+        state["suppress_toggles"] = True
+        try:
+            guard_sw.set_active(bool(conf.get("enabled", True)))
+            auto_sw.set_active(bool(conf.get("autodisconnect", True)))
+        finally:
+            state["suppress_toggles"] = False
         if conn.get("ssid"):
             conn_txt = ("Conectado a <b>%s</b> (%s, %s) · gateway %s · "
                         "DNS %s · DHCP %s" % (
@@ -194,8 +376,8 @@ def run_gui():
         else:
             conn_txt = "Sin conexión Wi-Fi."
         cell_txt = (
-            "Celular/WWAN: blacklist %s · módulos cargados: %s · "
-            "rfkill bloqueado: %s · módems: %s" % (
+            "Celular/WWAN: lista de bloqueo %s · módulos cargados: "
+            "%s · rfkill bloqueado: %s · módems: %s" % (
                 "sí" if cell.get("blacklist_present") else "NO",
                 ", ".join(cell.get("loaded_cellular_modules") or [])
                 or "ninguno",
@@ -203,106 +385,177 @@ def run_gui():
                 len(cell.get("modemmanager_modems") or [])))
         pins_txt = ("Redes fijadas: %s" % (
             ", ".join(sorted(state["pins"])) or "ninguna"))
+        status_label.get_style_context().remove_class("subtitle")
         status_label.set_markup("%s\n%s\n%s" % (conn_txt, cell_txt,
                                                 pins_txt))
 
-    def refresh_status():
-        try:
-            render_status(agent_call("stingray_status"))
-        except AgentError as exc:
-            status_label.set_markup(
-                "<span foreground='#e53935'>%s</span>"
-                % GLib.markup_escape_text(str(exc)))
-
-    def do_scan(_btn=None):
-        try:
-            data = agent_call("stingray_scan")
-        except AgentError as exc:
-            show_error(exc)
-            return
+    def render_aps(aps):
         store.clear()
-        for ap in sorted(data.get("aps") or [],
-                         key=lambda a: -a.get("signal", 0)):
+        for ap in sorted(aps or [], key=lambda a: -a.get("signal", 0)):
             pin = state["pins"].get(ap.get("ssid"))
-            pinned = "SÍ" if pin and pin.get("bssid") == ap.get(
-                "bssid") else ("otro BSSID" if pin else "")
+            pinned = "Sí" if pin and pin.get("bssid") == ap.get(
+                "bssid") else ("Otro BSSID fijado" if pin else "")
             store.append([ap.get("ssid") or "(oculta)",
                           ap.get("bssid") or "", ap.get("signal", 0),
                           ap.get("security") or "",
                           ap.get("channel", 0), pinned])
-        render_findings(data.get("findings") or [])
-        refresh_status()
+        if len(store):
+            empty_label.set_text(
+                "%d red(es) detectada(s). Selecciona una para fijar "
+                "su BSSID." % len(store))
+        else:
+            empty_label.set_text(
+                "Sin redes detectadas. Comprueba que el Wi-Fi esté "
+                "activado y pulsa «Escanear redes» otra vez.")
+        sync_controls()
+
+    def status_or_none():
+        try:
+            return agent_call("stingray_status")
+        except AgentError:
+            return None
+
+    def apply_result(data, status):
+        if status:
+            render_status(status)
+        if data is not None:
+            render_aps(data.get("aps"))
+            render_findings(data.get("findings") or [])
+
+    def refresh_status():
+        def on_error(exc):
+            status_label.set_markup(
+                "<span foreground='#ff5252'>%s</span>"
+                % GLib.markup_escape_text(str(exc)))
+            empty_label.set_text(
+                "Sin datos: no se pudo contactar al agente. Pulsa "
+                "«Escanear redes» para reintentarlo.")
+            show_error(exc)
+
+        run_async(lambda: agent_call("stingray_status"), render_status,
+                  "Cargando estado…", on_error=on_error)
+
+    def do_scan(_btn=None):
+        empty_label.set_text("Escaneando redes cercanas…")
+
+        def work():
+            data = agent_call("stingray_scan")
+            return data, status_or_none()
+
+        run_async(work, lambda r: apply_result(r[0], r[1]),
+                  "Escaneando redes…", scanning=True)
 
     def do_check(_btn=None):
-        try:
+        def work():
             data = agent_call("stingray_guard_check")
-        except AgentError as exc:
-            show_error(exc)
-            return
-        render_findings(data.get("findings") or [])
-        refresh_status()
+            return data, status_or_none()
 
-    def selected_ssid():
-        model, it = tree.get_selection().get_selected()
-        if it is None:
-            return None
-        ssid = model[it][0]
-        return None if ssid == "(oculta)" else ssid
+        def on_ok(result):
+            data, status = result
+            if status:
+                render_status(status)
+            render_findings(data.get("findings") or [])
+
+        run_async(work, on_ok, "Verificando tu conexión…")
 
     def do_pin(_btn=None):
         ssid = selected_ssid()
         if not ssid:
-            show_error("Selecciona primero una red de la tabla.")
+            show_error("No hay ninguna red seleccionada.",
+                       hint="Selecciona primero una red de la tabla "
+                            "«Redes detectadas».")
             return
-        try:
+
+        def work():
             data = agent_call("stingray_pin", {"ssid": ssid})
-        except AgentError as exc:
-            show_error(exc)
-            return
-        pin = data.get("pin") or {}
-        findings_label.set_markup(
-            "<span foreground='#8bc34a'><b>«%s» fijada</b> a %s (%s). "
-            "La guardia alertará y podrá desconectarte si te unes a "
-            "otro BSSID con ese nombre.</span>" % (
-                GLib.markup_escape_text(ssid), pin.get("bssid"),
-                pin.get("security")))
-        refresh_status()
-        do_scan()
+            status = status_or_none()
+            scan = agent_call("stingray_scan")
+            return data, status, scan
+
+        def on_ok(result):
+            data, status, scan = result
+            pin = data.get("pin") or {}
+            if status:
+                render_status(status)
+            render_aps(scan.get("aps"))
+            findings_label.get_style_context().remove_class("subtitle")
+            findings_label.set_markup(
+                "<span foreground='#3ddc84'><b>«%s» fijada</b> a %s "
+                "(%s). La guardia alertará y podrá desconectarte si "
+                "te unes a otro BSSID con ese nombre.</span>" % (
+                    GLib.markup_escape_text(ssid), pin.get("bssid"),
+                    pin.get("security")))
+
+        run_async(work, on_ok, "Fijando el BSSID de «%s»…" % ssid)
 
     def do_unpin(_btn=None):
         ssid = selected_ssid()
         if not ssid:
-            show_error("Selecciona primero una red de la tabla.")
+            show_error("No hay ninguna red seleccionada.",
+                       hint="Selecciona primero una red de la tabla "
+                            "«Redes detectadas».")
             return
-        try:
+
+        def work():
             agent_call("stingray_unpin", {"ssid": ssid})
-        except AgentError as exc:
-            show_error(exc)
-            return
-        refresh_status()
-        do_scan()
+            status = status_or_none()
+            scan = agent_call("stingray_scan")
+            return status, scan
+
+        run_async(work, lambda r: apply_result(r[1], r[0]),
+                  "Desfijando «%s»…" % ssid)
 
     def do_kill(_btn=None):
-        try:
-            data = agent_call("cellular_kill")
-        except AgentError as exc:
-            show_error(exc)
+        if not confirm(
+                "¿Matar la superficie celular/WWAN?",
+                "Se bloqueará WWAN con rfkill, se descargarán los "
+                "módulos celulares y se enmascararán los servicios "
+                "de módem. El Wi-Fi no se toca."):
             return
-        findings_label.set_markup(
-            "<b>Kill celular:</b> %s%s" % (
-                "; ".join(data.get("actions") or []) or "sin acciones",
-                ("\nErrores: " + "; ".join(data.get("errors") or []))
-                if data.get("errors") else ""))
-        refresh_status()
+
+        def work():
+            data = agent_call("cellular_kill")
+            return data, status_or_none()
+
+        def on_ok(result):
+            data, status = result
+            if status:
+                render_status(status)
+            findings_label.get_style_context().remove_class("subtitle")
+            findings_label.set_markup(
+                "<b>Bloqueo celular/WWAN:</b> %s%s" % (
+                    GLib.markup_escape_text(
+                        "; ".join(data.get("actions") or [])
+                        or "sin acciones"),
+                    ("\n<span foreground='#ff5252'>Errores: %s</span>"
+                     % GLib.markup_escape_text(
+                         "; ".join(data.get("errors") or [])))
+                    if data.get("errors") else ""))
+
+        run_async(work, on_ok, "Bloqueando celular/WWAN…")
 
     def on_guard_toggle(_sw=None):
-        try:
+        if state["suppress_toggles"] or state["busy"]:
+            return
+        enabled = guard_sw.get_active()
+        autodisconnect = auto_sw.get_active()
+
+        def work():
             agent_call("stingray_guard_set",
-                       {"enabled": guard_sw.get_active(),
-                        "autodisconnect": auto_sw.get_active()})
-        except AgentError as exc:
+                       {"enabled": enabled,
+                        "autodisconnect": autodisconnect})
+            return status_or_none()
+
+        def on_ok(status):
+            if status:
+                render_status(status)
+
+        def on_error(exc):
             show_error(exc)
             refresh_status()
+
+        run_async(work, on_ok, "Guardando ajustes de la guardia…",
+                  on_error=on_error)
 
     scan_btn.connect("clicked", do_scan)
     check_btn.connect("clicked", do_check)
@@ -311,10 +564,35 @@ def run_gui():
     unpin_btn.connect("clicked", do_unpin)
     guard_sw.connect("toggled", on_guard_toggle)
     auto_sw.connect("toggled", on_guard_toggle)
+    tree.get_selection().connect("changed", lambda *_: sync_controls())
 
+    sync_controls()
     win.show_all()
-    refresh_status()
-    do_scan()
+    # Estado y primer escaneo en un solo trabajo en segundo plano.
+    def initial_work():
+        status = agent_call("stingray_status")
+        scan = agent_call("stingray_scan")
+        return status, scan
+
+    def initial_ok(result):
+        status, scan = result
+        render_status(status)
+        apply_result(scan, None)
+
+    def initial_error(exc):
+        status_label.set_markup(
+            "<span foreground='#ff5252'>%s</span>"
+            % GLib.markup_escape_text(str(exc)))
+        empty_label.set_text(
+            "Sin datos: no se pudo contactar al agente. Pulsa "
+            "«Escanear redes» para reintentarlo.")
+        findings_label.set_text(
+            "Sin resultados todavía: el agente no respondió.")
+        show_error(exc)
+
+    run_async(initial_work, initial_ok,
+              "Cargando estado y escaneando redes…", scanning=True,
+              on_error=initial_error)
     Gtk.main()
     return 0
 
@@ -324,7 +602,7 @@ def main(argv=None):
         prog="marock-stingray",
         description="Marock Anti-Stingray: bloqueo de redes falsas "
                     "(evil twins Wi-Fi, gateway/DHCP/DNS rogue, "
-                    "kill celular/WWAN). Sin SDR no se detecta un "
+                    "bloqueo celular/WWAN). Sin SDR no se detecta un "
                     "IMSI catcher celular directamente.")
     parser.parse_args(argv)
     return run_gui()

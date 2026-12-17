@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+# Marock amnesia: /tmp is RAM (tmpfs), bounded, no setuid/device/exec.
+# The live rootfs overlay is already tmpfs; this mount makes the
+# policy explicit and caps a runaway process from eating all RAM via
+# /tmp. noexec tradeoff: installers that extract+run from /tmp break;
+# Secure Mode forbids runtime installs anyway. Session escape hatch
+# (admin): mount -o remount,exec /tmp — dies with the session.
+[Unit]
+Description=Marock amnesic /tmp (tmpfs, nosuid,nodev,noexec)
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target
+
+[Mount]
+What=tmpfs
+Where=/tmp
+Type=tmpfs
+Options=mode=1777,strictatime,nosuid,nodev,noexec,size=50%
+
+[Install]
+WantedBy=local-fs.target

@@ -1,9 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Desktop Entry]
 Type=Application
 Name=Marock Duress PIN
-Comment=PIN de emergencia con borrado opcional
+Name[en]=Marock Duress PIN
+GenericName=PIN de emergencia
+Comment=PIN de emergencia con borrado opcional de la persistencia
+Comment[en]=Emergency PIN with optional erasure
 Exec=marock-control --page duress
-Icon=security-high
+Icon=marock-duress
 Terminal=false
+StartupNotify=true
+StartupWMClass=marock-control
 Categories=System;Security;
-Keywords=marock;privacidad;cifrado;tor;
+Keywords=marock;duress;pin;emergencia;borrado;

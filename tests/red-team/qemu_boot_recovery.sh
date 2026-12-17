@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux QEMU boot / failed-boot recovery validation (Agent 25).
 # Boots an ISO under OVMF (UEFI), captures serial output, and optionally
 # asserts an expected marker. Used for: normal boot, Secure Mode entry,

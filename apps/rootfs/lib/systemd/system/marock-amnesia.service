@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+[Unit]
+Description=Marock amnesia (no swap/hibernate/suspend/core dumps; RAM wipe at shutdown)
+# DefaultDependencies=no + Conflicts/Before shutdown targets is the
+# standard pattern for a unit whose ExecStop must run during shutdown:
+# it is stopped (wipe) before shutdown/reboot/halt completes, while
+# ExecStart (apply) runs at boot via multi-user.target.wants.
+DefaultDependencies=no
+After=systemd-sysctl.service local-fs.target
+Before=shutdown.target reboot.target halt.target
+Conflicts=shutdown.target reboot.target halt.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/marock-amnesia apply
+ExecStop=/usr/local/sbin/marock-amnesia wipe
+TimeoutStartSec=30
+TimeoutStopSec=25
+StandardOutput=journal
+StandardError=journal
+
+# Hardening. ProtectKernelTunables=no is deliberate and documented:
+# the wipe writes /proc/sys/vm/drop_caches and apply writes
+# /sys/power/disk; every other knob stays locked down.
+CapabilityBoundingSet=CAP_SYS_ADMIN
+ProtectSystem=strict
+ReadWritePaths=/etc/systemd/system
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=no
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+
+# Seccomp + IP confinement: python + swapoff + systemctl mask
+# (D-Bus/AF_UNIX). swapoff is allowed by name (its whole job);
+# @swap is therefore NOT subtracted. No PrivateDevices/
+# DevicePolicy: swapoff -a resolves swap paths under /dev.
+# /proc/swaps, /proc/meminfo and /proc/sys/vm/drop_caches stay
+# readable/writable under ProtectProc=invisible (non-pid files)
+# + ProtectKernelTunables=no above. EPERM, never kill, so the
+# shutdown wipe cannot be blocked by the filter.
+NoNewPrivileges=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0077
+PrivateMounts=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallFilter=@system-service swapoff
+SystemCallFilter=~@resources @clock @cpu-emulation @debug @obsolete @raw-io @reboot io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

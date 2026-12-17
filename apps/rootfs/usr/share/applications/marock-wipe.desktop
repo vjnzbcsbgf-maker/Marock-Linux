@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+[Desktop Entry]
+Type=Application
+Name=Marock Borrado Seguro
+Name[en]=Marock Secure Wipe
+GenericName=Borrado seguro de archivos
+GenericName[en]=Secure file wiping
+Comment=Sobrescribe archivos y espacio libre (con advertencias honestas para SSD)
+Comment[en]=Overwrite files and free space (with honest SSD warnings)
+Exec=marock-wipe --gui
+Icon=marock-wipe
+Terminal=false
+StartupNotify=true
+StartupWMClass=marock-wipe
+Categories=System;Security;Utility;
+Keywords=marock;wipe;borrado;seguro;shred;privacidad;ssd;

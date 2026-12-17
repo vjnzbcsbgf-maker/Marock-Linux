@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux filesystem configuration spec (Agent 03).
 # Mechanisms: verity = Agent 11 (rootfs/verity/), overlay = Agent 12
 # (rootfs/overlay/), persistence = Agent 14. This file is the distro-level

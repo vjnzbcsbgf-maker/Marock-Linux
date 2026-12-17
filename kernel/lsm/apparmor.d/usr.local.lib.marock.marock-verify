@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — post-boot manifest/verity re-verification tool (Agent 21)
 # Read-only, no network, writes only its status file under /run/marock/.
 # NOTE: initramfs-time verification runs before AppArmor policy loads and is

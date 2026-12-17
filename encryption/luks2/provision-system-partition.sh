@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — provision the LUKS2 system partition (Agent 10).
 #
 # DESTRUCTIVE when executed: luksFormat destroys all data on the target.

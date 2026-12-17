@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 # Inspect an ISO: volume/El Torito boot info and the injected /marock tree.
 set -euo pipefail
 

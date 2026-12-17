@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
 [Unit]
 Description=Marock Killswitch guard (optional; cuts network if Tor dies)
 After=NetworkManager.service marock-agentd.service
@@ -10,8 +12,10 @@ Restart=on-failure
 RestartSec=5
 # Root by design: loads nftables drop table + rfkill on trigger.
 # Idles doing nothing unless armed in /etc/marock/killswitch.conf.
-NoNewPrivileges=no
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+# CAP_SETUID/CAP_SETGID: runuser drops to the amnesia session for
+# the unified notify-send alert (same as the stingray guard).
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes
@@ -21,9 +25,32 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+ProtectSystem=strict
 ReadWritePaths=/etc/marock /run/marock
 StandardOutput=journal
 StandardError=journal
+
+# Seccomp + device/IP confinement: nft netlink, /dev/rfkill, nmcli
+# D-Bus and the Tor control port on localhost are the whole job.
+# No ProtectProc: tor_health() pgreps the tor process.
+# @privileged is NOT subtracted: runuser needs setuid/setgroups to
+# drop to amnesia for the killswitch notification.
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0077
+DevicePolicy=closed
+DeviceAllow=/dev/rfkill rw
+PrivateMounts=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @clock @cpu-emulation @debug @obsolete @raw-io @reboot @swap io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
