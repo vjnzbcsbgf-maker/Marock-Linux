@@ -155,8 +155,12 @@ class TestNftSyntaxReal(unittest.TestCase):
             cls.blocked_reason = "nft binary not found"
         else:
             probe = nft_check(
-                "table inet marock_probe { chain c { "
-                "type filter hook output priority 0; } }\n")
+                "table inet marock_probe {\n"
+                "    chain c {\n"
+                "        type filter hook output priority 0;\n"
+                "        policy accept;\n"
+                "    }\n"
+                "}\n")
             if probe.returncode != 0:
                 detail = (probe.stderr or probe.stdout).strip()
                 if re.search(r"netlink|operation not permitted|"
