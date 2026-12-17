@@ -1,7 +1,8 @@
 name: Build Marock Linux
 
 # Marock Linux CI build (Amendment v6, docs/BASELINE.md).
-# Debian Trixie container: fetch + verify official Tails 7.19 ISO,
+# Debian Trixie container: fetch + verify official pinned Tails ISO
+# (version read from build/config.env, never hardcoded here),
 # run the test harness, remaster, publish checksums/metadata as artifacts.
 # The ISO itself is a release asset, never committed to git.
 # No secrets are used or needed in this workflow.
@@ -38,9 +39,8 @@ concurrency:
   group: marock-build-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  TAILS_VERSION: "7.19"
-  SOURCE_DATE_EPOCH: "1796688000" # 2026-12-08, Tails 7.19 release date (UTC)
+# TAILS_VERSION / SOURCE_DATE_EPOCH are loaded from build/config.env by
+# the "Load build pins" step, so a Tails bump is a config.env change only.
 
 jobs:
   test-and-build:
@@ -66,6 +66,14 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           chmod +x build/installer/initramfs-overlay/usr/bin/* \
             build/installer/initramfs-overlay/scripts/init-premount/*
+
+      - name: Load build pins from build/config.env
+        run: |
+          unset SOURCE_DATE_EPOCH
+          . ./build/config.env
+          echo "TAILS_VERSION=$TAILS_VERSION" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
+          echo "Pinned Tails $TAILS_VERSION, SOURCE_DATE_EPOCH $SOURCE_DATE_EPOCH"
 
       - name: Shellcheck + dry-run harness
         run: |
@@ -123,7 +131,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="v0.2.0-experimental"
-          notes="Marock Linux 0.2.0 EXPERIMENTAL installer USB image (.img, flash with Rufus DD/balenaEtcher to 16+ GiB stick) + 0.1.0 ISO, from signature-verified Tails 7.19. First-Boot Setup TTY wizard provisions encrypted BOOT+SYSTEM LUKS2 in free space; default GRUB entry is Marock Normal, timeout 10s. NOT stable, NOT audited, Secure Boot NOT claimed (MOK not enrolled). Verify SHA256SUMS. See THREAT_MODEL.md and audits/final-audit.md (NO-GO for release claims)."
+          notes="Marock Linux 0.2.0 EXPERIMENTAL installer USB image (.img, flash with Rufus DD/balenaEtcher to 16+ GiB stick) + 0.1.0 ISO, from signature-verified Tails (pinned in build/config.env). First-Boot Setup TTY wizard provisions encrypted BOOT+SYSTEM LUKS2 in free space; default GRUB entry is Marock Normal, timeout 10s. NOT stable, NOT audited, Secure Boot NOT claimed (MOK not enrolled). Verify SHA256SUMS. See THREAT_MODEL.md and audits/final-audit.md (NO-GO for release claims)."
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" build/out/*.img build/out/*.iso build/out/SHA256SUMS --clobber
           else
