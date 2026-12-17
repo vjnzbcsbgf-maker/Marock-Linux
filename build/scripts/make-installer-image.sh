@@ -17,6 +17,7 @@
 # is NOT claimed: shim/GRUB are upstream-signed but grub.cfg is ours and
 # the Marock MOK is not enrolled; see boot/uefi/README.md.
 set -euo pipefail
+trap 'echo "[marock-build] ERROR at line $LINENO (exit $?)" >&2' ERR
 
 usage() {
     cat <<'EOF'
@@ -253,6 +254,7 @@ find "${STAGING}/esp" "${STAGING}/live" "${STAGING}/payload" \
     -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
 
 # --- FAT partition images via mtools -------------------------------------------
+log "disk: $(df -h . | tail -1)"
 log "building ESP FAT32 image (${ESP_MIB} MiB)"
 truncate -s "${ESP_MIB}M" "${STAGING}/esp.img"
 mformat -i "${STAGING}/esp.img" -F -v MAROCKESP -N 4d41524f ::
@@ -265,6 +267,8 @@ mcopy -i "${STAGING}/live.img" "${STAGING}/live/vmlinuz" ::live/
 mcopy -i "${STAGING}/live.img" "${STAGING}/live/initrd.img" ::live/
 mcopy -i "${STAGING}/live.img" "${STAGING}/live/filesystem.squashfs" ::live/
 mcopy -i "${STAGING}/live.img" -s "${STAGING}/payload/marock" ::/
+# Free staging copies before final assembly (CI disk budget).
+rm -rf "${STAGING}/live" "${STAGING}/esp" "${STAGING}/payload" "${STAGING}/modroot" "${STAGING}/overlay"
 
 # --- GPT assembly (fixed GUIDs for determinism) --------------------------------
 ESP_GUID="C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
@@ -286,7 +290,7 @@ for idx in 0 1; do
         | jq -r ".partitions[${idx}].offset_bytes / 1048576")"
     part_img="${STAGING}/esp.img"; [ "${idx}" = "1" ] && part_img="${STAGING}/live.img"
     dd if="${part_img}" of="${OUTPUT}.tmp" bs=1M seek="${offset_mib}" \
-        conv=notrunc status=none
+        conv=notrunc,sparse status=none
 done
 mv -- "${OUTPUT}.tmp" "${OUTPUT}"
 
