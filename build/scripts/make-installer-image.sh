@@ -57,8 +57,6 @@ ESP_MIB=256
 LIVE_MIB=2560
 TOTAL_MIB=$((ESP_MIB + LIVE_MIB + 8))
 
-require_cmd xorriso mformat mcopy mmd jq sha256sum python3 cpio gzip truncate dd
-
 if [ "${DRY_RUN}" = "1" ]; then
     log "would verify input SHA-256 == ${TAILS_ISO_SHA256}: ${INPUT}"
     log "would build initramfs overlay (wizard + secure-unlock + cryptsetup) and append to initrd"
@@ -67,6 +65,7 @@ if [ "${DRY_RUN}" = "1" ]; then
     exit 0
 fi
 
+require_cmd xorriso mformat mcopy mmd jq sha256sum python3 cpio gzip truncate dd
 [ -f "${INPUT}" ] || die "input ISO not found: ${INPUT} (run fetch-verify.sh first)"
 if [ -e "${OUTPUT}" ] && [ "${FORCE}" = "0" ]; then
     die "output exists: ${OUTPUT} (use --force)"
