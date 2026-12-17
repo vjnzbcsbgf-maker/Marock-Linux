@@ -107,8 +107,13 @@ cp "${CRYPTSETUP_BIN}" "${STAGING}/overlay/usr/sbin/cryptsetup"
 # with build-host libc and panics init (GLIBC_PRIVATE, QEMU-verified).
 for libname in libcryptsetup.so.12 libargon2.so.1 libjson-c.so.5; do
     libpath="$(ldd "${CRYPTSETUP_BIN}" | awk -v n="${libname}" '$1 == n {print $3}')"
-    [ -n "${libpath}" ] && [ -f "${libpath}" ] \
-        || die "required cryptsetup library ${libname} not found on build host"
+    if [ -z "${libpath}" ] || [ ! -f "${libpath}" ]; then
+        # Debian trixie libcryptsetup has no libargon2 dependency
+        # (internal Argon2); only bundle what the host actually links.
+        [ "${libname}" = "libargon2.so.1" ] \
+            && { log "libargon2 not linked on this host (internal Argon2); skipping"; continue; }
+        die "required cryptsetup library ${libname} not found on build host"
+    fi
     cp -L "${libpath}" "${STAGING}/overlay/usr/lib/x86_64-linux-gnu/${libname}"
 done
 # Tails initrd ships dm-mod but NOT dm-crypt/aes/xts (no cryptsetup
