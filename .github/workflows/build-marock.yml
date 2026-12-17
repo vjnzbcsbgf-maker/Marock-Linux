@@ -1,0 +1,102 @@
+name: Build Marock Linux
+
+# Marock Linux CI build (Amendment v6, docs/BASELINE.md).
+# Debian Trixie container: fetch + verify official Tails 7.19 ISO,
+# run the test harness, remaster, publish checksums/metadata as artifacts.
+# The ISO itself is a release asset, never committed to git.
+# No secrets are used or needed in this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel"
+        required: true
+        default: "experimental"
+        type: choice
+        options:
+          - experimental
+          - testing
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths:
+      - ".github/workflows/build-marock.yml"
+      - "build/**"
+      - "tests/**"
+      - "encryption/**"
+      - "firewall/**"
+      - "initramfs/**"
+      - "boot/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: marock-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAILS_VERSION: "7.19"
+  SOURCE_DATE_EPOCH: "1796688000" # 2026-12-08, Tails 7.19 release date (UTC)
+
+jobs:
+  test-and-build:
+    name: Test + remaster (Debian Trixie)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    timeout-minutes: 120
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git gnupg jq python3 shellcheck \
+            xorriso squashfs-tools cryptsetup-bin file xz-utils
+
+      - name: Check out Marock Linux
+        uses: actions/checkout@v4
+
+      - name: Shellcheck + dry-run harness
+        run: |
+          python3 tests/harness/marock_test.py shellcheck
+          python3 tests/harness/marock_test.py dry-run
+
+      - name: Unit tests (crypto, firewall, anti-chupon, red-team fixtures)
+        run: |
+          encryption/authenticated-boot/tests/run-tests.sh
+          python3 -m pytest firewall/anti-chupon/tests/ -q || \
+            python3 -m unittest discover -s firewall/anti-chupon/tests -v
+          python3 tests/red-team/redteam.py
+
+      - name: Fetch and verify official Tails ISO
+        run: |
+          mkdir -p .cache build/out
+          build/fetch-tails.sh --version "$TAILS_VERSION" --out .cache/
+          build/verify-tails.sh --version "$TAILS_VERSION" --dir .cache/
+
+      - name: Remaster Marock experimental ISO
+        run: |
+          build/remaster.sh \
+            --tails-iso ".cache/tails-amd64-${TAILS_VERSION}.iso" \
+            --channel "${{ inputs.channel || 'experimental' }}" \
+            --out build/out/
+
+      - name: Checksums and release metadata
+        run: |
+          cd build/out
+          sha256sum ./*.iso > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: marock-linux-${{ github.ref_name }}-experimental
+          path: |
+            build/out/SHA256SUMS
+            build/out/*.json
+          if-no-files-found: error
+          retention-days: 30
