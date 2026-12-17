@@ -34,7 +34,9 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/marock-uefi-tests.XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT
 export TMPDIR="$WORK"
 
-for tool in openssl objcopy objdump sha256sum; do
+# objcopy/objdump only needed by the conditional UKI section below;
+# CI (debian:trixie, no binutils) must not fail the whole suite for them.
+for tool in openssl sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 1; }
 done
 
@@ -119,7 +121,7 @@ printf 'dummy initrd\n'  > "$WORK/initrd.img"
 printf 'marock.mode=secure quiet\n' > "$WORK/cmdline.txt"
 printf 'ID=marock\nNAME="Marock Linux"\n' > "$WORK/os-release"
 STUB=/usr/lib/systemd/boot/efi/linuxx64.efi.stub
-if [[ -f $STUB ]] && command -v sbsign >/dev/null 2>&1 && command -v sbverify >/dev/null 2>&1; then
+if [[ -f $STUB ]] && command -v sbsign >/dev/null 2>&1 && command -v sbverify >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1; then
     expect_ok "build+sign dummy UKI" \
         "$HERE/build-uki.sh" --kernel "$WORK/vmlinuz" --initrd "$WORK/initrd.img" \
         --cmdline-file "$WORK/cmdline.txt" --osrel-file "$WORK/os-release" \
