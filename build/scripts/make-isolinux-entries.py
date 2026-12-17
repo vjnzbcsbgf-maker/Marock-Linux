@@ -2,10 +2,22 @@
 """Append Marock entries to a copy of upstream isolinux live64.cfg.
 
 BIOS boot on the Tails ISO goes through isolinux, not GRUB, so Marock
-entries must exist in both menus. Upstream labels are left untouched; two
+entries must exist in both menus. Upstream labels are left untouched;
 labels are appended cloning the first label's kernel/append/sysappend
 lines, adding only marock.mode=... parameters. Same honesty note as the
 GRUB entries: Secure Mode on the ISO is a labeled prototype marker.
+
+Menu default/timeout: live64.cfg includes upstream menu.cfg, which sets
+`timeout 40` (deciseconds, i.e. 4 s) and no default, so vesamenu would
+preselect the first (stock Tails) label. To match the GRUB menu (Mario's
+requirement: default = Marock Normal Mode, 10 s to choose Secure/setup),
+the marock-normal label carries `menu default` (vesamenu's default-entry
+marker; the global DEFAULT alone is ignored by the menu system unless the
+config also has a UI directive, which live64.cfg does not) and a trailing
+block sets the global `default marock-normal` and `timeout 100`
+(100 deciseconds = 10 s). SYSLINUX parses the whole config
+before showing the menu and later global directives override the included
+menu.cfg values, so upstream files/labels stay byte-for-byte untouched.
 """
 
 import argparse
@@ -51,6 +63,7 @@ def main() -> int:
     entries = f"""
 label marock-normal
 \tmenu label Marock Linux (Normal Mode - upstream Tails behavior)
+\tmenu default
 \t{block['kernel']}
 \t{block['append']} marock.mode=normal{sysappend}
 
@@ -63,6 +76,12 @@ label marock-setup
 \tmenu label Marock First-Boot Setup (TTY wizard - provisions encrypted USB)
 \t{block['kernel']}
 \t{block['append']} marock.mode=setup{sysappend}
+
+# --- MAROCK MENU DEFAULT (generated; overrides included menu.cfg) ---
+# Default entry is Marock Normal Mode; timeout is in deciseconds (100 = 10 s)
+# so Secure Mode / First-Boot Setup remain choosable, matching GRUB.
+default marock-normal
+timeout 100
 """
     args.output.write_text(
         cfg.rstrip("\n") + "\n\n" + MARKER + "\n" + entries, encoding="utf-8")

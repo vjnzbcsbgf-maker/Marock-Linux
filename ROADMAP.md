@@ -1,6 +1,12 @@
 # Marock Linux — Roadmap
 
-Status: phase 1–3 plan, 2026-12-16. Binding inputs:
+Status: phase 1–3 plan, 2026-12-16. Update 2026-12-17: v0.1.0 ISO CI
+green + physical Lenovo boot/Wi-Fi/audio PASS; v0.2.0-experimental
+installer USB image built (GPT ESP+MAROCKLIVE, initramfs TTY wizard
+provisions LUKS2 BOOT+SYSTEM in free space, GRUB default Marock Normal
+timeout 10 s). Remaining gates: physical Lenovo provisioning + Secure
+boot, MOK enrollment/Secure Boot, dm-verity+manifest in Secure path,
+Agent 30 second-pass audit. NO-GO for release claims stands. Binding inputs:
 [`docs/BASELINE.md`](docs/BASELINE.md), [`ARCHITECTURE.md`](ARCHITECTURE.md)
 (ADRs), [`AGENT_OWNERSHIP.md`](AGENT_OWNERSHIP.md).
 

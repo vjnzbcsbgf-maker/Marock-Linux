@@ -11,14 +11,14 @@
 set -euo pipefail
 
 KERNEL="" INITRD="" CMDLINE_FILE="" OSREL_FILE="" STUB=""
-OUTPUT="" SIGN_KEY="" SIGN_CERT=""
+OUTPUT="" SIGN_KEY="" SIGN_CERT="" UNAME=""
 DRY_RUN=0 CHECK_DEPS=0
 
 usage() {
     cat <<'EOF'
 Usage: build-uki.sh --kernel FILE --initrd FILE --cmdline-file FILE \
                     --osrel-file FILE --stub FILE --output FILE \
-                    [--sign-key PEM --sign-cert PEM] [--dry-run]
+                    [--sign-key PEM --sign-cert PEM] [--uname VERSION] [--dry-run]
        build-uki.sh --check-deps
 
   --kernel        kernel image (vmlinuz) to embed as .linux
@@ -30,6 +30,9 @@ Usage: build-uki.sh --kernel FILE --initrd FILE --cmdline-file FILE \
   --output        output UKI path (e.g. marock-secure.efi)
   --sign-key      PEM private key for sbsign (offline release key; never in repo)
   --sign-cert     PEM certificate matching --sign-key
+  --uname         kernel version string for ukify .uname section; without
+                  it ukify autodetects by scraping the kernel image (which
+                  fails on non-kernel inputs). Ignored by objcopy fallback.
   --dry-run       print commands, write nothing
   --check-deps    report tool availability and exit (0 = build+sign possible)
 EOF
@@ -70,6 +73,21 @@ check_deps() {
             missing=1
         fi
     done
+    # Stage-0 files (informational: paths differ per distro; absence here
+    # does not block UKI assembly if --stub is supplied from elsewhere).
+    # Note: a distro shim/grub is signed by that distro's vendor cert, NOT
+    # by Marock; Marock-signed GRUB/UKI still needs MOK/db enrollment.
+    local f
+    for f in /usr/lib/systemd/boot/efi/linuxx64.efi.stub \
+             /usr/lib/shim/shimx64.efi.signed \
+             /usr/lib/shim/mmx64.efi \
+             /usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed; do
+        if [[ -f $f ]]; then
+            echo "  present $f"
+        else
+            echo "  absent  $f (stage-0 file; package: systemd-boot-efi / shim-signed / grub-efi-amd64-signed)"
+        fi
+    done
     if [[ $missing -eq 1 ]]; then
         echo "Result: INCOMPLETE — unsigned assembly may work, signing/verification will not."
         return 1
@@ -88,6 +106,7 @@ while [[ $# -gt 0 ]]; do
         --output)       OUTPUT=$2; shift 2 ;;
         --sign-key)     SIGN_KEY=$2; shift 2 ;;
         --sign-cert)    SIGN_CERT=$2; shift 2 ;;
+        --uname)        UNAME=$2; shift 2 ;;
         --dry-run)      DRY_RUN=1; shift ;;
         --check-deps)   CHECK_DEPS=1; shift ;;
         -h|--help)      usage; exit 0 ;;
@@ -131,12 +150,19 @@ if command -v ukify >/dev/null 2>&1; then UKIFY=ukify
 elif command -v systemd-ukify >/dev/null 2>&1; then UKIFY=systemd-ukify; fi
 
 if [[ -n $UKIFY ]]; then
+    # ukify (tested 255.4, Ubuntu 24.04) takes --os-release, not --osrel;
+    # --osrel is rejected with "unrecognized arguments" (verified 2026-12-17).
+    UKIFY_EXTRA=()
+    if [[ -n $UNAME ]]; then
+        UKIFY_EXTRA+=(--uname="$UNAME")
+    fi
     run "$UKIFY" build \
         --linux="$KERNEL" \
         --initrd="$INITRD" \
         --cmdline="@$CMDLINE_FILE" \
-        --osrel="@$OSREL_FILE" \
+        --os-release="@$OSREL_FILE" \
         --stub="$STUB" \
+        "${UKIFY_EXTRA[@]}" \
         --output="$UNSIGNED_OUTPUT"
 else
     command -v objcopy >/dev/null 2>&1 || die "neither ukify nor objcopy available"
@@ -154,11 +180,19 @@ if [[ -n $SIGN_KEY ]]; then
     run sbsign --key "$SIGN_KEY" --cert "$SIGN_CERT" \
         --output "$OUTPUT" "$UNSIGNED_OUTPUT"
     run rm -f "$UNSIGNED_OUTPUT"
-    echo "Signed UKI: $OUTPUT"
+    if [[ $DRY_RUN -eq 1 ]]; then
+        echo "DRY-RUN: nothing written; would sign UKI: $OUTPUT"
+    else
+        echo "Signed UKI: $OUTPUT"
+    fi
     echo "Reminder: this boots under Secure Boot only after the matching"
     echo "certificate is enrolled (MOK/db) on the target machine."
 else
-    echo "Unsigned UKI: $OUTPUT"
+    if [[ $DRY_RUN -eq 1 ]]; then
+        echo "DRY-RUN: nothing written; would build unsigned UKI: $OUTPUT"
+    else
+        echo "Unsigned UKI: $OUTPUT"
+    fi
     echo "WARNING: unsigned — firmware/shim will reject it with Secure Boot on."
 fi
 

@@ -1,0 +1,374 @@
+#!/bin/sh
+# Marock first-boot TTY wizard — runs in the initramfs, BEFORE the OS.
+#
+# Invoked by scripts/init-premount/0050-marock when the kernel cmdline has
+# marock.mode=setup. It creates the single boot password and provisions
+# encrypted BOOT + SYSTEM LUKS2 partitions in the free space of the SAME
+# USB stick the installer image was flashed to (the flashed image is
+# ~2.7 GiB; a 16+ GiB stick leaves room). The installer partitions
+# (ESP + MAROCKLIVE) are never modified except: the ESP grub.cfg Secure
+# entry is pointed at the new BOOT LUKS UUID, and a marker file is written.
+#
+# Layout created in free space:
+#   p3 MAROCK-BOOT    LUKS2, PBKDF2 slot (GRUB cryptodisk) + Argon2id slot,
+#                     ext4: vmlinuz, initrd.img (with this overlay),
+#                     marock-key.cpio.gz (SYSTEM keyfile), locked grub menu
+#   p4 MAROCK-SYSTEM  LUKS2 Argon2id, random keyfile slot (+ optional
+#                     offline recovery slot), ext4: live/filesystem.squashfs
+#   p5 MAROCK-PERSIST optional LUKS2, own passphrase, off by default
+#
+# Fail-closed: any error prints the reason and powers off. No rescue shell.
+# Passwords are read with echo off, never logged, never on argv/cmdline;
+# temp key files live in tmpfs (/run) 0600 and are shredded.
+#
+# Test hooks (host-side unit tests only; absent in normal boot):
+#   MAROCK_WIZARD_INPUT=stdin   read answers from stdin, not /dev/console
+#   MAROCK_WIZARD_DRY_RUN=1     print plan, touch nothing
+set -u
+umask 077
+
+BOOT_MIB=512
+SYSTEM_MIB=4096
+CONSOLE=/dev/console
+[ "${MAROCK_WIZARD_INPUT:-}" = "stdin" ] && CONSOLE=/dev/stdin
+
+say() {
+    printf '%s\n' "$*" > /dev/console 2>/dev/null || printf '%s\n' "$*"
+    printf '%s\n' "$*" >> /run/marock-wizard.log 2>/dev/null || true
+}
+die() {
+    say "MAROCK SETUP FAILED: $*"
+    # Persist log to ESP for post-mortem (no secrets are ever logged).
+    _esp="$(blkid -L MAROCKESP 2>/dev/null || true)"
+    if [ -n "${_esp}" ]; then
+        mkdir -p /run/marock-esp-log
+        if mount -t vfat "${_esp}" /run/marock-esp-log 2>/dev/null; then
+            cp /run/marock-wizard.log /run/marock-esp-log/marock-wizard.log 2>/dev/null || true
+            sync; umount /run/marock-esp-log 2>/dev/null || true
+        fi
+    fi
+    say "Nothing was booted. Powering off in 10 seconds."
+    sleep 10
+    poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+    exit 1
+}
+ask() { # ask PROMPT VARNAME [secret]
+    _prompt="$1"; _var="$2"; _secret="${3:-0}"; _value=""
+    printf '%s' "${_prompt}" > /dev/console 2>/dev/null || printf '%s' "${_prompt}"
+    if [ "${_secret}" = "1" ] && [ "${CONSOLE}" = "/dev/console" ]; then
+        stty -echo < /dev/console 2>/dev/null || true
+        IFS= read -r _value < "${CONSOLE}" || _value=""
+        stty echo < /dev/console 2>/dev/null || true
+        printf '\n' > /dev/console 2>/dev/null || true
+    else
+        IFS= read -r _value < "${CONSOLE}" || _value=""
+    fi
+    eval "${_var}=\${_value}"
+}
+
+check_strength() {
+    _pw="$1"
+    [ "${#_pw}" -ge 14 ] || { say "Too short: minimum 14 characters (20+ recommended)."; return 1; }
+    case "${_pw}" in
+        *password*|*Password*|*marock*|*Marock*|*tails*|*Tails*|*123456*|*qwerty*)
+            say "Contains a predictable word/sequence. Choose something unrelated."
+            return 1 ;;
+    esac
+    _classes=0
+    case "${_pw}" in *[a-z]*) _classes=$((_classes + 1)) ;; esac
+    case "${_pw}" in *[A-Z]*) _classes=$((_classes + 1)) ;; esac
+    case "${_pw}" in *[0-9]*) _classes=$((_classes + 1)) ;; esac
+    case "${_pw}" in *[!a-zA-Z0-9]*) _classes=$((_classes + 1)) ;; esac
+    _words="$(printf '%s' "${_pw}" | tr -cs 'A-Za-z' '\n' | grep -c . || true)"
+    if [ "${#_pw}" -ge 20 ] && [ "${_words}" -ge 3 ]; then return 0; fi
+    [ "${_classes}" -ge 3 ] || {
+        say "Use 3+ character classes, or a 20+ character passphrase of 3+ words."
+        return 1
+    }
+    return 0
+}
+
+# --- locate installer disk ---------------------------------------------------
+find_installer() {
+    _i=0
+    while [ "${_i}" -lt 30 ]; do
+        _live_dev="$(blkid -L MAROCKLIVE 2>/dev/null || true)"
+        [ -n "${_live_dev}" ] && break
+        sleep 1; _i=$((_i + 1))
+    done
+    [ -n "${_live_dev:-}" ] || die "MAROCKLIVE partition not found; is this the Marock installer USB?"
+    # Parent disk: strip partition suffix (sda2 -> sda, nvme0n1p2 -> nvme0n1)
+    case "${_live_dev}" in
+        *[0-9]p[0-9]*) _disk="${_live_dev%p*}" ;;
+        *) _disk="$(printf '%s' "${_live_dev}" | sed 's/[0-9]*$//')" ;;
+    esac
+    [ -b "${_disk}" ] || die "parent disk ${_disk} is not a block device"
+    printf '%s %s\n' "${_disk}" "${_live_dev}"
+}
+
+free_mib() { # disk -> largest free extent MiB via parted machine output
+    parted -m -s "$1" unit MiB print free 2>/dev/null \
+        | awk -F: '$5 ~ /free/ {gsub(/MiB/,"",$4); if ($4+0 > m) m=$4+0} END {print m+0}'
+}
+
+main() {
+    # Filesystem/crypto modules may not be loaded yet at init-premount.
+    for _m in fat vfat nls_cp437 nls_iso8859-1 ext4 dm-crypt aes xts sha512; do
+        modprobe "${_m}" 2>/dev/null || true
+    done
+    # dm-crypt/aes/xts are not in the Tails initrd; the overlay bundles
+    # the signed Debian modules from the verified squashfs.
+    modprobe dm-mod 2>/dev/null || true
+    _kver="$(uname -r)"
+    for _mod in \
+        "kernel/lib/crypto/gf128mul.ko" \
+        "kernel/crypto/crypto_simd.ko" \
+        "kernel/crypto/cryptd.ko" \
+        "kernel/arch/x86/crypto/aesni-intel.ko" \
+        "kernel/crypto/xts.ko" \
+        "kernel/drivers/md/dm-crypt.ko"; do
+        insmod "/usr/lib/modules/${_kver}/${_mod}" 2>>/run/marock-wizard.log || true
+    done
+    say "================================================================"
+    say " MAROCK LINUX - first-boot setup (single key, encrypted boot)"
+    say "================================================================"
+    say "This runs BEFORE the operating system. One boot password will"
+    say "unlock the encrypted BOOT partition (kernel, initramfs, menu,"
+    say "system keyfile) and lock the boot menu. Whoever learns it and"
+    say "has this USB can boot the system. Forgotten = unrecoverable"
+    say "unless you create the offline recovery slot."
+    say "EXPERIMENTAL v0.2.0: not audited. Secure Boot is NOT claimed"
+    say "until the Marock MOK key is enrolled (see test sheet)."
+    say ""
+
+    if [ "${MAROCK_WIZARD_DRY_RUN:-0}" = "1" ]; then
+        say "[dry-run] would locate MAROCKLIVE, check free space > $((BOOT_MIB + SYSTEM_MIB)) MiB"
+        say "[dry-run] would prompt boot password (twice, echo off, strength-checked)"
+        say "[dry-run] would create p3 BOOT ${BOOT_MIB}MiB LUKS2 PBKDF2+Argon2id, p4 SYSTEM ${SYSTEM_MIB}MiB LUKS2 Argon2id keyfile"
+        say "[dry-run] would copy kernel/initrd/squashfs, write locked menu, point ESP Secure entry at BOOT UUID"
+        return 0
+    fi
+
+    # shellcheck disable=SC2046 # two device paths, word splitting intended
+    set -- $(find_installer)
+    disk="$1"; live_dev="$2"
+    say "Installer disk: ${disk} (live partition ${live_dev})"
+
+    if blkid -t LABEL=marock-boot >/dev/null 2>&1; then
+        die "a marock-boot partition already exists; setup already done. Boot Secure Mode instead."
+    fi
+    free="$(free_mib "${disk}")"
+    need=$((BOOT_MIB + SYSTEM_MIB + 16))
+    say "Free space on stick: ${free} MiB (need ${need} MiB minimum)"
+    [ "${free}" -ge "${need}" ] || die "not enough free space; use a 16 GiB or larger USB stick"
+
+    boot_pass=""; boot_pass2=""; want_recovery=""; recovery2=""
+    want_persist=""; persist2=""; confirm=""
+    while true; do
+        ask "Create boot password: " boot_pass 1
+        check_strength "${boot_pass}" || continue
+        ask "Repeat boot password: " boot_pass2 1
+        [ "${boot_pass}" = "${boot_pass2}" ] && break
+        say "Passwords do not match. Try again."
+    done
+    boot_pass2=""
+
+    ask "Create offline recovery slot for SYSTEM? [y/N] " want_recovery
+    recovery_pass=""
+    if [ "${want_recovery}" = "y" ] || [ "${want_recovery}" = "Y" ]; then
+        while true; do
+            ask "Create recovery passphrase (store OFFLINE): " recovery_pass 1
+            check_strength "${recovery_pass}" || continue
+            [ "${recovery_pass}" != "${boot_pass}" ] || { say "Must differ from boot password."; continue; }
+            ask "Repeat recovery passphrase: " recovery2 1
+            [ "${recovery_pass}" = "${recovery2}" ] && break
+            say "Passwords do not match. Try again."
+        done
+    fi
+
+    ask "Enable encrypted persistence (own passphrase)? [y/N] " want_persist
+    persist_mib=0; persist_pass=""
+    if [ "${want_persist}" = "y" ] || [ "${want_persist}" = "Y" ]; then
+        ask "Persistence size MiB [2048]: " persist_mib
+        persist_mib="${persist_mib:-2048}"
+        case "${persist_mib}" in *[!0-9]*) die "invalid persistence size" ;; esac
+        [ $((need + persist_mib)) -le "${free}" ] || die "persistence does not fit in free space"
+        while true; do
+            ask "Create persistence passphrase (must differ): " persist_pass 1
+            check_strength "${persist_pass}" || continue
+            [ "${persist_pass}" != "${boot_pass}" ] || { say "Must differ from boot password."; continue; }
+            ask "Repeat persistence passphrase: " persist2 1
+            [ "${persist_pass}" = "${persist2}" ] && break
+            say "Passwords do not match. Try again."
+        done
+    fi
+
+    say ""
+    say "Will create encrypted BOOT + SYSTEM in the free space of ${disk}."
+    say "Installer partitions and other data on the stick are NOT erased,"
+    say "but partitioning is destructive if interrupted. Keep power connected."
+    ask "Type CREATE to continue: " confirm
+    [ "${confirm}" = "CREATE" ] || die "aborted by user"
+
+    work=/run/marock-setup
+    mkdir -p "${work}" && chmod 700 "${work}"
+    printf '%s' "${boot_pass}" > "${work}/boot.key"; chmod 600 "${work}/boot.key"
+    head -c 64 /dev/urandom > "${work}/system.keyfile"; chmod 600 "${work}/system.keyfile"
+
+    # --- partitions in free space -------------------------------------------
+    provision_partitions "${disk}" "${persist_mib}" || die "partitioning failed"
+    partprobe "${disk}" 2>/dev/null || true
+    sleep 2
+    boot_dev="$(blkid -t PARTLABEL=MAROCK-BOOT -o device 2>/dev/null || true)"
+    system_dev="$(blkid -t PARTLABEL=MAROCK-SYSTEM -o device 2>/dev/null || true)"
+    [ -n "${boot_dev}" ] && [ -n "${system_dev}" ] \
+        || die "new partitions not visible after partprobe"
+
+    LUKS_COMMON="--type luks2 --cipher aes-xts-plain64 --key-size 512 --batch-mode"
+    say "Formatting BOOT LUKS2 (PBKDF2 slot for GRUB + Argon2id slot)..."
+    # shellcheck disable=SC2086
+    cryptsetup luksFormat ${LUKS_COMMON} --pbkdf pbkdf2 --hash sha512 \
+        --iter-time 2000 --label marock-boot \
+        --key-file "${work}/boot.key" "${boot_dev}" || die "BOOT luksFormat failed"
+    cryptsetup luksAddKey --pbkdf argon2id --pbkdf-memory 524288 \
+        --pbkdf-parallel 4 --iter-time 3000 \
+        --key-file "${work}/boot.key" "${boot_dev}" "${work}/boot.key" \
+        || die "BOOT Argon2id slot failed"
+    boot_uuid="$(cryptsetup luksUUID "${boot_dev}")"
+
+    say "Formatting SYSTEM LUKS2 (Argon2id, random keyfile)..."
+    # shellcheck disable=SC2086
+    cryptsetup luksFormat ${LUKS_COMMON} --pbkdf argon2id \
+        --pbkdf-memory 524288 --pbkdf-parallel 4 --iter-time 3000 \
+        --label marock-system --key-file "${work}/system.keyfile" \
+        "${system_dev}" || die "SYSTEM luksFormat failed"
+    system_uuid="$(cryptsetup luksUUID "${system_dev}")"
+    if [ -n "${recovery_pass}" ]; then
+        printf '%s' "${recovery_pass}" > "${work}/recovery.key"
+        chmod 600 "${work}/recovery.key"
+        cryptsetup luksAddKey --pbkdf argon2id --pbkdf-memory 524288 \
+            --pbkdf-parallel 4 --iter-time 3000 \
+            --key-file "${work}/system.keyfile" "${system_dev}" \
+            "${work}/recovery.key" || die "recovery slot failed"
+    fi
+    if [ "${persist_mib}" -gt 0 ]; then
+        persist_dev="$(blkid -t PARTLABEL=MAROCK-PERSIST -o device 2>/dev/null || true)"
+        [ -n "${persist_dev}" ] || die "persistence partition not visible"
+        printf '%s' "${persist_pass}" > "${work}/persist.key"
+        chmod 600 "${work}/persist.key"
+        # shellcheck disable=SC2086
+        cryptsetup luksFormat ${LUKS_COMMON} --pbkdf argon2id \
+            --pbkdf-memory 524288 --pbkdf-parallel 4 --iter-time 3000 \
+            --label marock-persistence --key-file "${work}/persist.key" \
+            "${persist_dev}" || die "PERSISTENCE luksFormat failed"
+    fi
+
+    # --- populate BOOT + SYSTEM ----------------------------------------------
+    mkdir -p /run/marock-live /run/marock-boot /run/marock-system
+    mount -t vfat -o ro "${live_dev}" /run/marock-live || die "cannot mount installer live partition"
+    cryptsetup open --key-file "${work}/boot.key" "${boot_dev}" marock-boot \
+        || die "cannot open BOOT"
+    # BusyBox mke2fs in the initrd: ext2, 4K blocks (GRUB ext2 + kernel
+    # ext4 driver both read it; no journal/metadata_csum to confuse GRUB).
+    mke2fs -F -b 4096 -L MAROCKBOOT /dev/mapper/marock-boot \
+        || die "BOOT mkfs failed"
+    mount /dev/mapper/marock-boot /run/marock-boot || die "BOOT mount failed"
+    cp /run/marock-live/live/vmlinuz /run/marock-boot/vmlinuz || die "kernel copy failed"
+    cp /run/marock-live/live/initrd.img /run/marock-boot/initrd.img || die "initrd copy failed"
+    mkdir -p /run/marock-boot/grub
+    # Keyfile travels as an extra initrd cpio loaded by GRUB from inside the
+    # encrypted BOOT partition: single password typed once (at GRUB), never
+    # on the kernel cmdline.
+    mkdir -p "${work}/keycpio/marock"
+    cp "${work}/system.keyfile" "${work}/keycpio/marock/system.keyfile"
+    chmod 600 "${work}/keycpio/marock/system.keyfile"
+    (cd "${work}/keycpio" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
+        > /run/marock-boot/marock-key.cpio.gz || die "key cpio failed"
+    write_boot_grub_cfg "${system_uuid}" > /run/marock-boot/grub/grub.cfg
+    cp /run/marock-live/marock/security-policy.json /run/marock-boot/ 2>/dev/null || true
+    sync; umount /run/marock-boot; cryptsetup close marock-boot
+
+    cryptsetup open --key-file "${work}/system.keyfile" "${system_dev}" \
+        marock-system || die "cannot open SYSTEM"
+    mke2fs -F -b 4096 -L MAROCKSYS /dev/mapper/marock-system \
+        || die "SYSTEM mkfs failed"
+    mount /dev/mapper/marock-system /run/marock-system || die "SYSTEM mount failed"
+    mkdir -p /run/marock-system/live
+    say "Copying system image into encrypted SYSTEM (about 1.8 GiB)..."
+    cp /run/marock-live/live/filesystem.squashfs \
+        /run/marock-system/live/filesystem.squashfs || die "squashfs copy failed"
+    sync; umount /run/marock-system; cryptsetup close marock-system
+    umount /run/marock-live
+
+    # --- point ESP Secure entry at the new BOOT UUID --------------------------
+    esp_dev="$(blkid -L MAROCKESP 2>/dev/null || true)"
+    if [ -n "${esp_dev}" ]; then
+        mkdir -p /run/marock-esp
+        if mount -t vfat "${esp_dev}" /run/marock-esp 2>/dev/null; then
+            for cfg in /run/marock-esp/EFI/debian/grub/grub.cfg \
+                       /run/marock-esp/EFI/debian/grub.cfg; do
+                [ -f "${cfg}" ] && sed -i "s/MAROCK_BOOT_UUID/${boot_uuid}/g" "${cfg}"
+            done
+            printf 'boot_uuid=%s\nsystem_uuid=%s\n' "${boot_uuid}" "${system_uuid}" \
+                > /run/marock-esp/marock-provisioned.txt
+            sync; umount /run/marock-esp
+        fi
+    fi
+
+    shred -u "${work}"/*.key "${work}/system.keyfile" 2>/dev/null || true
+    boot_pass=""; recovery_pass=""; persist_pass=""
+    say ""
+    say "SETUP COMPLETE. Reboot and choose 'Marock Linux (Secure Mode)'."
+    say "GRUB will ask your boot password in a TTY prompt before the menu."
+    say "Normal Mode remains available as the default entry."
+    ask "Press Enter to power off: " _done
+    poweroff -f 2>/dev/null || halt -f
+}
+
+# Create BOOT/SYSTEM(/PERSIST) partitions with explicit start/end taken from
+# the largest free extent, so existing installer partitions are untouched.
+provision_partitions() {
+    _disk="$1"; _persist_mib="$2"
+    # The flashed image is ~2.8 GiB on a larger stick: GPT backup header
+    # sits at the image end and parted refuses partitions beyond it.
+    # Relocate backup GPT to the real end of disk first (fdisk expert e).
+    sgdisk -e "${_disk}" >/dev/null 2>&1 \
+        || printf 'x\ne\nr\nw\n' | fdisk "${_disk}" >/dev/null 2>&1 || true
+    partprobe "${_disk}" 2>/dev/null || true
+    sleep 1
+    # Largest free extent start/end (MiB) from parted machine output.
+    # shellcheck disable=SC2046 # two numbers, word splitting intended
+    set -- $(parted -m -s "${_disk}" unit MiB print free 2>/dev/null \
+        | awk -F: '$5 ~ /free/ {gsub(/MiB/,"",$2); gsub(/MiB/,"",$3); gsub(/MiB/,"",$4);
+                                 if ($4+0 > m) {m=$4+0; s=$2+0; e=$3+0}}
+                 END {print s, e}')
+    _start="$1"; _end="$2"
+    [ -n "${_start}" ] && [ "${_end}" -gt "${_start}" ] || return 1
+    _cur="${_start}"
+    parted -s "${_disk}" mkpart MAROCK-BOOT "${_cur}MiB" "$((_cur + BOOT_MIB))MiB" || return 1
+    _cur=$((_cur + BOOT_MIB))
+    parted -s "${_disk}" mkpart MAROCK-SYSTEM "${_cur}MiB" "$((_cur + SYSTEM_MIB))MiB" || return 1
+    _cur=$((_cur + SYSTEM_MIB))
+    if [ "${_persist_mib}" -gt 0 ]; then
+        parted -s "${_disk}" mkpart MAROCK-PERSIST "${_cur}MiB" "$((_cur + _persist_mib))MiB" || return 1
+    fi
+    return 0
+}
+
+write_boot_grub_cfg() {
+    _system_uuid="$1"
+    cat <<EOF
+# Marock menu INSIDE encrypted BOOT. Reached only after GRUB cryptodisk
+# unlock with the single boot password (TTY prompt before this menu).
+set timeout=10
+set default=0
+menuentry "Marock Linux (Secure Mode)" --class marock {
+    echo "Marock Secure Mode: unlocking SYSTEM with keyfile from encrypted BOOT..."
+    linux /vmlinuz boot=live config live-media=/dev/mapper/marock-system nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace lockdown=integrity marock.mode=secure marock.system_uuid=${_system_uuid} quiet
+    initrd /initrd.img /marock-key.cpio.gz
+}
+menuentry "Power off" { halt }
+EOF
+}
+
+main "$@"

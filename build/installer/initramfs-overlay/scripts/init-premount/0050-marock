@@ -1,0 +1,37 @@
+#!/bin/sh
+# Marock initramfs dispatcher (init-premount: before live-boot mounts the
+# system). marock.mode=setup  -> first-boot TTY wizard (provisions
+# encrypted BOOT+SYSTEM, then powers off). marock.mode=secure -> unlock
+# SYSTEM with keyfile from encrypted BOOT. Otherwise inert (Normal Mode
+# keeps upstream Tails behavior byte-for-byte).
+PREREQ=""
+prereqs() { echo "${PREREQ}"; }
+case "${1:-}" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+mode=""
+for param in $(cat /proc/cmdline 2>/dev/null); do
+    case "${param}" in
+        marock.mode=*) mode="${param#marock.mode=}" ;;
+    esac
+done
+
+case "${mode}" in
+    setup)
+        # Plymouth splash would hide the TTY wizard; drop to text console.
+        plymouth quit 2>/dev/null || true
+        exec /usr/bin/marock-wizard < /dev/console > /dev/console 2>&1
+        ;;
+    secure)
+        /usr/bin/marock-secure-unlock || {
+            echo "Marock Secure unlock failed; powering off." > /dev/console
+            sleep 10
+            poweroff -f 2>/dev/null || halt -f
+        }
+        ;;
+    *)
+        : # Normal Mode: do nothing
+        ;;
+esac
+exit 0

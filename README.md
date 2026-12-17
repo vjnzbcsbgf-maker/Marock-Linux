@@ -6,7 +6,13 @@ Marock Linux is an independent, extreme-privacy live operating system derived
 from **Tails 7.19** (stable, 2026-12-08), for x86_64/UEFI — target hardware:
 Lenovo IdeaPad L340-15API (Ryzen 7 3700U, Radeon Vega 10) and compatible PCs.
 
-> **Status: 0.1.0 experimental prototype.** Not production-ready. The
+> **Status: 0.2.0 experimental installer image** (0.1.0 ISO also built).
+> Flash `marock-linux-0.2.0-experimental-installer-amd64.img` with Rufus
+> (DD mode) or balenaEtcher to a 16+ GiB USB, boot UEFI, run
+> **Marock First-Boot Setup** once: the TTY wizard (before the OS) creates
+> your single boot password and provisions encrypted BOOT + SYSTEM LUKS2
+> partitions in the stick's free space. GRUB default entry is
+> **Marock Linux (Normal Mode)**, timeout 10 s. Not production-ready. The
 > independent final auditor's verdict for any release claim is **NO-GO** until
 > the gates in `audits/final-audit.md` pass with evidence. Read the honest
 > limits below before trusting this system with anything.
@@ -49,8 +55,18 @@ Lenovo IdeaPad L340-15API (Ryzen 7 3700U, Radeon Vega 10) and compatible PCs.
   learns it and has the USB can boot. Persistence keeps its own passphrase.
 - Compromised firmware/hardware and coercion are out of scope for any
   software; see `THREAT_MODEL.md`. No signature-antivirus theater.
-- Not yet proven on the physical Lenovo; compatibility matrix in
+- Physical Lenovo L340-15API: 0.1.0 ISO booted UEFI via Rufus ISO mode,
+  Marock entry reached Greeter, Wi-Fi + audio OK (2026-12-17). The 0.2.0
+  installer image + wizard provisioning are QEMU/OVMF-tested end to end
+  (2026-12-17: GRUB default Normal 10 s, TTY wizard provisioned LUKS2
+  BOOT+SYSTEM on a 16 GiB test disk, Secure Mode TTY password unlocked
+  BOOT, keyfile unlocked SYSTEM, live system reached systemd + Tor);
+  physical provisioning on the Lenovo is the next evidence gate. Matrix in
   `docs/compatibility-lenovo.md`.
+- 0.2.0 Secure Mode: GRUB cryptodisk unlocks BOOT (PBKDF2), keyfile cpio
+  from inside BOOT unlocks SYSTEM in initramfs. dm-verity + signed
+  manifest enforcement in the Secure boot path is not yet wired into the
+  installer image; do not treat 0.2.0 as the full armor design yet.
 
 ## Build
 

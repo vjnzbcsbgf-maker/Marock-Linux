@@ -1,0 +1,55 @@
+#!/bin/sh
+# Marock Secure Mode initramfs unlock: SYSTEM LUKS2 via the random keyfile
+# that GRUB loaded from inside the encrypted BOOT partition as an extra
+# initrd cpio (/marock/system.keyfile). Single password was typed once at
+# the GRUB cryptodisk TTY prompt; it never appears on the kernel cmdline.
+# Fail-closed: any failure powers off. No rescue shell, no Normal fallback.
+set -u
+umask 077
+
+say() { printf '%s\n' "$*" > /dev/console 2>/dev/null || printf '%s\n' "$*"; }
+die() {
+    say "MAROCK SECURE BOOT FAILED: $*"
+    say "Powering off in 10 seconds."
+    sleep 10
+    poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+    exit 1
+}
+
+for _m in dm-crypt aes xts sha512 ext4; do modprobe "${_m}" 2>/dev/null || true; done
+# dm-crypt/aes/xts are not in the Tails initrd; overlay bundles the
+# signed Debian modules from the verified squashfs.
+modprobe dm-mod 2>/dev/null || true
+_kver="$(uname -r)"
+for _mod in \
+"kernel/lib/crypto/gf128mul.ko" \
+"kernel/crypto/crypto_simd.ko" \
+"kernel/crypto/cryptd.ko" \
+"kernel/arch/x86/crypto/aesni-intel.ko" \
+"kernel/crypto/xts.ko" \
+"kernel/drivers/md/dm-crypt.ko"; do
+insmod "/usr/lib/modules/${_kver}/${_mod}" 2>>/run/marock-wizard.log || true
+done
+system_uuid=""
+for param in $(cat /proc/cmdline 2>/dev/null); do
+    case "${param}" in
+        marock.system_uuid=*) system_uuid="${param#marock.system_uuid=}" ;;
+    esac
+done
+[ -n "${system_uuid}" ] || die "marock.system_uuid missing on cmdline"
+[ -f /marock/system.keyfile ] || die "system keyfile not loaded from encrypted BOOT"
+
+_i=0
+system_dev=""
+while [ "${_i}" -lt 30 ]; do
+    system_dev="$(blkid -t UUID="${system_uuid}" -o device 2>/dev/null || true)"
+    [ -n "${system_dev}" ] && break
+    sleep 1; _i=$((_i + 1))
+done
+[ -n "${system_dev}" ] || die "SYSTEM partition ${system_uuid} not found"
+
+say "Marock Secure: unlocking SYSTEM partition..."
+cryptsetup open --key-file /marock/system.keyfile "${system_dev}" \
+    marock-system || die "SYSTEM unlock failed"
+shred -u /marock/system.keyfile 2>/dev/null || rm -f /marock/system.keyfile
+say "Marock Secure: SYSTEM unlocked at /dev/mapper/marock-system."

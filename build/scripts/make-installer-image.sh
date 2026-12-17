@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# Build the flashable Marock installer USB image (v0.2.0-experimental).
+#
+# GPT disk image, write with Rufus (DD mode) or balenaEtcher:
+#   p1 MAROCK-ESP   FAT32 256 MiB  upstream signed shim+GRUB (EFI tree from
+#                                  the verified Tails ISO), grub.cfg with
+#                                  default = Marock Normal, timeout 10 s
+#   p2 MAROCKLIVE   FAT32 ~2.4 GiB live/{vmlinuz,initrd.img,squashfs} +
+#                                  marock/ payload. initrd has the Marock
+#                                  overlay appended (TTY wizard + Secure
+#                                  unlock + cryptsetup).
+#   free space      first-boot wizard provisions encrypted BOOT+SYSTEM
+#                   LUKS2 there on the same stick (16+ GiB recommended).
+#
+# Deterministic: fixed GUIDs, SOURCE_DATE_EPOCH timestamps, sorted cpio.
+# Honesty: EXPERIMENTAL, not audited (Agent 30 NO-GO stands). Secure Boot
+# is NOT claimed: shim/GRUB are upstream-signed but grub.cfg is ours and
+# the Marock MOK is not enrolled; see boot/uefi/README.md.
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: make-installer-image.sh [--dry-run] [--force] [--input ISO]
+                               [--output IMG] [--version VER]
+
+  --input ISO    verified Tails ISO (default: .cache/tails-amd64-7.19.iso)
+  --output IMG   default: build/out/marock-linux-<ver>-installer-amd64.img
+  --version VER  default: 0.2.0-experimental
+EOF
+}
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=common.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/common.sh"
+
+INPUT="${MAROCK_CACHE_DIR}/${TAILS_ISO_FILENAME}"
+OUTPUT=""
+VERSION="0.2.0-experimental"
+FORCE=0
+parse_common_flags "$@"
+args=("${REMAINING_ARGS[@]}")
+i=0
+while [ "${i}" -lt "${#args[@]}" ]; do
+    case "${args[${i}]}" in
+        --force) FORCE=1 ;;
+        --input) i=$((i + 1)); INPUT="${args[${i}]:?--input needs a path}" ;;
+        --output) i=$((i + 1)); OUTPUT="${args[${i}]:?--output needs a path}" ;;
+        --version) i=$((i + 1)); VERSION="${args[${i}]:?--version needs a value}" ;;
+        *) die "unknown argument: ${args[${i}]} (see --help)" ;;
+    esac
+    i=$((i + 1))
+done
+[ -n "${OUTPUT}" ] || OUTPUT="${MAROCK_OUT_DIR}/marock-linux-${VERSION}-installer-amd64.img"
+
+ESP_MIB=256
+LIVE_MIB=2560
+TOTAL_MIB=$((ESP_MIB + LIVE_MIB + 8))
+
+require_cmd xorriso mformat mcopy mmd jq sha256sum python3 cpio gzip truncate dd
+
+if [ "${DRY_RUN}" = "1" ]; then
+    log "would verify input SHA-256 == ${TAILS_ISO_SHA256}: ${INPUT}"
+    log "would build initramfs overlay (wizard + secure-unlock + cryptsetup) and append to initrd"
+    log "would create GPT image ${OUTPUT} (${TOTAL_MIB} MiB: ESP ${ESP_MIB} + MAROCKLIVE ${LIVE_MIB})"
+    log "grub.cfg default=marock-normal timeout=10 (Mario requirement)"
+    exit 0
+fi
+
+[ -f "${INPUT}" ] || die "input ISO not found: ${INPUT} (run fetch-verify.sh first)"
+if [ -e "${OUTPUT}" ] && [ "${FORCE}" = "0" ]; then
+    die "output exists: ${OUTPUT} (use --force)"
+fi
+input_sha256="$(sha256_of "${INPUT}")"
+[ "${input_sha256}" = "${TAILS_ISO_SHA256}" ] \
+    || die "input SHA-256 ${input_sha256} != pinned ${TAILS_ISO_SHA256}; refusing unverified input"
+log "input verified: ${INPUT} sha256=${input_sha256}"
+
+mkdir -p "${MAROCK_OUT_DIR}"
+STAGING="${MAROCK_OUT_DIR}/.installer-staging"
+case "${STAGING}" in
+    "${MAROCK_OUT_DIR}"/.installer-staging) rm -rf -- "${STAGING}" ;;
+    *) die "refusing to clean unexpected staging path: ${STAGING}" ;;
+esac
+mkdir -p "${STAGING}"/{esp,live,overlay}
+trap 'rm -rf -- "${STAGING}"' EXIT
+
+# --- extract upstream EFI tree + live files ----------------------------------
+log "extracting EFI tree and live files from verified ISO"
+xorriso -osirrox on -indev "${INPUT}" \
+    -extract /EFI "${STAGING}/esp/EFI" \
+    -extract /live/vmlinuz "${STAGING}/live/vmlinuz" \
+    -extract /live/initrd.img "${STAGING}/live/initrd.img" \
+    -extract /live/filesystem.squashfs "${STAGING}/live/filesystem.squashfs" \
+    >/dev/null 2>&1 || die "xorriso extraction failed"
+chmod -R u+w "${STAGING}"
+
+# --- initramfs overlay: wizard + secure-unlock + cryptsetup -------------------
+log "building initramfs overlay"
+cp -R "${MAROCK_BUILD_DIR}/installer/initramfs-overlay/." "${STAGING}/overlay/"
+mkdir -p "${STAGING}/overlay/usr/sbin" "${STAGING}/overlay/usr/lib/x86_64-linux-gnu"
+CRYPTSETUP_BIN="$(command -v cryptsetup || true)"
+[ -n "${CRYPTSETUP_BIN}" ] || die "cryptsetup not found on build host (apt install cryptsetup-bin)"
+cp "${CRYPTSETUP_BIN}" "${STAGING}/overlay/usr/sbin/cryptsetup"
+# Bundle ONLY libs missing from Tails 7.19 initrd (libcryptsetup,
+# libargon2, libjson-c). Full ldd closure overwrites initrd Debian libc
+# with build-host libc and panics init (GLIBC_PRIVATE, QEMU-verified).
+for libname in libcryptsetup.so.12 libargon2.so.1 libjson-c.so.5; do
+    libpath="$(ldd "${CRYPTSETUP_BIN}" | awk -v n="${libname}" '$1 == n {print $3}')"
+    [ -n "${libpath}" ] && [ -f "${libpath}" ] \
+        || die "required cryptsetup library ${libname} not found on build host"
+    cp -L "${libpath}" "${STAGING}/overlay/usr/lib/x86_64-linux-gnu/${libname}"
+done
+# Tails initrd ships dm-mod but NOT dm-crypt/aes/xts (no cryptsetup
+# upstream; QEMU-verified "unknown target type"). Extract the signed
+# Debian modules from the verified squashfs into the overlay; wizard
+# and secure-unlock insmod them in dependency order.
+command -v unsquashfs >/dev/null || die "unsquashfs not found (apt install squashfs-tools)"
+KVER="$(unsquashfs -ll "${STAGING}/live/filesystem.squashfs" 2>/dev/null \
+    | sed -n 's|.*usr/lib/modules/\([^/]*\)/kernel/drivers/md/dm-crypt\.ko\.xz.*|\1|p' | head -1)"
+[ -n "${KVER}" ] || die "dm-crypt module not found in squashfs"
+mkdir -p "${STAGING}/modroot"
+for mod in \
+    "kernel/lib/crypto/gf128mul.ko.xz" \
+    "kernel/crypto/crypto_simd.ko.xz" \
+    "kernel/crypto/cryptd.ko.xz" \
+    "kernel/arch/x86/crypto/aesni-intel.ko.xz" \
+    "kernel/crypto/xts.ko.xz" \
+    "kernel/drivers/md/dm-crypt.ko.xz"; do
+    unsquashfs -d "${STAGING}/modroot" -f "${STAGING}/live/filesystem.squashfs" \
+        "usr/lib/modules/${KVER}/${mod}" >/dev/null 2>&1 \
+        || die "failed to extract module ${mod}"
+    [ -f "${STAGING}/modroot/usr/lib/modules/${KVER}/${mod}" ] \
+        || die "module ${mod} missing after extraction"
+done
+mkdir -p "${STAGING}/overlay/usr/lib/modules/${KVER}"
+cp -R "${STAGING}/modroot/usr/lib/modules/${KVER}/kernel" \
+    "${STAGING}/overlay/usr/lib/modules/${KVER}/"
+# BusyBox insmod cannot decompress .ko.xz (QEMU: Invalid ELF header).
+# Decompress to .ko; the Debian module signature survives inside.
+command -v xz >/dev/null || die "xz not found (apt install xz-utils)"
+find "${STAGING}/overlay/usr/lib/modules" -name '*.ko.xz' -exec xz -d {} +
+log "dm-crypt modules bundled for kernel ${KVER}"
+chmod 755 "${STAGING}/overlay/usr/bin/marock-wizard" \
+          "${STAGING}/overlay/usr/bin/marock-secure-unlock" \
+          "${STAGING}/overlay/scripts/init-premount/0050-marock" \
+          "${STAGING}/overlay/usr/sbin/cryptsetup"
+find "${STAGING}/overlay" -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
+(cd "${STAGING}/overlay" && find . | LC_ALL=C sort \
+    | cpio -o -H newc --owner 0:0 --reproducible 2>/dev/null \
+    | gzip -9 -n) > "${STAGING}/overlay.cpio.gz"
+cat "${STAGING}/live/initrd.img" "${STAGING}/overlay.cpio.gz" \
+    > "${STAGING}/live/initrd-marock.img"
+mv "${STAGING}/live/initrd-marock.img" "${STAGING}/live/initrd.img"
+log "overlay appended to initrd ($(stat -c %s "${STAGING}/overlay.cpio.gz") bytes)"
+
+# --- grub.cfg: default Marock Normal, timeout 10 ------------------------------
+# Clone upstream kernel parameters from the ISO's own grub.cfg so Normal
+# Mode preserves upstream behavior exactly.
+xorriso -osirrox on -indev "${INPUT}" \
+    -extract /EFI/debian/grub/grub.cfg "${STAGING}/upstream-grub.cfg" \
+    >/dev/null 2>&1
+chmod u+w "${STAGING}/upstream-grub.cfg"
+KERNEL_PARAMS="$(awk '/^[[:space:]]*linux[[:space:]]/ {sub(/^[[:space:]]*linux[[:space:]]+\/live\/vmlinuz[[:space:]]*/,""); print; exit}' \
+    "${STAGING}/upstream-grub.cfg")"
+[ -n "${KERNEL_PARAMS}" ] || die "could not clone kernel params from upstream grub.cfg"
+# FSUUID is computed at boot by upstream config; keep the variable form.
+KERNEL_PARAMS="${KERNEL_PARAMS//\$\{rootuuid\}/\$\{rootuuid\}}"
+
+write_grub_cfg() {
+    cat <<EOF
+# Marock Linux ${VERSION} installer — ESP grub.cfg.
+# Default entry is Marock Normal (Mario requirement); timeout 10 s leaves
+# time to choose Secure Mode or First-Boot Setup. Secure entry works only
+# after the wizard has provisioned encrypted BOOT (UUID placeholder is
+# replaced by the wizard). Secure Boot NOT claimed (MOK not enrolled).
+insmod part_gpt
+insmod fat
+insmod ext2
+insmod cryptodisk
+insmod luks2
+insmod gcry_rijndael
+insmod gcry_sha512
+insmod gcry_sha256
+loadfont unicode
+set timeout=10
+set timeout_style=menu
+set default="marock-normal"
+
+menuentry "Marock Linux (Normal Mode)" --id marock-normal --class marock {
+    echo "Marock Normal Mode: upstream Tails behavior preserved."
+    search --no-floppy --label MAROCKLIVE --set=root
+    probe --set rootuuid --fs-uuid (\$root)
+    linux /live/vmlinuz ${KERNEL_PARAMS} marock.mode=normal
+    initrd /live/initrd.img
+}
+menuentry "Marock Linux (Secure Mode)" --id marock-secure --class marock {
+    echo "Marock Secure Mode: TTY password prompt unlocks encrypted BOOT."
+    echo "If setup has not run yet, choose First-Boot Setup instead."
+    if cryptomount -u MAROCK_BOOT_UUID; then
+        set root=(crypto0)
+        configfile /grub/grub.cfg
+    fi
+    echo "Encrypted BOOT unlock failed or not provisioned yet."
+    echo "Returning to menu in 5 seconds..."
+    sleep 5
+}
+menuentry "Marock First-Boot Setup (TTY wizard - creates boot password)" --id marock-setup --class marock {
+    echo "First-boot setup: TTY wizard before the OS provisions"
+    echo "encrypted BOOT + SYSTEM in the free space of this USB."
+    search --no-floppy --label MAROCKLIVE --set=root
+    probe --set rootuuid --fs-uuid (\$root)
+    linux /live/vmlinuz ${KERNEL_PARAMS} marock.mode=setup
+    initrd /live/initrd.img
+}
+menuentry "Power off" --id marock-off {
+    halt
+}
+EOF
+}
+mkdir -p "${STAGING}/esp/EFI/debian/grub"
+write_grub_cfg > "${STAGING}/esp/EFI/debian/grub/grub.cfg"
+cp "${STAGING}/esp/EFI/debian/grub/grub.cfg" "${STAGING}/esp/EFI/debian/grub.cfg"
+grep -q 'set default="marock-normal"' "${STAGING}/esp/EFI/debian/grub/grub.cfg" \
+    || die "grub.cfg default is not marock-normal"
+log "grub.cfg written: default=marock-normal timeout=10"
+
+# --- marock payload on live partition -----------------------------------------
+mkdir -p "${STAGING}/payload/marock"
+cp "${MAROCK_BUILD_DIR}/installer/security-policy.json" \
+   "${STAGING}/payload/marock/security-policy.json"
+cat > "${STAGING}/payload/marock/README.marock" <<EOF
+MAROCK LINUX ${VERSION} installer USB (EXPERIMENTAL, not audited)
+==================================================================
+Flash with Rufus (DD mode) or balenaEtcher to a 16+ GiB USB stick.
+Boot UEFI, choose "Marock First-Boot Setup" once: the TTY wizard runs
+before the OS, creates your single boot password, and provisions
+encrypted BOOT + SYSTEM LUKS2 partitions in the free space of the stick.
+After that, "Marock Linux (Secure Mode)" asks the password in a TTY
+prompt (GRUB cryptodisk) before the menu. Default entry is Normal Mode
+(upstream Tails behavior). Secure Boot is NOT claimed until the Marock
+MOK key is enrolled. Base: Tails ${TAILS_VERSION} sha256=${TAILS_ISO_SHA256}
+EOF
+jq -n -S --arg version "${VERSION}" --arg tails "${TAILS_VERSION}" \
+    --arg source_sha256 "${input_sha256}" \
+    --argjson epoch "${SOURCE_DATE_EPOCH}" \
+    '{marock_version:$version, channel:"experimental", base:{product:"Tails",
+      version:$tails, source_sha256:$source_sha256}, source_date_epoch:$epoch,
+      grub_default:"marock-normal", grub_timeout_seconds:10,
+      secure_boot:"not claimed: MOK not enrolled; see boot/uefi/README.md",
+      layout:"p1 ESP FAT32, p2 MAROCKLIVE FAT32, free space for wizard-provisioned LUKS2 BOOT+SYSTEM"}' \
+    > "${STAGING}/payload/marock/manifest.json"
+find "${STAGING}/esp" "${STAGING}/live" "${STAGING}/payload" \
+    -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
+
+# --- FAT partition images via mtools -------------------------------------------
+log "building ESP FAT32 image (${ESP_MIB} MiB)"
+truncate -s "${ESP_MIB}M" "${STAGING}/esp.img"
+mformat -i "${STAGING}/esp.img" -F -v MAROCKESP -N 4d41524f ::
+mcopy -i "${STAGING}/esp.img" -s "${STAGING}/esp/EFI" ::/
+log "building MAROCKLIVE FAT32 image (${LIVE_MIB} MiB)"
+truncate -s "${LIVE_MIB}M" "${STAGING}/live.img"
+mformat -i "${STAGING}/live.img" -F -v MAROCKLIVE -N 4d41524c ::
+mmd -i "${STAGING}/live.img" ::live
+mcopy -i "${STAGING}/live.img" "${STAGING}/live/vmlinuz" ::live/
+mcopy -i "${STAGING}/live.img" "${STAGING}/live/initrd.img" ::live/
+mcopy -i "${STAGING}/live.img" "${STAGING}/live/filesystem.squashfs" ::live/
+mcopy -i "${STAGING}/live.img" -s "${STAGING}/payload/marock" ::/
+
+# --- GPT assembly (fixed GUIDs for determinism) --------------------------------
+ESP_GUID="C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+LINUX_FS_GUID="0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+spec_json="$(jq -n \
+    --arg esp_guid "${ESP_GUID}" --arg fs_guid "${LINUX_FS_GUID}" \
+    --argjson esp "${ESP_MIB}" --argjson live "${LIVE_MIB}" \
+    '{disk_guid:"4d61726f-636b-4000-8000-000000000200",
+      partitions:[
+        {name:"MAROCK-ESP", type_guid:$esp_guid, size_mib:$esp,
+         unique_guid:"4d61726f-636b-4000-8000-000000000201"},
+        {name:"MAROCK-LIVE", type_guid:$fs_guid, size_mib:$live,
+         unique_guid:"4d61726f-636b-4000-8000-000000000202"}]}')"
+truncate -s "${TOTAL_MIB}M" "${OUTPUT}.tmp"
+layout_json="$(printf '%s' "${spec_json}" \
+    | python3 "${MAROCK_BUILD_DIR}/installer/make-gpt.py" "${OUTPUT}.tmp")"
+for idx in 0 1; do
+    offset_mib="$(printf '%s' "${layout_json}" \
+        | jq -r ".partitions[${idx}].offset_bytes / 1048576")"
+    part_img="${STAGING}/esp.img"; [ "${idx}" = "1" ] && part_img="${STAGING}/live.img"
+    dd if="${part_img}" of="${OUTPUT}.tmp" bs=1M seek="${offset_mib}" \
+        conv=notrunc status=none
+done
+mv -- "${OUTPUT}.tmp" "${OUTPUT}"
+
+output_sha256="$(sha256_of "${OUTPUT}")"
+printf '%s  %s\n' "${output_sha256}" "$(basename -- "${OUTPUT}")" > "${OUTPUT}.sha256"
+jq -n -S --arg output "$(basename -- "${OUTPUT}")" \
+    --arg output_sha256 "${output_sha256}" \
+    --argjson output_size "$(stat -c %s -- "${OUTPUT}")" \
+    --arg source_sha256 "${input_sha256}" \
+    --arg version "${VERSION}" \
+    --argjson epoch "${SOURCE_DATE_EPOCH}" \
+    '{output:$output, output_sha256:$output_sha256, output_size:$output_size,
+      marock_version:$version, source_sha256:$source_sha256,
+      source_date_epoch:$epoch, grub_default:"marock-normal"}' \
+    > "${OUTPUT}.build.json"
+log "built ${OUTPUT}"
+log "sha256=${output_sha256} size=$(stat -c %s -- "${OUTPUT}")"
