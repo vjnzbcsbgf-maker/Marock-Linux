@@ -1,0 +1,417 @@
+# Marock Linux CI v3 — fast, cached, fail-closed.
+# Mario: paste this as .github/workflows/build-marock.yml (the Muse
+# GitHub App cannot create/edit workflow files, 403).
+#
+# v3 vs v2 (run 19 post-mortem):
+#   * Tails ISO cached between runs (actions/cache, exact content key,
+#     only the ISO file, no restore-keys). Saved immediately after
+#     fetch+verify, so a later build failure cannot lose it. Fetch still
+#     re-verifies IDF + SHA-256 + OpenPGP on every run, cache hit or not.
+#   * Per-step timeouts; a stalled mirror aborts in fetch-verify.sh and
+#     retries another mirror instead of eating 1h16m (run 19).
+#   * No "stable" channel until the auditor NO-GO gates pass; offering
+#     it only failed late and overclaimed in release notes.
+#   * Unit tests run directly (no pytest||unittest masking), checksums
+#     are an explicit file list, self-verified, release notes included.
+#   * Failure diagnostics artifact (logs only, never images).
+#   * Least-privilege permissions, hardened checkout, safe artifact
+#     names (no raw ref_name), concurrency cancels only superseded
+#     push-to-main builds.
+name: Build Marock Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel (stable is not offered until auditor gates pass)"
+        required: true
+        default: "experimental"
+        type: choice
+        options:
+          - experimental
+          - testing
+      publish_release:
+        description: "Publish a GitHub prerelease from this run"
+        required: true
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths:
+      - ".github/workflows/build-marock.yml"
+      - "build/**"
+      - "tests/**"
+      - "apps/**"
+      - "boot/**"
+      - "encryption/**"
+      - "firewall/**"
+      - "initramfs/**"
+      - "rootfs/**"
+      - "persistence/**"
+      - "kernel/**"
+
+permissions: {}
+
+concurrency:
+  group: marock-build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  test-and-build:
+    name: Test + build (Debian Trixie)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.pins.outputs.version }}
+      channel: ${{ steps.pins.outputs.channel }}
+    steps:
+      - name: Install build tools
+        timeout-minutes: 10
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git gnupg jq python3 shellcheck \
+            xorriso squashfs-tools cryptsetup-bin xz-utils \
+            nftables mtools openssl zstd binutils sbsigntool systemd-boot-efi
+
+      - name: Check out Marock Linux
+        timeout-minutes: 5
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          fetch-tags: false
+          lfs: false
+          submodules: false
+          persist-credentials: false
+
+      - name: Restore executable bits (snapshot upload drops file modes)
+        timeout-minutes: 5
+        run: |
+          set -eu
+          find . \( -path ./.git -o -path ./.cache -o -path ./build/out \) -prune \
+            -o -type f -name '*.sh' -exec chmod 755 {} +
+          # Extensionless executables: explicit allowlist, fail-closed
+          # (a renamed dir leaves the glob unexpanded and chmod errors).
+          chmod 755 \
+            apps/rootfs/usr/local/bin/marock-* \
+            apps/rootfs/usr/local/sbin/marock-* \
+            build/installer/initramfs-overlay/usr/bin/marock-* \
+            build/installer/initramfs-overlay/scripts/init-premount/[0-9]* \
+            build/installer/initramfs-overlay/scripts/init-bottom/[0-9]* \
+            initramfs/hooks/marock \
+            initramfs/scripts/marock \
+            initramfs/scripts/init-top/marock-lockdown
+          for f in tests/qemu-smoke.sh build/fetch-tails.sh \
+                   build/verify-tails.sh build/remaster.sh \
+                   apps/rootfs/usr/local/bin/marock-control \
+                   apps/rootfs/usr/local/sbin/marock-agentd \
+                   build/installer/initramfs-overlay/usr/bin/marock-wizard \
+                   build/installer/initramfs-overlay/scripts/init-bottom/0060-marock-apps \
+                   initramfs/hooks/marock; do
+            test -x "$f" || { echo "::error::not executable: $f"; exit 1; }
+          done
+
+      - name: Load build pins from build/config.env
+        id: pins
+        timeout-minutes: 5
+        run: |
+          set -eu
+          unset SOURCE_DATE_EPOCH
+          . ./build/config.env
+          channel="${{ inputs.channel || 'experimental' }}"
+          case "$channel" in
+            experimental|testing) ;;
+            *) echo "::error::channel must be experimental or testing (stable gated by auditor NO-GO)"; exit 1 ;;
+          esac
+          # Validate every pin before it reaches $GITHUB_ENV / cache key.
+          printf '%s' "$TAILS_VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+          printf '%s' "$TAILS_ARCH" | grep -Eq '^[a-z0-9]+$'
+          printf '%s' "$TAILS_ISO_FILENAME" | grep -Eq '^tails-[a-z0-9]+-[0-9.]+\.iso$'
+          printf '%s' "$TAILS_ISO_SHA256" | grep -Eq '^[0-9a-f]{64}$'
+          printf '%s' "$TAILS_ISO_SIZE" | grep -Eq '^[0-9]+$'
+          printf '%s' "$MAROCK_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+)?$'
+          printf '%s' "$SOURCE_DATE_EPOCH" | grep -Eq '^[0-9]+$'
+          case "$MAROCK_VERSION" in
+            *-"$channel") iso_name="marock-linux-${MAROCK_VERSION}-amd64.iso" ;;
+            *) iso_name="marock-linux-${MAROCK_VERSION}-${channel}-amd64.iso" ;;
+          esac
+          {
+            echo "TAILS_VERSION=$TAILS_VERSION"
+            echo "TAILS_ARCH=$TAILS_ARCH"
+            echo "TAILS_ISO_FILENAME=$TAILS_ISO_FILENAME"
+            echo "TAILS_ISO_SHA256=$TAILS_ISO_SHA256"
+            echo "MAROCK_VERSION=$MAROCK_VERSION"
+            echo "MAROCK_CHANNEL=$channel"
+            echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
+            echo "MAROCK_ISO_NAME=$iso_name"
+            echo "MAROCK_IMG_NAME=marock-linux-${MAROCK_VERSION}-installer-amd64.img"
+            echo "MAROCK_SBOM_NAME=marock-linux-${MAROCK_VERSION}.spdx.json"
+          } >> "$GITHUB_ENV"
+          echo "version=$MAROCK_VERSION" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Pinned Tails $TAILS_VERSION ($TAILS_ISO_FILENAME), Marock $MAROCK_VERSION, channel $channel"
+
+      - name: Shellcheck + dry-run harness
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          {
+            python3 tests/harness/marock_test.py shellcheck
+            python3 tests/harness/marock_test.py dry-run
+          } 2>&1 | tee ci-logs/harness.log
+
+      - name: Unit tests (crypto, firewall, anti-chupon, red-team, apps, SBOM, CI contracts)
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          {
+            encryption/authenticated-boot/tests/run-tests.sh
+            boot/uefi/tests/run-tests.sh
+            python3 -m unittest discover -s firewall/anti-chupon/tests -v
+            python3 tests/red-team/redteam.py
+            python3 tests/test-grub-default.py
+            python3 tests/test-apps-integration.py
+            python3 tests/test-sbom.py
+            python3 tests/test-ci-contracts.py
+            python3 -m unittest discover -s tests/installer -v
+          } 2>&1 | tee ci-logs/unit.log
+
+      - name: Restore Tails ISO from cache
+        id: tails-cache
+        timeout-minutes: 10
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/${{ env.TAILS_ISO_FILENAME }}
+          key: tails-iso-v1-${{ env.TAILS_ARCH }}-${{ env.TAILS_VERSION }}-${{ env.TAILS_ISO_SHA256 }}
+
+      - name: Fetch and verify official Tails ISO
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          mkdir -p .cache build/out ci-logs
+          if [ "${{ steps.tails-cache.outputs.cache-hit }}" = "true" ]; then
+            echo "Tails ISO cache hit; fetch-verify will skip the download and still verify IDF + SHA-256 + OpenPGP."
+          else
+            echo "Tails ISO cache miss; downloading once, then saving to cache."
+          fi
+          # fetch-tails already verifies IDF + SHA-256 + OpenPGP once,
+          # completely; re-running verify-tails here would only hash
+          # the 1.9 GB ISO twice more for zero extra assurance.
+          build/fetch-tails.sh --version "$TAILS_VERSION" --out .cache/ \
+            2>&1 | tee ci-logs/fetch.log
+
+      - name: Save Tails ISO to cache
+        if: steps.tails-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/${{ env.TAILS_ISO_FILENAME }}
+          key: tails-iso-v1-${{ env.TAILS_ARCH }}-${{ env.TAILS_VERSION }}-${{ env.TAILS_ISO_SHA256 }}
+
+      - name: Remaster Marock ISO
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          build/remaster.sh \
+            --tails-iso ".cache/${TAILS_ISO_FILENAME}" \
+            --channel "$MAROCK_CHANNEL" \
+            --out build/out/ 2>&1 | tee ci-logs/remaster.log
+          test -s "build/out/${MAROCK_ISO_NAME}"
+
+      - name: Build installer USB image (UEFI, self-provisioning)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          build/scripts/make-installer-image.sh \
+            --input ".cache/${TAILS_ISO_FILENAME}" --force \
+            2>&1 | tee ci-logs/installer.log
+          test -s "build/out/${MAROCK_IMG_NAME}"
+
+      - name: Generate SPDX SBOM
+        timeout-minutes: 3
+        run: |
+          set -eu
+          python3 build/scripts/make-sbom.py --strict \
+            --out "build/out/${MAROCK_SBOM_NAME}"
+          jq -e --arg sha "$TAILS_ISO_SHA256" '
+            .spdxVersion == "SPDX-2.3"
+            and (.packages | length >= 10)
+            and (.files | length > 50)
+            and ([.packages[] | select(.name == "tails")
+                  | .checksums[0].checksumValue] == [$sha])
+          ' "build/out/${MAROCK_SBOM_NAME}" >/dev/null
+          echo "SBOM packages: $(jq '.packages | length' "build/out/${MAROCK_SBOM_NAME}")"
+
+      - name: Release notes + checksums (explicit list, self-verified)
+        timeout-minutes: 5
+        run: |
+          set -eu
+          cd build/out
+          {
+            echo "# Marock Linux ${MAROCK_VERSION} — ${MAROCK_CHANNEL}"
+            echo
+            echo "Base: signature-verified Tails ${TAILS_VERSION} (pinned in build/config.env, OpenPGP + SHA-256 verified in CI)."
+            echo "Commit: ${GITHUB_SHA}"
+            echo
+            echo "## Artifacts"
+            echo "- Installer USB image (.img): flash Rufus DD / balenaEtcher to 16+ GiB stick; First-Boot Setup TTY wizard provisions encrypted BOOT+SYSTEM LUKS2; default GRUB entry Marock Normal, 10 s."
+            echo "- ISO: live/transport medium (Normal Mode = upstream Tails + Marock apps/wallpaper)."
+            echo "- SPDX SBOM + SHA256SUMS: verify before flashing: sha256sum -c SHA256SUMS"
+            echo
+            echo "## NOT stable"
+            echo "Experimental/testing build. NOT audited as stable, Secure Boot NOT claimed (MOK not enrolled), dm-verity/signed manifest not yet enforced in Secure path. See THREAT_MODEL.md and audits/final-audit.md."
+          } > RELEASE_NOTES.md
+          files="${MAROCK_ISO_NAME} ${MAROCK_ISO_NAME}.sha256 ${MAROCK_ISO_NAME}.build.json ${MAROCK_IMG_NAME} ${MAROCK_IMG_NAME}.sha256 ${MAROCK_IMG_NAME}.build.json ${MAROCK_SBOM_NAME} RELEASE_NOTES.md"
+          for f in $files; do
+            test -s "$f" || { echo "::error::missing or empty artifact: $f"; exit 1; }
+          done
+          # Fail on unexpected extras (xorriso.log is a known diagnostic).
+          for f in *; do
+            case " $files SHA256SUMS xorriso.log " in
+              *" $f "*) ;;
+              *) echo "::error::unexpected file in build/out: $f"; exit 1 ;;
+            esac
+          done
+          printf '%s\n' $files | LC_ALL=C sort | tr '\n' '\0' \
+            | xargs -0 sha256sum > SHA256SUMS.tmp
+          mv SHA256SUMS.tmp SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+          ls -lh
+
+      - name: Upload ISO (30 days)
+        timeout-minutes: 15
+        uses: actions/upload-artifact@v4
+        with:
+          name: marock-linux-${{ github.run_number }}-${{ env.MAROCK_CHANNEL }}-iso
+          path: build/out/${{ env.MAROCK_ISO_NAME }}
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload installer image (30 days)
+        timeout-minutes: 15
+        uses: actions/upload-artifact@v4
+        with:
+          name: marock-linux-${{ github.run_number }}-${{ env.MAROCK_CHANNEL }}-img
+          path: build/out/${{ env.MAROCK_IMG_NAME }}
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 1
+
+      - name: Upload metadata, SBOM, checksums, notes (90 days)
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: marock-linux-${{ github.run_number }}-${{ env.MAROCK_CHANNEL }}-metadata
+          path: |
+            build/out/SHA256SUMS
+            build/out/RELEASE_NOTES.md
+            build/out/${{ env.MAROCK_SBOM_NAME }}
+            build/out/${{ env.MAROCK_ISO_NAME }}.sha256
+            build/out/${{ env.MAROCK_ISO_NAME }}.build.json
+            build/out/${{ env.MAROCK_IMG_NAME }}.sha256
+            build/out/${{ env.MAROCK_IMG_NAME }}.build.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Collect failure diagnostics (logs only)
+        if: failure()
+        timeout-minutes: 3
+        run: |
+          mkdir -p ci-diagnostics
+          for f in ci-logs/*.log build/out/xorriso.log .cache/gpg-verify.log; do
+            if [ -f "$f" ]; then
+              tail -c 200000 "$f" > "ci-diagnostics/$(basename "$f")"
+            fi
+          done
+          {
+            echo "run=${GITHUB_RUN_ID} sha=${GITHUB_SHA} ref=${GITHUB_REF}"
+            echo "tails=${TAILS_VERSION:-?} marock=${MAROCK_VERSION:-?} channel=${MAROCK_CHANNEL:-?}"
+            df -h . || true
+            ls -lh build/out .cache 2>/dev/null || true
+            xorriso --version 2>/dev/null | head -2 || true
+            python3 --version || true
+          } > ci-diagnostics/summary.txt
+          ls -lh ci-diagnostics
+
+      - name: Upload failure diagnostics
+        if: failure()
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: marock-linux-${{ github.run_number }}-diagnostics
+          path: ci-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    name: Publish prerelease (manual only)
+    needs: [test-and-build]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        timeout-minutes: 15
+        uses: actions/download-artifact@v4
+        with:
+          pattern: marock-linux-${{ github.run_number }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify checksums and prepare release assets
+        timeout-minutes: 10
+        run: |
+          set -eu
+          ls -lh dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          # GitHub release assets are capped at 2 GiB per file; the
+          # installer .img exceeds it, so compress oversized assets
+          # with zstd (decompress, then verify against SHA256SUMS).
+          for f in dist/*.iso dist/*.img; do
+            size="$(stat -c %s "$f")"
+            if [ "$size" -ge 2147483648 ]; then
+              echo "Compressing oversized release asset: $f ($size bytes)"
+              zstd -T0 -1 --rm "$f"
+            fi
+          done
+          (cd dist && sha256sum -- * > RELEASE_ASSETS.sha256)
+          ls -lh dist
+
+      - name: Create or update prerelease
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.test-and-build.outputs.channel }}
+          VERSION: ${{ needs.test-and-build.outputs.version }}
+        run: |
+          set -eu
+          case "$VERSION" in
+            *-"$CHANNEL") tag="v${VERSION}" ;;
+            *) tag="v${VERSION}-${CHANNEL}" ;;
+          esac
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
+              --prerelease --notes-file dist/RELEASE_NOTES.md
+            gh release upload "$tag" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" dist/* --prerelease \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Marock Linux ${VERSION} (${CHANNEL})" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

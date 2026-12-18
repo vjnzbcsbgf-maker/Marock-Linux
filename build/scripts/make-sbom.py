@@ -94,7 +94,7 @@ def spdx_id(prefix, name):
     return "SPDXRef-" + prefix + "-" + re.sub(r"[^A-Za-z0-9.-]", "-", name)
 
 
-def build_sbom(root):
+def build_sbom(root, strict=False):
     pins, comments = parse_config_env(
         os.path.join(root, "build", "config.env"))
     epoch = int(re.sub(r"\D", "", pins.get("SOURCE_DATE_EPOCH", "0"))
@@ -105,8 +105,21 @@ def build_sbom(root):
         epoch = int(m.group(1))
     created = datetime.datetime.fromtimestamp(
         epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    marock_version = pins.get("MAROCK_VERSION", "NOASSERTION")
-    tails_version = pins.get("TAILS_VERSION", "NOASSERTION")
+    # Fail closed on missing/malformed pins: an SBOM that silently
+    # drops the pinned base is worse than no SBOM.
+    for pin in ("MAROCK_VERSION", "TAILS_VERSION", "TAILS_ISO_FILENAME",
+                "TAILS_ISO_SHA256", "TAILS_ISO_SIZE",
+                "TAILS_SIGNING_KEY_FPR", "TAILS_IDF_URL"):
+        if not pins.get(pin):
+            raise ValueError("missing pin %s in build/config.env" % pin)
+    if not re.fullmatch(r"[0-9a-f]{64}", pins["TAILS_ISO_SHA256"]):
+        raise ValueError("TAILS_ISO_SHA256 is not a SHA-256 hex digest")
+    if not pins["TAILS_ISO_SIZE"].isdigit():
+        raise ValueError("TAILS_ISO_SIZE is not numeric")
+    if not re.fullmatch(r"[0-9A-F]{40}", pins["TAILS_SIGNING_KEY_FPR"]):
+        raise ValueError("TAILS_SIGNING_KEY_FPR is not a 40-hex fingerprint")
+    marock_version = pins["MAROCK_VERSION"]
+    tails_version = pins["TAILS_VERSION"]
 
     packages = []
     files = []
@@ -125,6 +138,9 @@ def build_sbom(root):
     for rel, pkg_name in groups:
         entries = scan_tree(root, rel)
         if not entries:
+            if strict:
+                raise ValueError(
+                    "SBOM group %s (%s) is missing or empty" % (pkg_name, rel))
             continue
         pkg_id = spdx_id("Package", pkg_name)
         file_ids = []
@@ -236,8 +252,14 @@ def main(argv=None):
     ap.add_argument("--root", default=os.path.abspath(
         os.path.join(os.path.dirname(__file__), "..", "..")))
     ap.add_argument("--out", default="-", help="output file or - (stdout)")
+    ap.add_argument("--strict", action="store_true",
+                    help="fail if any component group is missing/empty")
     args = ap.parse_args(argv)
-    sbom = build_sbom(os.path.abspath(args.root))
+    try:
+        sbom = build_sbom(os.path.abspath(args.root), strict=args.strict)
+    except (OSError, ValueError) as exc:
+        print("make-sbom: error: %s" % exc, file=sys.stderr)
+        return 1
     text = json.dumps(sbom, indent=2, sort_keys=True) + "\n"
     if args.out == "-":
         sys.stdout.write(text)

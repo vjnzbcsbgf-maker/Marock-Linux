@@ -231,9 +231,13 @@ def analyse_ppm(path):
     # exactly 2 colours (verified), at 1024x640 gfxterm antialiases.
     menu_like = (width >= 800 and 0.008 <= nonbg_frac <= 0.09
                  and col_frac < 0.05 and len(colours) >= 2)
-    # Dense grayscale text (wizard TTY, cryptodisk prompt, BOOT menu).
+    # Dense grayscale text (wizard TTY, BOOT menu).
     text_like = (width >= 800 and nonbg_frac >= 0.008
                  and col_frac < 0.05 and len(colours) >= 2)
+    # Sparse prompt screen (GRUB cryptodisk: 3 lines, nonbg ~0.0056
+    # verified). BdsDxe text sits at ~0.0026, below this band.
+    prompt_like = (width >= 800 and 0.004 <= nonbg_frac <= 0.02
+                   and col_frac < 0.05 and len(colours) >= 2)
     return {
         "width": width, "height": height,
         "colours_sampled": len(colours),
@@ -243,6 +247,7 @@ def analyse_ppm(path):
         "placeholder": int(placeholder),
         "menu_like": int(menu_like),
         "text_like": int(text_like),
+        "prompt_like": int(prompt_like),
         "sha256": hashlib.sha256(data).hexdigest(),
     }
 
@@ -675,6 +680,7 @@ probe() {
     out="$(python3 "${HELPER}" shot "${MONITOR_SOCK}" "${OUT_DIR}/${name}.ppm" 2>/dev/null)" || return 1
     P_MENU_LIKE="$(printf '%s\n' "${out}" | sed -n 's/^menu_like=//p')"
     P_TEXT_LIKE="$(printf '%s\n' "${out}" | sed -n 's/^text_like=//p')"
+    P_PROMPT_LIKE="$(printf '%s\n' "${out}" | sed -n 's/^prompt_like=//p')"
     P_PLACEHOLDER="$(printf '%s\n' "${out}" | sed -n 's/^placeholder=//p')"
     P_SHA="$(printf '%s\n' "${out}" | sed -n 's/^sha256=//p')"
     P_NONBG="$(printf '%s\n' "${out}" | sed -n 's/^nonbg_frac=//p')"
@@ -743,16 +749,26 @@ serial_count() { # serial_count REGEX -> matching line count (0 if none)
     printf '%s' "${n:-0}"
 }
 
-# wait_text_stable TIMEOUT LABEL [SERIAL_REGEX] -> grayscale text
-# screen, same frame hash for 3 consecutive polls (a prompt waiting
-# for input, not scroll), or a NEW serial line matching SERIAL_REGEX
-# (count must increase, so text already in the log cannot retrigger).
-# Sets WAIT_SERIAL=1 on serial detection.
+# wait_text_stable TIMEOUT LABEL [SERIAL_REGEX] [BASELINE] [KIND]
+# KIND=text|prompt|menu selects the framebuffer shape accepted:
+# prompt screens must not satisfy a menu wait (verified false
+# positive: the cryptodisk prompt is stable while PBKDF2 runs, so a
+# generic text wait "reached" the BOOT menu before unlock finished).
+# Grayscale text screen, same frame hash for 3 consecutive polls (a prompt
+# waiting for input, not scroll), or a NEW serial line matching
+# SERIAL_REGEX. BASELINE is the serial match count captured BEFORE
+# the triggering keypress: capturing it here races with fast prompts
+# (verified: cryptodisk prompt text was already in serial.log when
+# the wait started, so the count never increased). Sets WAIT_SERIAL=1
+# on serial detection.
 wait_text_stable() {
-    local deadline=$(( $(date +%s) + $1 )) label="$2" regex="${3:-}"
-    local prev_sha="" stable=0 last_log=0 serial_before=0
+    local deadline=$(( $(date +%s) + $1 )) label="$2" regex="${3:-}" kind="${5:-text}"
+    local prev_sha="" stable=0 last_log=0 serial_before="${4:-}"
     WAIT_SERIAL=0
-    [ -n "${regex}" ] && serial_before="$(serial_count "${regex}")"
+    if [ -n "${regex}" ] && [ -z "${serial_before}" ]; then
+        serial_before="$(serial_count "${regex}")"
+    fi
+    serial_before="${serial_before:-0}"
     while [ "$(date +%s)" -lt "${deadline}" ]; do
         qemu_alive || { err "QEMU exited while waiting for ${label}"; return 1; }
         if [ -n "${regex}" ] \
@@ -762,7 +778,15 @@ wait_text_stable() {
             log "${label}: detected via serial text"
             return 0
         fi
-        if probe poll && [ "${P_TEXT_LIKE}" = "1" ]; then
+        local frame_ok=0
+        if probe poll; then
+            case "${kind}" in
+                prompt) [ "${P_PROMPT_LIKE}" = "1" ] || [ "${P_TEXT_LIKE}" = "1" ] && frame_ok=1 ;;
+                menu) [ "${P_MENU_LIKE}" = "1" ] && frame_ok=1 ;;
+                *) [ "${P_TEXT_LIKE}" = "1" ] && frame_ok=1 ;;
+            esac
+        fi
+        if [ "${frame_ok}" = "1" ]; then
             if [ "${P_SHA}" = "${prev_sha}" ]; then
                 stable=$((stable + 1))
             else
@@ -846,10 +870,11 @@ fi
 send_keys down
 sleep 1
 probe setup-selected && add_screenshot "setup-selected.ppm"
+WIZARD_SERIAL_BASELINE="$(serial_count 'Contrasena de arranque|MAROCK LINUX')"
 send_keys ret
 log "First-Boot Setup selected; waiting for wizard TTY (up to ${WIZARD_TIMEOUT}s)"
 
-if ! wait_text_stable "${WIZARD_TIMEOUT}" "wizard" 'Contrasena de arranque|MAROCK LINUX'; then
+if ! wait_text_stable "${WIZARD_TIMEOUT}" "wizard" 'Contrasena de arranque|MAROCK LINUX' "${WIZARD_SERIAL_BASELINE}"; then
     finish 1 fail heuristic "wizard TTY screen not detected within ${WIZARD_TIMEOUT}s"
 fi
 WIZARD_EVIDENCE="heuristic"
@@ -935,13 +960,15 @@ start_qemu "${WORK_IMG}" 1 \
     || finish 2 fail "${COMPLETE_EVIDENCE}" "QEMU failed to restart for Secure Mode"
 wait_menu "${MENU_TIMEOUT}" \
     || finish 1 fail heuristic "menu not detected on Secure reboot"
+PROMPT_SERIAL_BASELINE="$(serial_count 'Enter passphrase|passphrase for')"
 send_keys down; sleep 1; send_keys ret
 log "Secure Mode selected; waiting for GRUB cryptodisk prompt"
-wait_text_stable "${SECURE_TIMEOUT}" "secure-prompt" 'Enter passphrase|passphrase for' \
+wait_text_stable "${SECURE_TIMEOUT}" "secure-prompt" 'Enter passphrase|passphrase for' "${PROMPT_SERIAL_BASELINE}" prompt \
     || finish 1 fail heuristic "cryptodisk prompt screen not detected"
+MENU_SERIAL_BASELINE="$(serial_count 'Marock Linux \(Secure Mode\)')"
 type_text "${TEST_PASSPHRASE}"; send_keys ret
 log "passphrase typed; waiting for encrypted-BOOT menu (PBKDF2 under ${ACCEL} can take minutes)"
-wait_text_stable "${SECURE_TIMEOUT}" "secure-menu" 'Marock Linux \(Secure Mode\)' \
+wait_text_stable "${SECURE_TIMEOUT}" "secure-menu" 'Marock Linux \(Secure Mode\)' "${MENU_SERIAL_BASELINE}" menu \
     || finish 1 fail heuristic "BOOT menu screen not detected after passphrase"
 SECURE_EVIDENCE="heuristic"
 [ "${WAIT_SERIAL}" = "1" ] && SECURE_EVIDENCE="serial"

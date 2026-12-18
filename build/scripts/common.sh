@@ -61,10 +61,15 @@ sha256_of() {
 # xorriso_find_paths ISO [find-args...] -> unquoted ISO paths, one per line.
 # xorriso quotes paths in -exec echo output ('/EFI/...'); strip the quotes.
 xorriso_find_paths() {
-    local iso="$1"
+    local iso="$1" raw
     shift
-    xorriso -indev "${iso}" -find "$@" -exec echo -- 2>/dev/null \
-        | sed -n "s|^'\(/.*\)'$|\1|p"
+    # Fail closed: a xorriso error must not look like "path not found"
+    # (that once risked silently degrading the BIOS menu).
+    raw="$(xorriso -indev "${iso}" -find "$@" -exec echo -- 2>/dev/null)" \
+        || return 1
+    if [ -n "${raw}" ]; then
+        printf '%s\n' "${raw}" | sed -n "s|^'\(/.*\)'$|\1|p"
+    fi
 }
 
 # parse_common_flags "$@" — sets DRY_RUN; remaining args in REMAINING_ARGS.

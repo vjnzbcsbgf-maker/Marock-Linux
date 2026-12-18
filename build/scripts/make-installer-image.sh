@@ -324,7 +324,7 @@ prompt (GRUB cryptodisk) before the menu. Default entry is Normal Mode
 (upstream Tails behavior). Secure Boot is NOT claimed until the Marock
 MOK key is enrolled. Base: Tails ${TAILS_VERSION} sha256=${TAILS_ISO_SHA256}
 EOF
-python3 "${SCRIPT_DIR}/make-sbom.py" --root "${MAROCK_REPO_ROOT}" \
+python3 "${SCRIPT_DIR}/make-sbom.py" --strict --root "${MAROCK_REPO_ROOT}" \
     --out "${STAGING}/payload/marock/sbom.json"
 log "SBOM written to payload marock/sbom.json"
 jq -n -S --arg version "${VERSION}" --arg tails "${TAILS_VERSION}" \

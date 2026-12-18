@@ -115,13 +115,59 @@ def build_archive(src_dir: Path, prefix: str, epoch: int) -> bytes:
     return archive
 
 
+# Entries that must ship executable or boot silently loses Marock.
+EXEC_REQUIRED = {
+    "scripts/init-bottom/0060-marock-apps",
+    "scripts/init-premount/0050-marock",
+    "usr/bin/marock-wizard",
+    "usr/bin/marock-secure-unlock",
+}
+
+
+def verify_archive(archive: bytes) -> None:
+    """Parse the newc stream back and assert boot-critical entries.
+
+    Catches a lost exec bit (snapshot uploads drop modes) before the
+    image ships: a 0644 init-bottom hook would fail with permission
+    denied at boot and the session would start without Marock apps.
+    """
+    entries = {}
+    off = 0
+    while off + 110 <= len(archive):
+        header = archive[off:off + 110]
+        if header[:6] != b"070701":
+            sys.exit(f"error: bad newc magic at offset {off}")
+        fields = [int(header[6 + i * 8:14 + i * 8], 16) for i in range(13)]
+        mode, filesize, namesize = fields[1], fields[6], fields[11]
+        name_start = off + 110
+        name = archive[name_start:name_start + namesize - 1].decode(
+            "utf-8", "surrogateescape")
+        data_start = name_start + namesize
+        data_start += -data_start % 4
+        if name == "TRAILER!!!":
+            break
+        entries[name] = mode
+        off = data_start + filesize
+        off += -off % 4
+    else:
+        sys.exit("error: newc archive has no TRAILER!!! entry")
+    for required in sorted(EXEC_REQUIRED):
+        if required in entries and entries[required] != 0o100755:
+            sys.exit(f"error: {required} ships mode "
+                     f"{oct(entries[required])}, expected 0o100755")
+    if "scripts/init-bottom/0060-marock-apps" in entries \
+            and "scripts/init-bottom/ORDER" not in entries:
+        sys.exit("error: init-bottom hook without ORDER entry")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("src_dir", type=Path, help="tree to archive (paths kept relative)")
     ap.add_argument("output", type=Path, help="output .cpio.gz")
-    ap.add_argument("--prefix", default="marock",
-                    help="path prefix inside the archive (default: marock; "
-                         "empty string archives at the initrd root)")
+    ap.add_argument("--prefix", default="",
+                    help="path prefix inside the archive (default: empty, "
+                         "archives at the initrd root; a forgotten prefix "
+                         "must never bury hooks under /marock/)")
     ap.add_argument("--epoch", type=int,
                     default=int(os.environ.get("SOURCE_DATE_EPOCH", "0")))
     args = ap.parse_args()
@@ -130,6 +176,7 @@ def main() -> int:
         sys.exit(f"error: {args.src_dir} is not a directory")
 
     archive = build_archive(args.src_dir, args.prefix, args.epoch)
+    verify_archive(archive)
     with args.output.open("wb") as fh:
         with gzip.GzipFile(filename="", mode="wb", fileobj=fh,
                            mtime=args.epoch, compresslevel=9) as gz:

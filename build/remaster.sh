@@ -4,7 +4,7 @@
 # CI contract wrapper (.github/workflows/build-marock.yml):
 #   build/remaster.sh --tails-iso .cache/$TAILS_ISO_FILENAME \
 #                     --channel experimental --out build/out/
-# Produces <out>/marock-linux-<version>-<channel>-amd64.iso (+ .sha256
+# Produces <out>/marock-linux-<version>[-<channel>]-amd64.iso (+ .sha256
 # + .build.json). Implementation: build/scripts/remaster.sh
 set -euo pipefail
 
@@ -38,7 +38,13 @@ esac
 
 case " ${EXTRA[*]} " in *" --dry-run "*) ;; *) mkdir -p "${OUT}" ;; esac
 OUT_ABS="$(cd -- "${OUT}" 2>/dev/null && pwd || printf '%s' "${OUT}")"
+# MAROCK_VERSION already carries the channel suffix for experimental
+# (0.3.0-experimental); do not emit "...-experimental-experimental-...".
+case "${MAROCK_VERSION}" in
+    *-"${CHANNEL}") ISO_NAME="marock-linux-${MAROCK_VERSION}-amd64.iso" ;;
+    *) ISO_NAME="marock-linux-${MAROCK_VERSION}-${CHANNEL}-amd64.iso" ;;
+esac
 MAROCK_CHANNEL="${CHANNEL}" exec "${SCRIPT_DIR}/scripts/remaster.sh" \
     --input "${TAILS_ISO}" \
-    --output "${OUT_ABS}/marock-linux-${MAROCK_VERSION}-${CHANNEL}-amd64.iso" \
+    --output "${OUT_ABS}/${ISO_NAME}" \
     --force "${EXTRA[@]}"

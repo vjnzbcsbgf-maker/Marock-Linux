@@ -82,16 +82,17 @@ secrets) calls exactly:
 
 ```sh
 build/fetch-tails.sh  --version 7.19.1 --out .cache/
-build/verify-tails.sh --version 7.19.1 --dir .cache/
 build/remaster.sh --tails-iso .cache/tails-amd64-7.19.1.iso \
                   --channel experimental --out build/out/
 ```
 
 These top-level wrappers delegate to `build/scripts/`; `--version` must
-match the `config.env` pin. Remaster leaves
-`build/out/marock-linux-<version>-<channel>-amd64.iso` plus `.sha256` and
-`.build.json`, so the workflow's `sha256sum ./*.iso` and `*.json` artifact
-upload always have files. Bare `--dry-run` on every build/installer script
+match the `config.env` pin. `fetch-tails.sh` verifies IDF + SHA-256 +
+OpenPGP once, completely (cache hit or not); `verify-tails.sh` remains
+the offline verify-only path and is not re-run right after fetch in CI.
+Remaster leaves `build/out/marock-linux-<version>-amd64.iso` (channel
+suffix already in the version is not duplicated) plus `.sha256` and
+`.build.json`. Bare `--dry-run` on every build/installer script
 prints the plan with defaults and exits 0 (harness contract). The full
 from-source KVM/Vagrant build is a separate experimental job; no claim
 until a green run exists.

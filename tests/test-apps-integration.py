@@ -261,6 +261,8 @@ class TestOverlayCpio(unittest.TestCase):
             hook = src / "scripts/init-bottom/0060-marock-apps"
             hook.write_text("#!/bin/sh\nexit 0\n")
             hook.chmod(0o755)
+            (src / "scripts/init-bottom/ORDER").write_text(
+                '/scripts/init-bottom/0060-marock-apps "$@"\n')
             tool = src / "marock-rootfs/usr/local/bin/marock-control"
             tool.write_text("#!/bin/sh\n")
             tool.chmod(0o755)
@@ -283,6 +285,14 @@ class TestOverlayCpio(unittest.TestCase):
             self.assertIn(b"multi-user.target.wants/marock-agentd.service",
                           raw)
             self.assertIn(b"../marock-agentd.service", raw)
+            # A hook that lost its exec bit (snapshot upload) must fail
+            # the build, not boot silently without Marock apps.
+            hook.chmod(0o644)
+            proc = run([sys.executable, str(OVERLAY_CPIO), str(src),
+                        str(Path(tmp) / "bad.cpio.gz"), "--prefix", "",
+                        "--epoch", "1797465600"])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("expected 0o100755", proc.stderr)
 
 
 if __name__ == "__main__":

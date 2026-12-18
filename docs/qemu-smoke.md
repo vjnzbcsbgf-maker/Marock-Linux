@@ -124,3 +124,26 @@ hashes antes/después, aceleración, duración, checks y capturas.
   el modo `menu` tardaría minutos de TCG. Cuando se añada, lo razonable
   es `--mode menu --ocr require` en un job separado/no bloqueante, y
   `wizard-full` solo manual. El `--dry-run` sí corre ya vía harness.
+
+## Verificación registrada (2026-12-17, TCG sin KVM, imagen 0.2.0-experimental)
+
+Contra `marock-linux-0.2.0-experimental-installer-amd64.img`
+(sha256 `6df3797a…a41`, hash del original idéntico antes/después en
+todas las corridas; artefactos en `build/out/qemu-smoke/verify-*/`):
+
+- `--mode menu`: **PASS (serial)**, 56 s. Menú detectado por texto
+  serial, cuenta atrás detenida, resaltado de vuelta en Marock Normal.
+- `--mode wizard`: **PASS (heuristic)**, ~107 s, captura revisada:
+  prompt «Create boot password:» con 13567 MiB libres en la copia.
+- `--mode wizard-full`: **PASS (marker)**, 369 s. Aprovisionamiento
+  completo en la copia; checks GPT/LUKS/ESP todos en 1; captura
+  «SETUP COMPLETE» revisada.
+- `--mode wizard-full --then-secure`: **PASS (marker+secure-serial)**,
+  376 s. Prompt cryptodisk por serial, contraseña aceptada, menú
+  dentro de BOOT cifrado (Secure Mode + Power off) por serial y captura.
+
+Hallazgos de esa verificación que el script ya incorpora: GRUB escribe
+el menú en serial; a 1280×800 el menú es texto puro de 2 colores; el
+prompt cryptodisk es una pantalla escasa (nonbg ≈0.0056) que no debe
+satisfacer una espera de menú; y el baseline serial debe capturarse
+antes de la tecla que dispara el prompt, no al empezar a esperar.

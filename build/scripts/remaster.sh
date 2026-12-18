@@ -187,7 +187,9 @@ fi
 
 # --- Patch grub.cfg copies --------------------------------------------------
 # Sorted: xorriso -find order is layout-dependent; -map order must not be.
-mapfile -t grub_paths < <(xorriso_find_paths "${INPUT}" / -name 'grub.cfg' | LC_ALL=C sort)
+grub_paths_raw="$(xorriso_find_paths "${INPUT}" / -name 'grub.cfg' | LC_ALL=C sort)" \
+    || die "xorriso failed while locating grub.cfg in input ISO"
+mapfile -t grub_paths <<<"${grub_paths_raw}"
 [ "${#grub_paths[@]}" -gt 0 ] || die "no grub.cfg found in input ISO; layout changed upstream?"
 
 fragment_args=()
@@ -220,8 +222,9 @@ for grub_path in "${grub_paths[@]}"; do
 done
 
 # --- Patch isolinux BIOS menu (when present) --------------------------------
-if xorriso_find_paths "${INPUT}" /isolinux/live64.cfg \
-        | grep -qx '/isolinux/live64.cfg'; then
+isolinux_paths="$(xorriso_find_paths "${INPUT}" /isolinux/live64.cfg)" \
+    || die "xorriso failed while locating /isolinux/live64.cfg in input ISO"
+if grep -qx '/isolinux/live64.cfg' <<<"${isolinux_paths}"; then
     xorriso -osirrox on -indev "${INPUT}" -extract /isolinux/live64.cfg \
         "${STAGING}/orig_live64.cfg" >/dev/null 2>&1
     chmod u+w "${STAGING}/orig_live64.cfg"
@@ -231,7 +234,7 @@ if xorriso_find_paths "${INPUT}" /isolinux/live64.cfg \
     patched_iso_paths+=(/isolinux/live64.cfg)
     log "patched boot entries: /isolinux/live64.cfg"
 else
-    warn "no /isolinux/live64.cfg in input; BIOS menu left upstream-only"
+    die "no /isolinux/live64.cfg in pinned input ISO; upstream layout changed, refusing silent BIOS-menu degradation"
 fi
 
 # --- Initramfs overlay (default: Marock apps in the ISO too) ----------------
@@ -305,14 +308,16 @@ if [ "${APPEND_OVERLAY}" = "1" ]; then
 fi
 
 # --- SBOM (SPDX-JSON, deterministic; provenance for product claims) ---------
-python3 "${SCRIPT_DIR}/make-sbom.py" --root "${MAROCK_REPO_ROOT}" \
+python3 "${SCRIPT_DIR}/make-sbom.py" --strict --root "${MAROCK_REPO_ROOT}" \
     --out "${STAGING}/marock/sbom.json"
 log "SBOM written to /marock/sbom.json"
 
 # --- Manifest (inside ISO; cannot contain the output ISO hash) --------------
 payload_json="$(
-    cd "${STAGING}" && find marock -type f | sort | while IFS= read -r f; do
-        jq -n --arg path "/${f}" --arg sha256 "$(sha256_of "${f}")" \
+    cd "${STAGING}" && find marock -type f | LC_ALL=C sort | while IFS= read -r f; do
+        payload_sha256="$(sha256_of "${f}")" || exit 1
+        [[ "${payload_sha256}" =~ ^[0-9a-f]{64}$ ]] || exit 1
+        jq -n --arg path "/${f}" --arg sha256 "${payload_sha256}" \
             '{path:$path, sha256:$sha256}'
     done | jq -s '.'
 )"
@@ -356,15 +361,18 @@ log "running xorriso (boot image replay, SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH})
 # not guaranteed to survive -map on every xorriso version.
 alter_args=()
 for iso_path in "${patched_iso_paths[@]}"; do
-    alter_args+=(-alter_date b "${date_fmt}" "${iso_path}")
+    # xorriso -alter_date takes a variable-length path list; the trailing
+    # "--" is REQUIRED or the next -alter_date/-find tokens are swallowed
+    # as ISO paths (CI run 19: Cannot find path '/-alter_date').
+    alter_args+=(-alter_date b "${date_fmt}" "${iso_path}" --)
 done
 xorriso -indev "${INPUT}" -outdev "${tmp_output}" \
     -boot_image any replay \
     -uid 0 -gid 0 \
     -map "${STAGING}/marock" /marock \
     "${map_args[@]}" \
-    -find /marock -exec alter_date b "${date_fmt}" -- \
     "${alter_args[@]}" \
+    -find /marock -exec alter_date b "${date_fmt}" -- \
     -volume_date c "${date_fmt}" \
     -volume_date m "${date_fmt}" \
     2>"${MAROCK_OUT_DIR}/xorriso.log" \
