@@ -29,7 +29,11 @@ case "${mode}" in
         /usr/bin/marock-secure-unlock || {
             echo "Marock Secure unlock failed; powering off." > /dev/console
             sleep 10
-            poweroff -f 2>/dev/null || halt -f
+            # Never fall through to init/live-boot after a Secure failure.
+            while true; do
+                poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+                sleep 5
+            done
         }
         ;;
     *)

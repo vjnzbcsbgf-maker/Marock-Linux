@@ -123,9 +123,9 @@ die() {
         complete)
             say " La instalacion ya habia terminado." ;;
         *)
-            say " La USB puede quedar a medio aprovisionar: NO reejecutes"
-            say " Setup sobre ella. Normal Mode deberia seguir arrancando;"
-            say " para reintentar Secure, reflashea la imagen instaladora." ;;
+            say " La USB puede quedar a medio aprovisionar. Normal Mode"
+            say " deberia seguir arrancando. Para reintentar Secure, bootea"
+            say " Setup otra vez: ofrecera borrar la instalacion interrumpida." ;;
     esac
     say " El registro (sin contrasenas) queda en marock-wizard.log"
     say " en la particion MAROCKESP para diagnostico."
@@ -188,7 +188,8 @@ ask() { # ask PROMPT VARNAME [secret]  (VARNAME is a fixed whitelist;
     _prompt="$1"; _var="$2"; _secret="${3:-0}"; _value=""
     printf '%s' "${_prompt}" > /dev/console 2>/dev/null || printf '%s' "${_prompt}"
     if [ "${_secret}" = "1" ] && [ "${CONSOLE}" = "/dev/console" ]; then
-        stty -echo < /dev/console 2>/dev/null || true
+        stty -echo < /dev/console 2>/dev/null \
+            || die "no se pudo apagar el eco; no se lee una contrasena en claro"
         if ! IFS= read -r _value < "${CONSOLE}"; then
             stty echo < /dev/console 2>/dev/null || true
             die "entrada cerrada (EOF) durante una pregunta"
@@ -212,6 +213,7 @@ ask() { # ask PROMPT VARNAME [secret]  (VARNAME is a fixed whitelist;
         want_persist) want_persist="${_value}" ;;
         persist_mib) persist_mib="${_value}" ;;
         confirm) confirm="${_value}" ;;
+        wipe_confirm) wipe_confirm="${_value}" ;;
         _done) _done="${_value}" ;;
         *) die "pregunta interna desconocida: ${_var}" ;;
     esac
@@ -219,6 +221,12 @@ ask() { # ask PROMPT VARNAME [secret]  (VARNAME is a fixed whitelist;
 
 check_strength() {
     _pw="$1"
+    case "${_pw}" in
+        *[!\ -~]*|' '*|*' ')
+            say "  -> Solo ASCII imprimible, sin acentos/ene ni espacios al inicio/final:"
+            say "     el teclado TTY/GRUB es US y un acento te dejaria fuera."
+            return 1 ;;
+    esac
     [ "${#_pw}" -ge 14 ] || { say "  -> Muy corta (${#_pw} caracteres): minimo 14, recomendado 20+."; say "     Consejo: una frase de 4-5 palabras sin relacion entre si."; return 1; }
     _lower="$(printf '%s' "${_pw}" \
         | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')"
@@ -324,14 +332,17 @@ validate_installer() { # uses TARGET_DISK/ESP_DEV/LIVE_DEV globals
     for _p in "/sys/block/${_base}/${_base}"*; do
         [ -f "${_p}/partition" ] && _nparts=$((_nparts + 1))
     done
-    if [ "${_nparts}" -ne 0 ] && [ "${_nparts}" -ne 2 ]; then
-        die "${TARGET_DISK} ya tiene ${_nparts} particiones (instalacion hecha o interrumpida); reflashea para reintentar"
+    if [ "${_nparts}" -ne 0 ] && [ "${_nparts}" -ne 2 ] \
+        && [ "${ALLOW_INTERRUPTED:-0}" != "1" ]; then
+        die "${TARGET_DISK} ya tiene ${_nparts} particiones (instalacion hecha o interrumpida)"
     fi
-    for _n in 3 4 5 6 7 8; do
-        if [ -b "$(partition_dev "${TARGET_DISK}" "${_n}")" ]; then
-            die "ya existe la particion ${_n} en ${TARGET_DISK} (instalacion hecha o interrumpida); reflashea para reintentar"
-        fi
-    done
+    if [ "${ALLOW_INTERRUPTED:-0}" != "1" ]; then
+        for _n in 3 4 5 6 7 8; do
+            if [ -b "$(partition_dev "${TARGET_DISK}" "${_n}")" ]; then
+                die "ya existe la particion ${_n} en ${TARGET_DISK} (instalacion hecha o interrumpida)"
+            fi
+        done
+    fi
     # Nothing from the target disk may be mounted/in use.
     if awk -v d="${TARGET_DISK}" \
             '$1 == d || $1 ~ ("^" d "[0-9]") || $1 ~ ("^" d "p[0-9]") \
@@ -339,6 +350,66 @@ validate_installer() { # uses TARGET_DISK/ESP_DEV/LIVE_DEV globals
             /proc/mounts 2>/dev/null; then
         die "una particion de ${TARGET_DISK} esta montada; no se toca un disco en uso"
     fi
+}
+
+# Interrupted provisioning retry (Lenovo 2026-12-17): p3/p4/p5 may exist
+# from a failed attempt. Only offer in-place cleanup when every extra
+# partition carries a Marock partlabel, no completion marker exists on
+# the ESP, and the user types BORRAR. Anything else: fail closed.
+# esp_has_marker: 0=marker present, 1=absent (ESP read OK),
+# 2=cannot tell (mount/umount failed) -> caller must fail closed,
+# never treat an unreadable ESP as "interrupted, safe to BORRAR".
+esp_has_marker() {
+    private_dir /run/marock-esp-log || return 2
+    mount -t vfat -o ro,nosuid,nodev,noexec "${ESP_DEV}" /run/marock-esp-log 2>/dev/null || return 2
+    if [ -f /run/marock-esp-log/marock-provisioned.txt ]; then
+        umount /run/marock-esp-log 2>/dev/null || return 2
+        return 0
+    fi
+    umount /run/marock-esp-log 2>/dev/null || return 2
+    return 1
+}
+
+offer_interrupted_cleanup() {
+    _extra=""
+    for _n in 3 4 5; do
+        _dev="$(partition_dev "${TARGET_DISK}" "${_n}")"
+        if [ -b "${_dev}" ]; then
+            case "$(blkid_value "${_dev}" PARTLABEL)" in
+                MAROCK-BOOT|MAROCK-SYSTEM|MAROCK-PERSIST) _extra="${_extra} ${_n}" ;;
+                *) return 1 ;;
+            esac
+        fi
+    done
+    [ -n "${_extra}" ] || return 1
+    for _n in 6 7 8; do
+        [ -b "$(partition_dev "${TARGET_DISK}" "${_n}")" ] && return 1
+    done
+    esp_has_marker; _marker_rc=$?
+    if [ "${_marker_rc}" -eq 0 ]; then
+        die "esta USB ya esta aprovisionada (marker presente); usa Secure Mode, no Setup"
+    elif [ "${_marker_rc}" -ne 1 ]; then
+        die "no se pudo leer la ESP para comprobar si ya esta aprovisionada; no se borra nada"
+    fi
+    say ""
+    say "Se detecto una instalacion interrumpida (particiones:${_extra})."
+    say "Puedes borrar SOLO esas particiones Marock y reintentar aqui,"
+    say "sin reflashear. No se tocan ESP ni MAROCKLIVE."
+    ask "Escribe BORRAR para borrarlas y reintentar, o Enter para cancelar: " wipe_confirm
+    [ "${wipe_confirm:-}" = "BORRAR" ] || die "cancelado; no se modifico la USB"
+    # Delete highest first so numbers do not shift under us.
+    for _n in 5 4 3; do
+        _dev="$(partition_dev "${TARGET_DISK}" "${_n}")"
+        if [ -b "${_dev}" ]; then
+            parted -s "${TARGET_DISK}" rm "${_n}" || die "no se pudo borrar la particion ${_n}"
+        fi
+    done
+    partprobe "${TARGET_DISK}" 2>/dev/null || true
+    blockdev --rereadpt "${TARGET_DISK}" 2>/dev/null || true
+    udevadm settle --timeout=5 2>/dev/null || true
+    sleep 1
+    CLEANED_INTERRUPTED=1
+    return 0
 }
 
 find_installer() { # sets TARGET_DISK/ESP_DEV/LIVE_DEV/DISK_IDENTITY
@@ -364,7 +435,9 @@ find_installer() { # sets TARGET_DISK/ESP_DEV/LIVE_DEV/DISK_IDENTITY
     case "${ESP_DEV}" in /dev/*) ;; *) die "MAROCKESP no es una ruta /dev valida" ;; esac
     TARGET_DISK="$(parent_disk "${LIVE_DEV}")" \
         || die "no se pudo derivar el disco padre de ${LIVE_DEV}"
-    validate_installer
+    ALLOW_INTERRUPTED=1 validate_installer
+    offer_interrupted_cleanup || true
+    ALLOW_INTERRUPTED=0 validate_installer
     DISK_IDENTITY="$(disk_identity "${TARGET_DISK}")"
 }
 
@@ -373,6 +446,12 @@ find_installer() { # sets TARGET_DISK/ESP_DEV/LIVE_DEV/DISK_IDENTITY
 # device name but a different identity.
 revalidate_installer() {
     _before="${DISK_IDENTITY}"
+    # A second Marock USB plugged in during the prompts (or enumerating
+    # late) must still refuse: duplicate labels = ambiguous target.
+    [ "$(label_devices MAROCKLIVE | grep -c .)" -eq 1 ] \
+        || die "hay mas de una particion MAROCKLIVE; desconecta las demas USB"
+    [ "$(label_devices MAROCKESP | grep -c .)" -eq 1 ] \
+        || die "hay mas de una particion MAROCKESP; desconecta las demas USB"
     validate_installer
     DISK_IDENTITY="$(disk_identity "${TARGET_DISK}")"
     [ "${DISK_IDENTITY}" = "${_before}" ] \
@@ -384,26 +463,59 @@ free_mib() { # disk -> largest free extent MiB via parted machine output
         | awk -F: '$5 ~ /free/ {gsub(/MiB/,"",$4); if ($4+0 > m) m=$4+0} END {print m+0}'
 }
 
-# verify_new_partition DEV PARTLABEL MIB: the device we are about to
-# luksFormat must be a real block partition of the target disk, carry
-# the partlabel we just created, have roughly the requested size, not
-# be mounted, and not already contain a LUKS header (which would mean
-# we are about to destroy an existing encrypted volume).
+# verify_new_partition DEV PARTLABEL MIB: identity checks for the
+# partition we just created. NOTE: a stale LUKS/filesystem signature
+# from a previous provisioning at the same offset (reflashing the
+# ~2.7GiB installer does not erase the rest of the stick; Lenovo
+# 2026-12-17 SYSTEM sectors exact yet FAILED) must NOT fail identity:
+# wipe_partition_signatures removes it after identity is proven and
+# before luksFormat. VERIFY_REASON names the failing check.
+VERIFY_REASON=""
 verify_new_partition() {
-    [ -b "$1" ] && [ ! -L "$1" ] || return 1
-    [ "$(parent_disk "$1")" = "${TARGET_DISK}" ] || return 1
-    [ "$(blkid_value "$1" PARTLABEL)" = "$2" ] || return 1
+    VERIFY_REASON=""
+    if [ ! -b "$1" ] || [ -L "$1" ]; then VERIFY_REASON="no-block-device"; return 1; fi
+    if [ "$(parent_disk "$1")" != "${TARGET_DISK}" ]; then VERIFY_REASON="wrong-parent"; return 1; fi
+    if [ "$(blkid_value "$1" PARTLABEL)" != "$2" ]; then VERIFY_REASON="partlabel"; return 1; fi
     _sectors="$(cat "/sys/class/block/${1##*/}/size" 2>/dev/null || echo 0)"
-    is_uint "${_sectors}" || return 1
+    if ! is_uint "${_sectors}"; then VERIFY_REASON="size-unreadable"; return 1; fi
     _mib=$((_sectors / 2048))
-    [ "${_mib}" -ge $(($3 - 2)) ] && [ "${_mib}" -le $(($3 + 2)) ] || return 1
+    if [ "${_mib}" -lt $(($3 - 2)) ] || [ "${_mib}" -gt $(($3 + 2)) ]; then
+        VERIFY_REASON="size-${_mib}MiB"; return 1
+    fi
     if awk -v d="$1" '$1 == d {found=1} END {exit !found}' \
             /proc/mounts 2>/dev/null; then
-        return 1
+        VERIFY_REASON="mounted"; return 1
     fi
-    if cryptsetup isLuks "$1" 2>/dev/null; then
-        return 1
+    return 0
+}
+
+# wipe_partition_signatures DEV PARTLABEL MIB: after identity checks,
+# erase stale signatures (LUKS/ext/vfat) left by earlier attempts at
+# this offset, then prove the partition is clean before luksFormat.
+wipe_partition_signatures() {
+    verify_new_partition "$1" "$2" "$3" || return 1
+    if command -v wipefs >/dev/null 2>&1; then
+        wipefs -a "$1" >/dev/null 2>&1 || return 1
     fi
+    # Deterministic fallback/complement: zero first+last 16MiB.
+    # LUKS2 primary AND secondary headers + keyslots live in the
+    # first 16MiB; the tail zeroing clears fs backup superblocks.
+    dd if=/dev/zero of="$1" bs=1048576 count=16 conv=fsync 2>/dev/null || return 1
+    _sectors="$(cat "/sys/class/block/${1##*/}/size" 2>/dev/null || echo 0)"
+    if is_uint "${_sectors}" && [ "${_sectors}" -gt 65536 ]; then
+        dd if=/dev/zero of="$1" bs=1048576 count=16 \
+            seek=$((_sectors / 2048 - 16)) conv=fsync 2>/dev/null || return 1
+    fi
+    sync
+    blockdev --flushbufs "$1" 2>/dev/null || true
+    cryptsetup isLuks "$1" 2>/dev/null; _isluks_rc=$?
+    if [ "${_isluks_rc}" -eq 0 ]; then
+        VERIFY_REASON="stale-luks-survived-wipe"; return 1
+    elif [ "${_isluks_rc}" -ne 1 ]; then
+        # rc 1 = not LUKS (clean). Anything else = cannot tell: fail.
+        VERIFY_REASON="isluks-check-failed-${_isluks_rc}"; return 1
+    fi
+    verify_new_partition "$1" "$2" "$3" || return 1
     return 0
 }
 
@@ -420,7 +532,7 @@ wait_verify_partition() { # dev partlabel mib
         udevadm settle --timeout=2 2>/dev/null || true
         sleep 1; _i=$((_i + 1))
     done
-    say "verify $1 expected $2 ${3}MiB observed partlabel=$(blkid_value "$1" PARTLABEL) sectors=$(cat "/sys/class/block/${1##*/}/size" 2>/dev/null || echo '?')"
+    say "verify $1 expected $2 ${3}MiB reason=${VERIFY_REASON} observed partlabel=$(blkid_value "$1" PARTLABEL) sectors=$(cat "/sys/class/block/${1##*/}/size" 2>/dev/null || echo '?')"
     return 1
 }
 
@@ -437,6 +549,13 @@ copy_verified() {
     [ "${_src_size}" -le $(($3 * 1048576)) ] || return 1
     cp "$1" "$2" || return 1
     [ "$(wc -c < "$2" | tr -d ' ')" -eq "${_src_size}" ] || return 1
+    # Size alone cannot catch same-size corruption on a flaky stick:
+    # compare SHA-256 when the tool exists (BusyBox sha256sum).
+    if command -v sha256sum >/dev/null 2>&1; then
+        _src_hash="$(sha256sum "$1" 2>/dev/null | awk '{print $1}')"
+        _dst_hash="$(sha256sum "$2" 2>/dev/null | awk '{print $1}')"
+        [ -n "${_src_hash}" ] && [ "${_src_hash}" = "${_dst_hash}" ] || return 1
+    fi
     return 0
 }
 
@@ -570,6 +689,9 @@ main() {
             persist_mib="${persist_mib:-2048}"
             # Bounded length first: a huge digit string would overflow
             # shell arithmetic and could wrap past the fit check.
+            case "${persist_mib}" in 0?*)
+                say "  -> Sin ceros a la izquierda, ej. 2048."; continue ;;
+            esac
             if ! is_uint "${persist_mib}" || [ "${#persist_mib}" -gt 6 ]; then
                 say "  -> Escribe solo un numero, ej. 2048 o 4096."; continue
             fi
@@ -609,11 +731,21 @@ main() {
         say "      Persistencia:       no (sesiones amnesicas)"
     fi
     say ""
-    say "      No se borran las particiones del instalador ni otros datos,"
-    say "      pero crear particiones es destructivo si se interrumpe."
+    if [ "${CLEANED_INTERRUPTED:-0}" = "1" ]; then
+        say "      Nota: ya borraste las particiones Marock interrumpidas"
+        say "      con BORRAR; cancelar ahora no las restaura."
+    fi
+    say "      No se borran las particiones del instalador. El espacio"
+    say "      libre que ocupen BOOT/SYSTEM/PERSIST se sobrescribe"
+    say "      (incluidos restos de intentos anteriores en ese hueco)."
     say "      Conecta la corriente y no retires la USB hasta terminar."
     ask "      Escribe CREATE para instalar, o Enter para cancelar: " confirm
-    [ "${confirm}" = "CREATE" ] || die "cancelado por ti; no se modifico nada"
+    if [ "${confirm}" != "CREATE" ]; then
+        if [ "${CLEANED_INTERRUPTED:-0}" = "1" ]; then
+            die "cancelado por ti; solo se borraron las particiones interrumpidas que confirmaste con BORRAR"
+        fi
+        die "cancelado por ti; no se modifico nada"
+    fi
 
     # Last pre-destructive gate: same stick, same layout, still fits.
     revalidate_installer
@@ -630,7 +762,8 @@ main() {
     # initialized (early-boot initramfs). The SYSTEM keyfile and every
     # LUKS volume key/salt cryptsetup generates below depend on it;
     # /dev/urandom alone would not wait. See docs/product/luks.md.
-    head -c 1 /dev/random > /dev/null 2>&1 || true
+    head -c 1 /dev/random > /dev/null 2>&1 \
+        || die "no se pudo esperar la entropia del kernel (/dev/random)"
     head -c 64 /dev/urandom | write_secret_file "${work}/system.keyfile" \
         || die "no se pudo crear el keyfile de SYSTEM"
     [ "$(wc -c < "${work}/system.keyfile" | tr -d ' ')" -eq 64 ] \
@@ -665,6 +798,16 @@ main() {
         wait_verify_partition "${persist_dev}" MAROCK-PERSIST "${persist_mib}" \
             || die "la particion PERSIST creada no verifica (dispositivo/partlabel/tamano)"
     fi
+    # Erase stale signatures from previous attempts at these offsets
+    # (identity already proven above) before any luksFormat.
+    wipe_partition_signatures "${boot_dev}" MAROCK-BOOT "${BOOT_MIB}" \
+        || die "no se pudieron limpiar firmas viejas en BOOT (${VERIFY_REASON})"
+    wipe_partition_signatures "${system_dev}" MAROCK-SYSTEM "${SYSTEM_MIB}" \
+        || die "no se pudieron limpiar firmas viejas en SYSTEM (${VERIFY_REASON})"
+    if [ "${persist_mib}" -gt 0 ]; then
+        wipe_partition_signatures "${persist_dev}" MAROCK-PERSIST "${persist_mib}" \
+            || die "no se pudieron limpiar firmas viejas en PERSIST (${VERIFY_REASON})"
+    fi
     PHASE=formatting
 
     # Deterministic KDF floors (docs/product/luks.md): fixed iteration
@@ -677,7 +820,7 @@ main() {
     PBKDF2_ARGS="--pbkdf pbkdf2 --hash sha512 --pbkdf-force-iterations 2000000"
     ARGON_ARGS="--pbkdf argon2id --pbkdf-memory 524288 --pbkdf-parallel 4 --pbkdf-force-iterations 4"
     verify_new_partition "${boot_dev}" MAROCK-BOOT "${BOOT_MIB}" \
-        || die "la particion BOOT ya no verifica antes de cifrarla"
+        || die "la particion BOOT ya no verifica antes de cifrarla (${VERIFY_REASON})"
     say "[2/6] Cifrando BOOT (LUKS2)... puede tardar ~1 minuto"
     # shellcheck disable=SC2086
     # BOOT sector 512: most conservative for GRUB cryptodisk.
@@ -693,7 +836,7 @@ main() {
     valid_uuid "${boot_uuid}" || die "BOOT LUKS UUID invalido; no se interpola en grub.cfg"
 
     verify_new_partition "${system_dev}" MAROCK-SYSTEM "${SYSTEM_MIB}" \
-        || die "la particion SYSTEM ya no verifica antes de cifrarla"
+        || die "la particion SYSTEM ya no verifica antes de cifrarla (${VERIFY_REASON})"
     say "[3/6] Cifrando SYSTEM (LUKS2 Argon2id)... puede tardar ~1 minuto"
     # shellcheck disable=SC2086
     cryptsetup luksFormat ${LUKS_COMMON} ${ARGON_ARGS} \
@@ -722,7 +865,7 @@ main() {
         # persist_dev was derived from the target disk and verified
         # above; re-verify immediately before formatting it.
         verify_new_partition "${persist_dev}" MAROCK-PERSIST "${persist_mib}" \
-            || die "la particion PERSIST ya no verifica antes de cifrarla"
+            || die "la particion PERSIST ya no verifica antes de cifrarla (${VERIFY_REASON})"
         printf '%s' "${persist_pass}" | write_secret_file "${work}/persist.key" \
             || die "no se pudo crear el archivo temporal de persistencia"
         # shellcheck disable=SC2086
@@ -769,9 +912,20 @@ main() {
     write_secret_file "${work}/keycpio/marock/system.keyfile" \
         < "${work}/system.keyfile" \
         || die "keyfile copy failed"
-    (cd "${work}/keycpio" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
-        > /run/marock-boot/marock-key.cpio.gz || die "key cpio failed"
+    # No find|cpio|gzip pipeline: without pipefail a cpio failure is
+    # masked by gzip rc=0 and Secure could never unlock SYSTEM.
+    (cd "${work}/keycpio" && printf '%s\n' marock marock/system.keyfile \
+        | cpio -o -H newc 2>/dev/null) > "${work}/marock-key.cpio" \
+        || die "key cpio failed"
+    [ -s "${work}/marock-key.cpio" ] || die "key cpio empty"
+    cpio -t < "${work}/marock-key.cpio" 2>/dev/null \
+        | grep -qx 'marock/system.keyfile' \
+        || die "key cpio does not contain marock/system.keyfile"
+    gzip -9 -c "${work}/marock-key.cpio" > /run/marock-boot/marock-key.cpio.gz \
+        || die "key cpio gzip failed"
     [ -s /run/marock-boot/marock-key.cpio.gz ] || die "key cpio empty"
+    gzip -t /run/marock-boot/marock-key.cpio.gz 2>/dev/null \
+        || die "key cpio gzip corrupt"
     write_boot_grub_cfg "${system_uuid}" > /run/marock-boot/grub/grub.cfg \
         || die "BOOT grub.cfg write failed"
     grep -q "marock.system_uuid=${system_uuid}" /run/marock-boot/grub/grub.cfg \
@@ -814,8 +968,12 @@ main() {
     for cfg in /run/marock-esp/EFI/debian/grub/grub.cfg \
                /run/marock-esp/EFI/debian/grub.cfg; do
         if [ -f "${cfg}" ] && [ ! -L "${cfg}" ]; then
-            sed -i "s/MAROCK_BOOT_UUID/${boot_uuid}/g" "${cfg}" \
-                || die "no se pudo actualizar ${cfg}"
+            # Replace the placeholder, or a previous BOOT UUID left by
+            # an interrupted finalizing (retry after BORRAR): otherwise
+            # reprovisioning dies here with Secure pointing at a dead UUID.
+            sed -i -e "s/MAROCK_BOOT_UUID/${boot_uuid}/g" \
+                -e "s/cryptomount -u [0-9a-fA-F-]\{36\}/cryptomount -u ${boot_uuid}/g" \
+                "${cfg}" || die "no se pudo actualizar ${cfg}"
             if grep -q "${boot_uuid}" "${cfg}"; then
                 _cfg_updated=1
             fi

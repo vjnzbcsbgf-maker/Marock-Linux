@@ -12,10 +12,14 @@ umask 077
 say() { printf '%s\n' "$*" > /dev/console 2>/dev/null || printf '%s\n' "$*"; }
 die() {
     say "MAROCK SECURE BOOT FAILED: $*"
+    shred -u /marock/system.keyfile 2>/dev/null || rm -f /marock/system.keyfile 2>/dev/null || true
     say "Powering off in 10 seconds."
     sleep 10
-    poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
-    exit 1
+    # Fail-closed means never returning to init: keep trying.
+    while true; do
+        poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+        sleep 5
+    done
 }
 
 for _m in dm-crypt aes xts sha512 ext4; do modprobe "${_m}" 2>/dev/null || true; done
@@ -39,7 +43,14 @@ for param in $(cat /proc/cmdline 2>/dev/null); do
     esac
 done
 [ -n "${system_uuid}" ] || die "marock.system_uuid missing on cmdline"
+case "${system_uuid}" in
+    ????????-????-????-????-????????????) ;;
+    *) die "marock.system_uuid malformed" ;;
+esac
+case "${system_uuid}" in *[!0-9a-fA-F-]*) die "marock.system_uuid malformed" ;; esac
 [ -f /marock/system.keyfile ] || die "system keyfile not loaded from encrypted BOOT"
+[ "$(wc -c < /marock/system.keyfile | tr -d ' ')" -eq 64 ] \
+    || die "system keyfile has wrong size"
 
 _i=0
 system_dev=""

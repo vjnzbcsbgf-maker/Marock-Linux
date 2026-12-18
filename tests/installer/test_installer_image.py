@@ -57,10 +57,15 @@ class TestWizard(unittest.TestCase):
         # No /marock/system.keyfile on host and no cmdline uuid -> must fail
         # (die path sleeps 10s; patch sleep/poweroff via PATH stubs).
         with tempfile.TemporaryDirectory() as td:
-            for name in ("sleep", "poweroff", "halt"):
+            for name in ("sleep", "halt"):
                 p = Path(td) / name
                 p.write_text("#!/bin/sh\nexit 0\n")
                 p.chmod(0o755)
+            # die() now loops poweroff forever (never returns to init);
+            # the stub simulates a real poweroff by killing its parent.
+            p = Path(td) / "poweroff"
+            p.write_text("#!/bin/sh\nkill -9 $PPID\n")
+            p.chmod(0o755)
             r = run(["sh", str(UNLOCK)],
                     env={"PATH": td + ":" + os.environ["PATH"]}, timeout=30)
             self.assertNotEqual(r.returncode, 0)
@@ -185,6 +190,53 @@ class TestWizardRedTeam(unittest.TestCase):
         self.assertNotIn("BAD-", r.stdout)
         self.assertIn("strong-ok", r.stdout)
 
+    def test_strength_rejects_non_ascii_and_edge_spaces(self):
+        # TTY/GRUB keyboard is US: an accent/ene accepted at setup
+        # would lock the user out at the cryptodisk prompt.
+        r = self.source_run(
+            "check_strength 'contrasena-segura-12345' && echo ascii-ok; "
+            "check_strength 'contrase\303\261a-segura-12345' "
+            "&& echo BAD-ENE; "
+            "check_strength ' leading-space-pass-123' && echo BAD-LEAD; "
+            "check_strength 'trailing-space-pass-123 ' && echo BAD-TRAIL; "
+            "echo done")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ascii-ok", r.stdout)
+        self.assertNotIn("BAD-", r.stdout)
+
+    def test_wipe_signatures_behaviour_with_stubs(self):
+        # Stale LUKS surviving the wipe must fail; clean (isLuks rc=1)
+        # must pass; isLuks error rc!=0,1 must fail closed.
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            for name, body in (
+                ("dd", "#!/bin/sh\nexit 0\n"),
+                ("blockdev", "#!/bin/sh\nexit 0\n"),
+                ("wipefs", "#!/bin/sh\nexit 0\n"),
+                ("cryptsetup", "#!/bin/sh\nexit ${STUB_ISLUKS_RC:-1}\n"),
+            ):
+                f = td / name
+                f.write_text(body)
+                f.chmod(0o755)
+            script = (
+                f'PATH="{td}:$PATH"; '
+                "verify_new_partition() { return 0; }; "
+                "STUB_ISLUKS_RC=1; export STUB_ISLUKS_RC; "
+                "wipe_partition_signatures /dev/sdb4 MAROCK-SYSTEM 4096 "
+                "&& echo clean-ok; "
+                "STUB_ISLUKS_RC=0; "
+                "wipe_partition_signatures /dev/sdb4 MAROCK-SYSTEM 4096 "
+                "|| echo stale-rejected-$VERIFY_REASON; "
+                "STUB_ISLUKS_RC=2; "
+                "wipe_partition_signatures /dev/sdb4 MAROCK-SYSTEM 4096 "
+                "|| echo error-rejected-$VERIFY_REASON; echo done")
+            r = self.source_run(script)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("clean-ok", r.stdout)
+            self.assertIn("stale-rejected-stale-luks-survived-wipe",
+                          r.stdout)
+            self.assertIn("error-rejected-isluks-check-failed-2", r.stdout)
+
     def test_destructive_source_contract(self):
         src = WIZARD.read_text()
         # No global label resolution for destructive targets: devices
@@ -218,7 +270,30 @@ class TestWizardRedTeam(unittest.TestCase):
                         src.rindex("SETUP COMPLETE"))
         # Partial-state honesty.
         self.assertIn("PHASE=partitioning", src)
-        self.assertIn("reflashea", src)
+        # Stale LUKS header at reused offset must be wiped, not fail
+        # identity (Lenovo 2026-12-17: sectors exact, SETUP FAILED).
+        self.assertIn("wipe_partition_signatures", src)
+        self.assertIn("stale-luks-survived-wipe", src)
+        self.assertIn("VERIFY_REASON", src)
+        # Interrupted install can be cleaned in place with BORRAR.
+        self.assertIn("offer_interrupted_cleanup", src)
+        self.assertIn('"BORRAR"', src)
+        self.assertIn("marock-provisioned.txt", src)
+        # All three partitions wiped, before the first luksFormat:
+        # deleting a call must break this test (Lenovo regression).
+        self.assertEqual(
+            src.count('wipe_partition_signatures "${'), 3)
+        self.assertLess(src.rindex('wipe_partition_signatures "${'),
+                        src.index("cryptsetup luksFormat"))
+        # Marker check fail-closed (rc 2 = unreadable ESP), interrupted
+        # finalizing retry replaces a previous cryptomount UUID,
+        # persistence size rejects octal-looking leading zeros,
+        # key-cpio content verified (no masked pipeline).
+        self.assertIn("_marker_rc", src)
+        self.assertIn("cryptomount -u [0-9a-fA-F-]", src)
+        self.assertIn("Sin ceros a la izquierda", src)
+        self.assertIn("grep -qx 'marock/system.keyfile'", src)
+        self.assertIn("CLEANED_INTERRUPTED", src)
 
 
 class TestImageLayout(unittest.TestCase):
