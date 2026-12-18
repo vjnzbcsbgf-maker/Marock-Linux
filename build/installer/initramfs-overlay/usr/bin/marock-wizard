@@ -289,8 +289,8 @@ disk_identity() { # disk -> size/model/serial/removable fingerprint
     _base="${1##*/}"
     _size="$(cat "/sys/block/${_base}/size" 2>/dev/null || echo '?')"
     _removable="$(cat "/sys/block/${_base}/removable" 2>/dev/null || echo '?')"
-    _model="$(tr -cd 'A-Za-z0-9 ._-' < "/sys/block/${_base}/device/model" 2>/dev/null || true)"
-    _serial="$(tr -cd 'A-Za-z0-9 ._-' < "/sys/block/${_base}/device/serial" 2>/dev/null || true)"
+    _model=""; [ -f "/sys/block/${_base}/device/model" ] && _model="$(tr -cd 'A-Za-z0-9 ._-' < "/sys/block/${_base}/device/model")"
+    _serial=""; [ -f "/sys/block/${_base}/device/serial" ] && _serial="$(tr -cd 'A-Za-z0-9 ._-' < "/sys/block/${_base}/device/serial")"
     printf 'sectors=%s removable=%s model=%s serial=%s esp_uuid=%s live_uuid=%s\n' \
         "${_size}" "${_removable}" "${_model}" "${_serial}" \
         "$(blkid_value "${ESP_DEV}" UUID)" \
@@ -405,6 +405,23 @@ verify_new_partition() {
         return 1
     fi
     return 0
+}
+
+# Kernel/udev may lag parted on real USB hardware (Lenovo 2026-12-17:
+# BOOT verified, SYSTEM stale). Retry with reread before failing.
+wait_verify_partition() { # dev partlabel mib
+    _i=0
+    while [ "${_i}" -lt 20 ]; do
+        if verify_new_partition "$1" "$2" "$3"; then
+            return 0
+        fi
+        partprobe "${TARGET_DISK}" 2>/dev/null || true
+        blockdev --rereadpt "${TARGET_DISK}" 2>/dev/null || true
+        udevadm settle --timeout=2 2>/dev/null || true
+        sleep 1; _i=$((_i + 1))
+    done
+    say "verify $1 expected $2 ${3}MiB observed partlabel=$(blkid_value "$1" PARTLABEL) sectors=$(cat "/sys/class/block/${1##*/}/size" 2>/dev/null || echo '?')"
+    return 1
 }
 
 # copy_verified SRC DST MAX_MIB: source must be a regular file (never
@@ -640,12 +657,12 @@ main() {
         fi
         sleep 1; _i=$((_i + 1))
     done
-    verify_new_partition "${boot_dev}" MAROCK-BOOT "${BOOT_MIB}" \
+    wait_verify_partition "${boot_dev}" MAROCK-BOOT "${BOOT_MIB}" \
         || die "la particion BOOT creada no verifica (dispositivo/partlabel/tamano)"
-    verify_new_partition "${system_dev}" MAROCK-SYSTEM "${SYSTEM_MIB}" \
+    wait_verify_partition "${system_dev}" MAROCK-SYSTEM "${SYSTEM_MIB}" \
         || die "la particion SYSTEM creada no verifica (dispositivo/partlabel/tamano)"
     if [ "${persist_mib}" -gt 0 ]; then
-        verify_new_partition "${persist_dev}" MAROCK-PERSIST "${persist_mib}" \
+        wait_verify_partition "${persist_dev}" MAROCK-PERSIST "${persist_mib}" \
             || die "la particion PERSIST creada no verifica (dispositivo/partlabel/tamano)"
     fi
     PHASE=formatting
