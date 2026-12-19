@@ -12,6 +12,12 @@ Restart=on-failure
 RestartSec=2
 RuntimeDirectory=marock
 RuntimeDirectoryMode=0755
+# Killswitch state (triggered marker, log key, network-killed) lives
+# in /run/marock: a daemon restart must not silently disarm it.
+RuntimeDirectoryPreserve=yes
+# Named profile: the daemon is a python3 script, so a path-attached
+# profile would never attach to the interpreter process.
+AppArmorProfile=marock-agentd
 # The daemon is root by design: it loads nft rules and delegates to the
 # privacy/duress/appnet/encryption/persistence modules (camera/mic kill,
 # LUKS operations, duress). Hardening is therefore bounded but real:

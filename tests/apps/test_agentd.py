@@ -119,7 +119,12 @@ class ProtocolTests(unittest.TestCase):
             ("tor_set_bridges", {"mode": "obfs4"}),
         ]
         for action, params in cases:
-            resp = agentd.handle_request({"action": action, "params": params})
+            # Root caller: several cases are de-protecting actions
+            # that uid 1000 may only run after interactive
+            # confirmation (covered in test_agentd_confirmation);
+            # here we pin the missing-module behavior itself.
+            resp = agentd.handle_request(
+                {"action": action, "params": params}, caller_uid=0)
             self.assertFalse(resp["ok"], (action, resp))
             self.assertIn("module not installed", resp["error"], action)
 
@@ -170,7 +175,7 @@ class ValidationTests(unittest.TestCase):
         # PIN) must be validated and forwarded by keyword.
         for bad in ("12", "abcd", "1234567890123", 123456, True, []):
             resp = self.assert_rejected(
-                "duress_setup", {"pin": "7391", "current_pin": bad})
+                "duress_setup", {"pin": "739184", "current_pin": bad})
             self.assertIn("current_pin", resp["error"], bad)
         captured = {}
 
@@ -183,28 +188,30 @@ class ValidationTests(unittest.TestCase):
         agentd.delegate = fake_delegate
         try:
             agentd.act_duress_setup(
-                {"pin": "7391", "erase_persistence": True,
-                 "current_pin": "4815"})
+                {"pin": "739184", "erase_persistence": True,
+                 "current_pin": "481516"})
             self.assertEqual(captured["module"], "duress")
             # Positional args stay (pin, erase): current_pin is the
             # module's 5th parameter, keyword-only from here.
-            self.assertEqual(captured["args"], ("7391", True))
+            self.assertEqual(captured["args"], ("739184", True))
             self.assertEqual(captured["kwargs"],
-                             {"pin": "7391", "erase_persistence": True,
-                              "current_pin": "4815"})
+                             {"pin": "739184", "erase_persistence": True,
+                              "current_pin": "481516"})
             # First-time setup: absent/null/empty current_pin -> None.
-            for params in ({"pin": "7391"},
-                           {"pin": "7391", "current_pin": None},
-                           {"pin": "7391", "current_pin": ""}):
+            for params in ({"pin": "739184"},
+                           {"pin": "739184", "current_pin": None},
+                           {"pin": "739184", "current_pin": ""}):
                 agentd.act_duress_setup(params)
                 self.assertIsNone(captured["kwargs"]["current_pin"],
                                   params)
         finally:
             agentd.delegate = real_delegate
-        # A valid current_pin passes validation and reaches the module.
+        # A valid current_pin passes validation and reaches the module
+        # (root caller; uid 1000 needs confirmation first).
         resp = agentd.handle_request(
             {"action": "duress_setup",
-             "params": {"pin": "7391", "current_pin": "4815"}})
+             "params": {"pin": "739184", "current_pin": "481516"}},
+            caller_uid=0)
         self.assertFalse(resp["ok"], resp)
         self.assertIn("module not installed", resp["error"])
         # current_pin is a secret: never echoed in errors/logs.
@@ -232,9 +239,18 @@ class ValidationTests(unittest.TestCase):
             resp = self.assert_rejected("persistence_erase",
                                         {"confirm": confirm})
             self.assertIn("BORRAR", resp["error"])
-        # Correct confirm passes validation and reaches the (missing) module.
+        # Correct confirm is only a typo guard: "BORRAR" is public,
+        # so uid 1000 still needs interactive confirmation and the
+        # module is never reached without it.
         resp = agentd.handle_request(
             {"action": "persistence_erase", "params": {"confirm": "BORRAR"}})
+        self.assertFalse(resp["ok"])
+        self.assertIn("confirmation", resp["error"])
+        self.assertNotIn("module not installed", resp["error"])
+        # Root reaches the (missing) module directly.
+        resp = agentd.handle_request(
+            {"action": "persistence_erase",
+             "params": {"confirm": "BORRAR"}}, caller_uid=0)
         self.assertFalse(resp["ok"])
         self.assertIn("module not installed", resp["error"])
 
@@ -262,10 +278,11 @@ class ValidationTests(unittest.TestCase):
             self.assert_rejected("tor_set_bridges", {"mode": bad_mode})
         self.assert_rejected("gps_set", {"enabled": "no"})
         self.assert_rejected("bluetooth_set", {})
-        # country param name accepted as GUI sends it (reaches module)
+        # country param name accepted as GUI sends it (reaches module
+        # for root; uid 1000 needs confirmation to pin a country)
         resp = agentd.handle_request(
             {"action": "tor_set_exit_country",
-             "params": {"country": "NL"}})
+             "params": {"country": "NL"}}, caller_uid=0)
         self.assertIn("module not installed", resp["error"])
 
     def test_no_clearnet_direct_appnet_mode(self):
@@ -476,27 +493,37 @@ class SocketTests(unittest.TestCase):
             conn, _ = server.accept()
             agentd.serve_client(conn, allowed)
 
-        # Allowed uid (our own) gets a real answer.
-        thread = threading.Thread(
-            target=serve_once, args=({os.getuid()},), daemon=True)
-        thread.start()
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(10)
-            client.connect(sock_path)
-            client.sendall(b'{"action": "status", "params": {}}\n')
-            client.sendall(b'{"action": "nope", "params": {}}\n')
-            client.sendall(b'not json\n')
-            data = b""
-            while data.count(b"\n") < 3:
-                chunk = client.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
-        lines = [json.loads(line) for line in data.decode().splitlines()]
+        # Allowed uid (our own) gets a real answer. One request per
+        # connection: pipelined lines after the first are never
+        # dispatched (an inherited fd must not keep the original
+        # peer identity for later requests).
+        def roundtrip(payload):
+            thread = threading.Thread(
+                target=serve_once, args=({os.getuid()},), daemon=True)
+            thread.start()
+            with socket.socket(socket.AF_UNIX,
+                               socket.SOCK_STREAM) as client:
+                client.settimeout(10)
+                client.connect(sock_path)
+                client.sendall(payload)
+                data = b""
+                while True:
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            thread.join(timeout=5)
+            return [json.loads(line)
+                    for line in data.decode().splitlines()]
+
+        lines = roundtrip(b'{"action": "status", "params": {}}\n'
+                          b'{"action": "nope", "params": {}}\n'
+                          b'not json\n')
+        self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0]["ok"])
-        self.assertFalse(lines[1]["ok"])
-        self.assertFalse(lines[2]["ok"])
-        thread.join(timeout=5)
+        self.assertFalse(roundtrip(
+            b'{"action": "nope", "params": {}}\n')[0]["ok"])
+        self.assertFalse(roundtrip(b'not json\n')[0]["ok"])
 
         # Disallowed uid is refused before any dispatch.
         thread = threading.Thread(
@@ -692,6 +719,9 @@ class AuditFixTests(unittest.TestCase):
                        "/etc/tor/torrc r",
                        "/run/tor/control.authcookie r",
                        "/proc/modules r",
+                       "/proc/[0-9]*/mountinfo r",
+                       "/live/persistence/TailsData_unlocked/"
+                       "marock-duress.json.tmp.* rw",
                        "/tmp/marock-key-* rw",
                        "/usr/bin/curl ix", "/usr/bin/openssl ix",
                        "/usr/sbin/usbguard ix", "/usr/sbin/wipefs ix"):

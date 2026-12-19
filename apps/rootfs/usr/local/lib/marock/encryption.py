@@ -93,7 +93,7 @@ ARGON_MAX_CPUS = 64
 # cryptsetup: 0 ok, 2 = bad passphrase / no permission. Everything
 # else is an operational error, i.e. inconclusive.
 _RC_BAD_PASSPHRASE = 2
-_DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._/-]+$")
+_DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._/-]+\Z")
 # Serialize slot mutations: parallel change/add calls racing on
 # the same header can split passphrases across slots.
 _op_lock = threading.RLock()
@@ -445,14 +445,24 @@ def _dump_keyslots(runner, device):
         return None, "luksDump metadata not JSON"
     if not isinstance(metadata, dict):
         return None, "luksDump metadata not an object"
-    keyslots = metadata.get("keyslots") or {}
+    # A LUKS2 header always carries a keyslots object (possibly
+    # empty). Missing/null means this is not the metadata we think
+    # it is; never report that as "zero slots".
+    keyslots = metadata.get("keyslots")
     if not isinstance(keyslots, dict):
-        return None, "luksDump keyslots not an object"
+        return None, "luksDump keyslots missing or not an object"
     slots = {}
     for slot, info in keyslots.items():
-        if not (isinstance(slot, str) and slot.isdigit()
-                and 0 <= int(slot) < MAX_LUKS_SLOTS):
-            return None, "luksDump reported implausible slot %r" % slot
+        # Canonical ASCII ids only ("0".."31"): rejects unicode
+        # digits int() would choke on or silently accept, and
+        # "01"-style aliases that would double-count slot 1.
+        # The raw id is never echoed: header keys are attacker-
+        # controlled strings and errors reach the GUI/logs.
+        if not (isinstance(slot, str) and len(slot) <= 2
+                and slot.isascii() and slot.isdigit()
+                and str(int(slot)) == slot
+                and int(slot) < MAX_LUKS_SLOTS):
+            return None, "luksDump reported an implausible slot id"
         if not isinstance(info, dict):
             return None, "luksDump slot %s metadata malformed" % slot
         slots[slot] = info
@@ -497,12 +507,52 @@ def _slots_opened_by(runner, device, passphrase, keyslots=None):
     return matched, None
 
 
+_KDF_TYPES = ("pbkdf2", "argon2id", "argon2i")
+
+
+def _bounded_kdf_int(kdf, key, maximum):
+    """KDF parameter for display, or None if absent/implausible.
+
+    Below-floor-but-sane values pass through (the GUI should show
+    e.g. iterations=1000 next to kdf_ok=False); negative or absurd
+    values from a tampered header become None instead of being
+    echoed verbatim.
+    """
+    value = _kdf_int(kdf, key)
+    if value is None or not (0 <= value <= maximum):
+        return None
+    return value
+
+
 def boot_slots(runner=None):
     """Sanitized BOOT key-slot inventory for the GUI. Read-only.
 
-    Reports slot ids + KDF types/parameters and structural warnings
-    (no PBKDF2 slot = GRUB cannot unlock; one slot = no recovery).
-    Never returns salts, digests, offsets or key material.
+    Normal-safe: discovery is blkid label matching (label +
+    PARTLABEL, exactly one device) and the only cryptsetup call is
+    `luksDump --dump-json-metadata`, which reads the plaintext
+    LUKS2 header. Nothing is unlocked, mounted or tested against a
+    passphrase, so the encrypted partitions stay untouched.
+
+    Success: {"ok": True, "device": str, "slots": [entry, ...]
+    sorted by slot id, "slots_used": int, "slots_free": int,
+    "has_pbkdf2_slot": bool, "has_argon2id_slot": bool,
+    "warnings": [str], "note": str}. Every entry has exactly the
+    keys {"slot": str ("0".."31"), "kdf": "pbkdf2"|"argon2id"|
+    "argon2i"|None, "kdf_ok": bool, "hash": "sha256"|"sha512"|None,
+    "iterations": int|None, "memory_kib": int|None,
+    "time": int|None, "cpus": int|None}; parameters that do not
+    apply to the slot's KDF are None. kdf_ok means the KDF is known
+    and at/above the rotation floors. Failure: {"ok": False,
+    "errors": [str]}.
+
+    Whitelist sanitization: header strings (KDF type/hash) are
+    returned only if they match known values, so a tampered header
+    cannot smuggle arbitrary strings into the GUI/logs, and salts,
+    digests, offsets and key material are never read out at all.
+    Structural warnings cover no PBKDF2 slot (GRUB cannot unlock),
+    one slot (no recovery) and unknown/below-floor KDFs. Note the
+    inventory cannot tell WHICH slot is a recovery slot; metadata
+    alone does not say.
     """
     runner = runner or _default_runner
     device, problem = _find_boot_device(runner)
@@ -513,16 +563,28 @@ def boot_slots(runner=None):
         return {"ok": False, "errors": [problem]}
     slots = []
     for slot in sorted(keyslots, key=int):
-        kdf = keyslots[slot].get("kdf") or {}
-        entry = {"slot": slot, "kdf": kdf.get("type"),
-                 "kdf_ok": _kdf_args(kdf) is not None}
-        if kdf.get("type") == "pbkdf2":
-            entry["hash"] = kdf.get("hash")
-            entry["iterations"] = _kdf_int(kdf, "iterations")
-        elif kdf.get("type") in ("argon2id", "argon2i"):
-            entry["memory_kib"] = _kdf_int(kdf, "memory")
-            entry["time"] = _kdf_int(kdf, "time")
-            entry["cpus"] = _kdf_int(kdf, "cpus")
+        kdf = keyslots[slot].get("kdf")
+        if not isinstance(kdf, dict):
+            kdf = {}
+        kdf_type = kdf.get("type")
+        if kdf_type not in _KDF_TYPES:
+            kdf_type = None
+        entry = {"slot": slot, "kdf": kdf_type,
+                 "kdf_ok": _kdf_args(kdf) is not None,
+                 "hash": None, "iterations": None,
+                 "memory_kib": None, "time": None, "cpus": None}
+        if kdf_type == "pbkdf2":
+            if kdf.get("hash") in PBKDF2_HASHES:
+                entry["hash"] = kdf["hash"]
+            entry["iterations"] = _bounded_kdf_int(
+                kdf, "iterations", PBKDF2_MAX_ITERATIONS)
+        elif kdf_type in ("argon2id", "argon2i"):
+            entry["memory_kib"] = _bounded_kdf_int(
+                kdf, "memory", ARGON_MAX_MEMORY_KIB)
+            entry["time"] = _bounded_kdf_int(
+                kdf, "time", ARGON_MAX_TIME)
+            entry["cpus"] = _bounded_kdf_int(
+                kdf, "cpus", ARGON_MAX_CPUS)
         slots.append(entry)
     warnings = []
     types = [s["kdf"] for s in slots]
@@ -542,12 +604,14 @@ def boot_slots(runner=None):
     for entry in slots:
         if not entry["kdf_ok"]:
             warnings.append(
-                "slot %s has an unknown or below-floor KDF (%r); "
-                "rotation of that slot will be refused"
-                % (entry["slot"], entry["kdf"]))
+                "slot %s has an unknown, malformed or below-floor "
+                "KDF; rotation of that slot will be refused"
+                % entry["slot"])
     return {"ok": True, "device": device, "slots": slots,
             "slots_used": len(slots),
             "slots_free": MAX_LUKS_SLOTS - len(slots),
+            "has_pbkdf2_slot": "pbkdf2" in types,
+            "has_argon2id_slot": "argon2id" in types,
             "warnings": warnings,
             "note": "header metadata only; nothing unlocked"}
 

@@ -26,7 +26,7 @@
 #    egress-deny firewall (only debian-tor uid leaves) is the backstop.
 #include <tunables/global>
 
-/usr/local/sbin/marock-agentd flags=(enforce) {
+profile marock-agentd /usr/local/sbin/marock-agentd flags=(enforce) {
   #include <abstractions/base>
   #include <abstractions/python>
 
@@ -83,8 +83,12 @@
   /proc/net/arp r,
   /proc/modules r,
   /proc/mounts r,
+  # persistence lock / duress erase identify the ~/Persistent bind
+  # (mapper + root=/Persistent) from mountinfo; /proc/self resolves
+  # to the numeric pid path AppArmor mediates.
+  /proc/[0-9]*/mountinfo r,
   /proc/uptime r,
-  /proc/[0-9]*/{status,stat,cmdline} r,
+  /proc/[0-9]*/{status,stat,cmdline,cgroup,exe} r,
   /etc/hostname r,
   /etc/timezone r,
   /etc/localtime r,
@@ -105,10 +109,16 @@
   /run/user/*/bus rw,
   /run/user/*/pipewire-* rw,
   /run/user/*/pulse/** rw,
+  /sys/class/tty/tty0/active r,
+  /dev/tty[0-9]* w,
+  /dev/console w,
+  /usr/local/bin/marock-* r,
   # 0600 passphrase keyfiles (encryption/persistence/backup modules).
   /tmp/marock-key-* rw,
   /tmp/marock-persist-* rw,
   /tmp/marock-backup-* rw,
+  /tmp/marock-gnupg-*/ rw,
+  /tmp/marock-gnupg-*/** rw,
 
   # Camera/mic system kill (privacy module): module unload + sysfs
   # unbind + USBGuard; the daemon never opens a video device node.
@@ -197,6 +207,7 @@
   /usr/sbin/wipefs ix,
   /usr/bin/mountpoint ix,
   /usr/bin/gpg ix,
+  /usr/bin/gpg-agent ix,
   /usr/bin/age ix,
 
   # Tor control/consensus/geoip + bridge config (torctl module).
@@ -213,12 +224,16 @@
 
   # Marock persistence + per-app menu overrides (appnet module).
   # Only Marock's own subtree, never all persistence plaintext; the
-  # duress copy in stock Tails persistence is a single named file.
+  # duress copy in Marock persistence (/live/persistence/marock/
+  # marock/marock-duress.json, incl. its .tmp.<pid>.<token> write
+  # temp) is covered by the marock/** grant above, and the stock
+  # Tails copy is a single named file plus its write temp pattern
+  # (duress._write_config: <path>.tmp.<pid>.<token>).
   /live/persistence/marock/ rw,
   /live/persistence/marock/** rw,
   /live/persistence/TailsData_unlocked/ r,
   /live/persistence/TailsData_unlocked/marock-duress.json rw,
-  /live/persistence/TailsData_unlocked/marock-duress.json.tmp rw,
+  /live/persistence/TailsData_unlocked/marock-duress.json.tmp.* rw,
   /home/amnesia/.local/ rw,
   /home/amnesia/.local/share/ rw,
   /home/amnesia/.local/share/applications/ rw,
@@ -250,6 +265,7 @@
   /media/amnesia/*/ r,
   /media/amnesia/*/marock-backup-*.tar.{gpg,age} rw,
   /media/amnesia/*/marock-backup-*.tar.{gpg,age}.part rw,
+  /media/amnesia/*/marock-*.txt r,
 
   # Everything not granted above is denied by default (in particular
   # the rest of /home); these are explicit belt-and-braces denies.

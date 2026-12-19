@@ -52,9 +52,13 @@ class TestVersionUnification(unittest.TestCase):
         self.assertIn("marock-linux-%s-installer-amd64.img" % self.version,
                       readme)
         changelog = (ROOT / "CHANGELOG.md").read_text()
-        first = re.search(r"^## \[([^\]]+)\]", changelog, re.M)
-        self.assertIsNotNone(first)
-        self.assertEqual(first.group(1), self.version)
+        heads = re.findall(r"^## \[([^\]]+)\]", changelog, re.M)
+        self.assertTrue(heads)
+        # An [Unreleased] section may sit above the current version;
+        # the first versioned head must be the current version.
+        versioned = [h for h in heads if h != "Unreleased"]
+        self.assertTrue(versioned)
+        self.assertEqual(versioned[0], self.version)
 
     def test_osrel_example_agrees(self):
         osrel = (ROOT / "boot/uefi/osrel.example").read_text()

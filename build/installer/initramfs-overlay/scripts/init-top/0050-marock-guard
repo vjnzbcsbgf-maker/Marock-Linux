@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+# Marock early boot guard (init-top, first script). In setup/secure
+# mode, refuse an initramfs rescue shell (`break=`) and refuse to
+# continue when the wizard/secure-unlock binary is absent (the ISO
+# Secure/Setup entries are markers without those hooks: booting on
+# would present a Normal live session as if it were Secure). Normal
+# Mode is untouched. Fail-closed means poweroff loop, never a shell.
+#
+# marock.mode validation, counted BEFORE anything else acts on it:
+# no token at all = Normal/upstream (inert); exactly one of
+# normal|setup|secure = that mode; a duplicate token, an unknown or
+# empty value, or a bare `marock.mode` without `=` is a tampered
+# cmdline and powers off -- it must never silently degrade to Normal
+# (e.g. marock.mode=secure marock.mode=normal, or securex).
+PREREQ=""
+prereqs() { echo "${PREREQ}"; }
+case "${1:-}" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+fail_closed() {
+    echo "Marock: $1" > /dev/console 2>/dev/null || echo "Marock: $1"
+    echo "Marock: powering off (fail-closed, no rescue shell)." \
+        > /dev/console 2>/dev/null || true
+    sleep 10
+    while true; do
+        poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+        sleep 5
+    done
+}
+
+cmdline_file=/proc/cmdline
+mode=""
+mode_count=0
+break_seen=0
+set -f
+# shellcheck disable=SC2013 # cmdline is space-separated words, not lines
+for param in $(cat "${cmdline_file}" 2>/dev/null); do
+    case "${param}" in
+        marock.mode)
+            mode=""
+            mode_count=$((mode_count + 1))
+            ;;
+        marock.mode=*)
+            mode="${param#marock.mode=}"
+            mode_count=$((mode_count + 1))
+            ;;
+        break | break=*)
+            break_seen=1
+            ;;
+    esac
+done
+set +f
+
+if [ "${mode_count}" -gt 1 ]; then
+    fail_closed "duplicate marock.mode on cmdline"
+fi
+case "${mode_count}:${mode}" in
+    0:) exit 0 ;;            # no token: Normal/upstream, untouched
+    1:normal) exit 0 ;;
+    1:setup | 1:secure) ;;
+    *) fail_closed "unknown or empty marock.mode on cmdline" ;;
+esac
+[ "${break_seen}" = "0" ] \
+    || fail_closed "break= rescue shell refused in Marock ${mode} mode"
+if [ "${mode}" = "setup" ] && [ ! -x /usr/bin/marock-wizard ]; then
+    fail_closed "First-Boot Setup is not available on this medium; use the Marock installer USB image"
+fi
+if [ "${mode}" = "secure" ] && [ ! -x /usr/bin/marock-secure-unlock ]; then
+    fail_closed "Secure Mode is not available on this medium; use the provisioned Marock installer USB"
+fi
+exit 0

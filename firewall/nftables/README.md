@@ -27,7 +27,9 @@ rewritten app traffic to loopback). All three: **policy drop**.
 ### IPv4 egress (output)
 
 Accepted, in order: loopback (Tor SOCKS/TransPort/DNSPort/control),
-established/related, root DHCP client (udp 68→67 only), then drops for
+established/related, root DHCP client (udp 68→67, IPv4-pinned,
+`meta length <= 1024`, rate-limited 30/minute; DHCPv6 546→547 capped
+at 1280, pinned to `ff02::1:2`/`fe80::/10`, same rate limit), then drops for
 DNS/DoT/mDNS/LLMNR (53/853/5353/5355), private/LAN/multicast
 destinations, and only then the single clearnet-capable accept: the Tor
 daemon UID (`debian-tor`) to public IPv4. Everything else is dropped
@@ -38,9 +40,13 @@ it opens nothing upstream does not already allow.
 
 No IPv6 egress at all in Secure Mode, including for Tor: Tails' Tor
 enforcement is IPv4-based and an IPv6 path would be an unmonitored leak
-channel. Sole exceptions are link bring-up protocols that cannot carry
-application data: ICMPv6 neighbor discovery / MLD and DHCPv6 client
-(udp 546→547). All other IPv6 is dropped and counted
+channel. Sole exceptions are link bring-up protocols, pinned so they
+cannot carry bulk application data: ICMPv6 NS/NA + MLD (hop-limit and
+`meta length <= 512` pinned; **no router solicitation/advertisement
+accepts** — Secure Mode has no IPv6 egress for SLAAC to configure, and
+RA would be a rogue-router channel from any on-link device) and the
+DHCPv6 client (udp 546→547, link-local pinned, rate-limited). All
+other IPv6 is dropped and counted
 (`ac_ipv6_blocked`). If a future upstream enables Tor-over-IPv6, this
 policy must be revisited explicitly — do not just widen it.
 
@@ -54,9 +60,22 @@ DoH (443) is indistinguishable from other clearnet and falls into
 
 ### Input / forward
 
-Input: loopback, established/related, ICMPv6 ND/MLD, DHCP/DHCPv6
-replies; loopback-sourced packets arriving off-loopback are dropped as
-spoofing. Forward: everything dropped — Marock is never a router.
+Input: loopback, Tor-marked established/related, related ICMP errors,
+ICMPv6 NS/NA/MLD (pinned as above), DHCP replies (length-capped;
+DHCPv6 replies must come from `fe80::/10`); loopback-sourced packets
+arriving off-loopback are dropped as spoofing. Forward: everything
+dropped — Marock is never a router.
+
+`--apply` reloads the table in a single atomic `nft -f` transaction
+(create-if-absent + flush of *this* table + rendered definition), so
+there is no delete-then-load window with no Marock table; a rejected
+transaction leaves the previous table untouched. Exactly one mode
+flag is accepted (`--check --apply` is refused, not last-wins).
+`validate_rules.py` rejects, among other widenings: any
+flush/delete/add/insert/replace/create/rename statement, helper
+chains or jump/goto, accepts in the wrong chain (e.g. Tor UID on
+input), negated accept matches, port-prefix rides (`dport 680`),
+gutted `PRIVATE_V4`, and non-10 chain priorities.
 
 ## Anti-Chupón counters
 
@@ -109,6 +128,14 @@ root/unknown UIDs. `--tor-uid N` exists for off-target validation only.
 - DHCP/ND exceptions trust link-local provisioning: a rogue DHCP server
   or router advertisement can misconfigure addressing/DNS, but cannot
   create an egress path — non-Tor clearnet and DNS remain dropped.
+  DHCP accepts are address-family pinned and length-capped and ND/MLD
+  accepts are hop-limit pinned (ND=255, MLD=1) so the exceptions are
+  not a bulk channel (grietas G-08); a compromised root daemon can
+  still exfiltrate at low rate inside well-formed DHCP options, and
+  root can rewrite this table — the cap removes the free bulk path,
+  it does not make root safe. NOTE: the installed image's copy
+  (`apps/rootfs/etc/nftables/marock-firewall.nft`) needs the same
+  pinning; this directory alone does not prove the shipped table.
 - `meta skuid` trusts UID separation: any process compromised into the
   Tor UID inherits its egress. This matches upstream's trust boundary.
 - Counters are per-boot and reset on reload; they are accounting, not

@@ -18,6 +18,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 
 parse_common_flags "$@"
+[ "${#REMAINING_ARGS[@]}" -le 1 ] || die "expected at most one ISO argument (see --help)"
 ISO="${REMAINING_ARGS[0]:-${MAROCK_OUT_DIR}/marock-linux-${MAROCK_VERSION}-amd64.iso}"
 
 if [ "${DRY_RUN}" = "1" ]; then

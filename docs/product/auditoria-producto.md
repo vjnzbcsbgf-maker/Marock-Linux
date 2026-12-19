@@ -9,6 +9,84 @@ una simulación, se dice.
 
 ---
 
+## Adenda 2026-12-18 (pasadas de 95 y auditoría 300) — el veredicto no cambia
+
+La tabla de la §2 es la foto del 2026-12-17. Desde entonces, en
+código+tests locales/QEMU (sin push verificado aquí, sin hardware):
+dm-verity Secure impuesto con manifiesto firmado por instalación,
+init-bottom fail-closed en Secure, backup sin escape por symlinks,
+duress PIN ≥6, flujo MOK guiado (`protected=false` siempre: enrolar
+no autentica la cadena) y tooling de firma fail-closed **sin clave
+real**. Nada de eso es «stable», «10/10», valor monetario probado ni
+auditoría externa, y la auditoría 300 además **reabrió** gates que
+parecían cerrados (detalle en `grietas.md`, «Corrección auditoría
+300»):
+
+- **G-04 reabierta (P0):** el código de presencia viajaba en claro en
+  una notificación del bus de sesión, capturable por cualquier
+  proceso uid 1000 vía `BecomeMonitor`/eavesdrop. El código ya no lo
+  envía por el bus (GUI verificada → tty, aviso sin código), pero al
+  2026-12-18 un test de la suite aún espera el canal inseguro y
+  **falla**, y no hay test con bus real ni evidencia GNOME/Lenovo.
+  Vender «confirmación de presencia» hoy sería vender el comentario
+  falso que la auditoría refutó.
+- **G-31 nueva (P0):** Secure moría siempre en el layout real porque
+  se exigía UUID largo a MAROCKLIVE (FAT32, serial corto
+  `4D41-524C`). Arreglado en código y el stub ya usa el serial corto
+  exigiendo éxito (suite instalador 38 OK/1 skipped); sigue sin
+  QEMU ni Lenovo con el layout real.
+- **G-33 nueva (P1):** BORRAR/validación de disco solo tenían asserts
+  de texto; ya hay tests conductuales con stubs, pero falta QEMU
+  `wizard-interrupted`, ramas recovery/persistence con respuestas
+  reales y hardware. La recuperación que falló en la Lenovo no está
+  probada de extremo a extremo.
+- **G-32 nueva (P1):** datos viejos en claro sobrevivían dentro de
+  BOOT/SYSTEM/PERSIST de una USB reutilizada pese a prometer
+  sobrescritura. Ahora se sobrescribe la partición completa antes de
+  `luksFormat` (test de interior en verde localmente), con el límite
+  honesto del wear-leveling flash y sin test QEMU de remanencia ni
+  medición en la Kingston real.
+
+Consecuencia comercial: los tiers y precios de `business-model.md`
+§4 son **plan ilustrativo para cuando pasen las puertas**, no
+cotización ni autorización de venta; se justifican por hardware,
+preparación/verificación, soporte y (cuando exista) auditoría
+externa — nunca por escasez del software, porque la GPL permite
+cobrar por copias y también redistribuirlas gratis, y nunca por una
+cifra de «valor» no probada. Comparativa honesta mínima que debe
+acompañar cualquier página de venta: frente a Tails stock, Marock
+añade arranque cifrado y tools propias pero **reduce** el anonymity
+set si se tocan relays/perfiles y es distinguible en LAN; frente a
+una USB cifrada genérica, añade sistema amnésico derivado de Tails
+pero exige confiar en una cadena de arranque aún sin MOK ni firma de
+release. Checklist legal antes de cobrar (además de §3.4): oferta de
+fuente GPL completada y cumplida ≥3 años por cada binario/USB, uso
+nominativo de la marca Tails sin implicar respaldo, licencias de
+firmware por blob revisadas, entidad/fiscal/devoluciones definidos,
+limitación de responsabilidad redactada por abogado, avisos de
+exportación de criptografía según país, y aviso de que el procesador
+de pagos identifica al comprador de un producto de privacidad.
+**NO-GO para vender como producto real: sigue vigente.**
+
+---
+
+### Cómo justificar precio premium sin mentir (cuando pasen las puertas)
+
+| Tier ilustrativo | Qué paga el cliente | Qué NO paga |
+|---|---|---|
+| Descarga | Nada; donación opcional | Exclusividad: GPL, cualquiera redistribuye gratis |
+| USB preparado | Hardware, grabado, verificación de hash/firma, empaque con límites | «Seguridad garantizada» ni código cerrado |
+| USB + soporte | Lo anterior + horas/SLA de soporte, actualizaciones firmadas, reposición | Anonimato absoluto ni auditoría no realizada |
+| Despliegue asistido | Instalación guiada, formación, revisión de configuración | Certificación o cumplimiento legal no evaluado |
+
+El precio se ancla en costes verificables (hardware + tiempo +
+soporte + auditoría externa amortizada), nunca en una cifra de
+«valor» no probada, escasez artificial del software o claims
+«stable/10/10». Comparativa honesta obligatoria junto al precio:
+Tails stock es gratis, auditado por su comunidad y con anonymity
+set mayor; Marock cobra, si acaso, por arranque cifrado, tools y
+servicio — y hoy ni eso, porque el NO-GO sigue vigente.
+
 ## 1. Veredicto
 
 ### 🔴 NO-GO para vender Marock como producto real hoy.
@@ -89,6 +167,14 @@ autor".
   fuera del guest, no afirmados desde dentro.
 - [ ] **Secret scan + SBOM** sobre repo e imagen extraída (A5/A6);
   inventario diff completo vs upstream (A4).
+- [ ] **G-04 cerrada con evidencia** (adenda 2026-12-18): ningún secreto
+  por el bus de sesión, test con bus real intentando `BecomeMonitor`
+  como uid 1000, suite sin tests que codifiquen el canal viejo y
+  confirmación probada en GNOME real en la Lenovo.
+- [ ] **G-31/G-32/G-33 cerradas con evidencia**: Secure físico en el
+  layout provisionado real (stub FAT corto ya corregido); test QEMU
+  de remanencia y tiempo de wipe completo medido en USB real; QEMU
+  `wizard-interrupted` con BORRAR completando el provisionamiento.
 - [ ] **Auditoría externa** (aunque sea pequeña y pagada a un tercero) o,
   como mínimo, revisión de un humano que no sea el autor ni sus agentes.
   Vender seguridad auditada solo por el vendedor es el patrón que el

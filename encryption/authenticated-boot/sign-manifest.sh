@@ -20,12 +20,18 @@ if [[ "${1:-}" == "--backend" ]]; then backend="${2:-}"; shift 2; fi
 manifest="$1"; key="$2"; out="$3"
 
 for f in "$manifest" "$key"; do
-  [[ -f "$f" ]] || { echo "error: not a file: $f" >&2; exit 1; }
+  # No symlinks (verify-manifest.sh already refuses them): a symlinked
+  # key outside the repo pointing at a key inside it would defeat the
+  # repo check below, and the perms check would stat the link target.
+  [[ -f "$f" && ! -L "$f" ]] \
+    || { echo "error: not a regular file (or symlink): $f" >&2; exit 1; }
 done
+# A symlinked output would make openssl/minisign overwrite the target.
+[[ ! -L "$out" ]] || { echo "error: output is a symlink: $out" >&2; exit 1; }
 
 # Refuse keys stored inside the repo tree (script dir is <repo>/encryption/authenticated-boot).
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
-key_abs="$(cd "$(dirname "$key")" && pwd)/$(basename "$key")"
+key_abs="$(readlink -f "$key")"
 case "$key_abs" in
   "$repo_root"/*) echo "error: private key must not be inside the repository" >&2; exit 1 ;;
 esac

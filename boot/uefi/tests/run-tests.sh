@@ -115,10 +115,75 @@ expect_fail "delete dry-run, wrong fingerprint aborts" \
 expect_fail "real run without fingerprint proof refuses (no TTY)" \
     "$HERE/enroll-mok.sh" --cer "$WORK/marock-mok.cer" --yes </dev/null
 
+# --- regressions: key generation + enroll gates -----------------------------
+expect_ok "days 0365 is decimal 365" \
+    "$HERE/generate-mok-key.sh" --out-prefix "$WORK/days365" --days 0365
+expect_fail "huge days cannot wrap into range" \
+    "$HERE/generate-mok-key.sh" --out-prefix "$WORK/dayshuge" \
+    --days 18446744073709551676
+expect_fail "CN with DN injection refused" \
+    "$HERE/generate-mok-key.sh" --out-prefix "$WORK/badcn2" --cn "x,O=evil"
+ln -s "$WORK/elsewhere.key" "$WORK/dangle.key"
+expect_fail "dangling symlink key output refused" \
+    "$HERE/generate-mok-key.sh" --out-prefix "$WORK/dangle" --days 365
+expect_ok "no key written through dangling symlink" \
+    test ! -e "$WORK/elsewhere.key"
+expect_fail "status with --dry-run refused" \
+    "$HERE/enroll-mok.sh" --cer "$WORK/marock-mok.cer" --status --dry-run
+# Not-yet-valid cert: stub `date +%s` two days into the past relative to
+# the cert start (the script allows 1 h skew, not 2 days).
+mkdir -p "$WORK/fakebin"
+cat > "$WORK/fakebin/date" <<'FAKE'
+#!/usr/bin/env bash
+if [[ $1 == "+%s" ]]; then
+    echo $(( $(/usr/bin/date +%s) - 172800 ))
+else
+    exec /usr/bin/date "$@"
+fi
+FAKE
+chmod +x "$WORK/fakebin/date"
+expect_fail "not-yet-valid cert refused at enroll" \
+    env PATH="$WORK/fakebin:$PATH" "$HERE/enroll-mok.sh" \
+    --cer "$WORK/marock-mok.cer" --dry-run --expected-fingerprint "$FP"
+
+# --- enroll-mok --status evidence (stub mokutil; queues nothing) -------------
+# --test-key positive alone must not be reported as enrolled; only the
+# fingerprint in --list-enrolled counts (mokutil lists SHA1 fingerprints).
+SHA1_FP=$(openssl x509 -inform DER -in "$WORK/marock-mok.cer" -noout -fingerprint -sha1)
+SHA1_FP=${SHA1_FP##*=}
+mkdir -p "$WORK/mokbin-yes" "$WORK/mokbin-no"
+cat > "$WORK/mokbin-yes/mokutil" <<FAKE
+#!/usr/bin/env bash
+case "\$1" in
+    --sb-state) echo "SecureBoot enabled" ;;
+    --list-enrolled) echo "[key 1]"; echo "SHA1 Fingerprint: $SHA1_FP" ;;
+    --list-new|--list-delete) echo "MokList is empty" ;;
+    --test-key) exit 0 ;;
+esac
+FAKE
+cat > "$WORK/mokbin-no/mokutil" <<'FAKE'
+#!/usr/bin/env bash
+case "$1" in
+    --sb-state) echo "SecureBoot enabled" ;;
+    --list-enrolled) echo "[key 1]"; echo "SHA1 Fingerprint: 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33" ;;
+    --list-new|--list-delete) echo "MokList is empty" ;;
+    --test-key) exit 0 ;;
+esac
+FAKE
+chmod +x "$WORK/mokbin-yes/mokutil" "$WORK/mokbin-no/mokutil"
+expect_grep "status: fingerprint in list-enrolled is enrollment evidence" \
+    "fingerprint IS present" \
+    env PATH="$WORK/mokbin-yes:$PATH" "$HERE/enroll-mok.sh" \
+    --cer "$WORK/marock-mok.cer" --status --expected-fingerprint "$FP"
+expect_grep "status: test-key positive without list evidence is not enrolled" \
+    "NOT present" \
+    env PATH="$WORK/mokbin-no:$PATH" "$HERE/enroll-mok.sh" \
+    --cer "$WORK/marock-mok.cer" --status --expected-fingerprint "$FP"
+
 # --- build-uki / verify-uki ---------------------------------------------------
 printf 'dummy kernel\n'  > "$WORK/vmlinuz"
 printf 'dummy initrd\n'  > "$WORK/initrd.img"
-printf 'marock.mode=secure quiet\n' > "$WORK/cmdline.txt"
+printf 'boot=live config live-media=/dev/mapper/marock-system nopersistence noprompt module=Tails marock.mode=secure marock.system_uuid=11111111-2222-3333-4444-555555555555 marock.require_verity=1 marock.require_manifest=1 quiet\n' > "$WORK/cmdline.txt"
 printf 'ID=marock\nNAME="Marock Linux"\n' > "$WORK/os-release"
 STUB=/usr/lib/systemd/boot/efi/linuxx64.efi.stub
 if [[ -f $STUB ]] && command -v sbsign >/dev/null 2>&1 && command -v sbverify >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1; then
@@ -147,11 +212,40 @@ if [[ -f $STUB ]] && command -v sbsign >/dev/null 2>&1 && command -v sbverify >/
         --cert "$WORK/marock-mok.pem" --require-signature
     expect_fail "--require-signature without cert fails" \
         "$HERE/verify-uki.sh" --uki "$WORK/marock-secure.efi" --require-signature
-    printf 'marock.mode=secure passphrase=hunter2\n' > "$WORK/cmdline-secret.txt"
+    printf 'marock.mode=secure marock.system_uuid=11111111-2222-3333-4444-555555555555 marock.require_verity=1 marock.require_manifest=1 passphrase=hunter2\n' > "$WORK/cmdline-secret.txt"
     expect_fail "secret in cmdline refused at build" \
         "$HERE/build-uki.sh" --kernel "$WORK/vmlinuz" --initrd "$WORK/initrd.img" \
         --cmdline-file "$WORK/cmdline-secret.txt" --osrel-file "$WORK/os-release" \
         --stub "$STUB" --uname 0.0.0-test --output "$WORK/secret.efi" \
+        --sign-key "$WORK/marock-mok.key" --sign-cert "$WORK/marock-mok.pem"
+    printf 'marock.mode=secure quiet\n' > "$WORK/cmdline-nocontract.txt"
+    expect_fail "cmdline without Secure contract refused at build" \
+        "$HERE/build-uki.sh" --kernel "$WORK/vmlinuz" --initrd "$WORK/initrd.img" \
+        --cmdline-file "$WORK/cmdline-nocontract.txt" --osrel-file "$WORK/os-release" \
+        --stub "$STUB" --uname 0.0.0-test --output "$WORK/nocontract.efi" \
+        --sign-key "$WORK/marock-mok.key" --sign-cert "$WORK/marock-mok.pem"
+    sed 's/11111111-2222-3333-4444-555555555555/00000000-0000-0000-0000-000000000000/' \
+        "$WORK/cmdline.txt" > "$WORK/cmdline-zerouuid.txt"
+    expect_fail "cmdline with all-zero system_uuid refused" \
+        "$HERE/build-uki.sh" --kernel "$WORK/vmlinuz" --initrd "$WORK/initrd.img" \
+        --cmdline-file "$WORK/cmdline-zerouuid.txt" --osrel-file "$WORK/os-release" \
+        --stub "$STUB" --uname 0.0.0-test --output "$WORK/zerouuid.efi" \
+        --sign-key "$WORK/marock-mok.key" --sign-cert "$WORK/marock-mok.pem"
+    printf 'marock.mode=secure marock.mode=normal marock.system_uuid=11111111-2222-3333-4444-555555555555 marock.require_verity=1 marock.require_manifest=1\n' \
+        > "$WORK/cmdline-dup.txt"
+    expect_fail "cmdline with duplicate marock.mode refused" \
+        "$HERE/build-uki.sh" --kernel "$WORK/vmlinuz" --initrd "$WORK/initrd.img" \
+        --cmdline-file "$WORK/cmdline-dup.txt" --osrel-file "$WORK/os-release" \
+        --stub "$STUB" --uname 0.0.0-test --output "$WORK/dup.efi" \
+        --sign-key "$WORK/marock-mok.key" --sign-cert "$WORK/marock-mok.pem"
+    expect_fail "verify fingerprint without cert refused" \
+        "$HERE/verify-uki.sh" --uki "$WORK/marock-secure.efi" \
+        --expected-fingerprint "$FP"
+    : > "$WORK/empty-kernel"
+    expect_fail "empty kernel input refused" \
+        "$HERE/build-uki.sh" --kernel "$WORK/empty-kernel" --initrd "$WORK/initrd.img" \
+        --cmdline-file "$WORK/cmdline.txt" --osrel-file "$WORK/os-release" \
+        --stub "$STUB" --uname 0.0.0-test --output "$WORK/emptyk.efi" \
         --sign-key "$WORK/marock-mok.key" --sign-cert "$WORK/marock-mok.pem"
     chmod 644 "$WORK/marock-mok.key"
     expect_fail "world-readable signing key refused" \
@@ -160,6 +254,44 @@ if [[ -f $STUB ]] && command -v sbsign >/dev/null 2>&1 && command -v sbverify >/
         --stub "$STUB" --uname 0.0.0-test --output "$WORK/perm.efi" --force \
         --sign-key "$WORK/marock-mok.key" --sign-cert "$WORK/marock-mok.pem"
     chmod 600 "$WORK/marock-mok.key"
+
+    # verify-uki must reject duplicate/conflicting contract parameters,
+    # not just count the good value (build-uki refuses to make these, so
+    # craft one with objcopy the way a foreign builder could).
+    printf 'marock.mode=secure marock.mode=normal marock.system_uuid=11111111-2222-3333-4444-555555555555 marock.require_verity=1 marock.require_manifest=1\n' > "$WORK/cmdline-conflict.txt"
+    objcopy --add-section .osrel="$WORK/os-release" --change-section-vma .osrel=0x20000 \
+        --add-section .cmdline="$WORK/cmdline-conflict.txt" --change-section-vma .cmdline=0x30000 \
+        --add-section .linux="$WORK/vmlinuz" --change-section-vma .linux=0x2000000 \
+        --add-section .initrd="$WORK/initrd.img" --change-section-vma .initrd=0x3000000 \
+        "$STUB" "$WORK/conflict.efi"
+    expect_fail "verify rejects duplicate marock.mode (secure+normal)" \
+        "$HERE/verify-uki.sh" --uki "$WORK/conflict.efi"
+    printf 'marock.mode=secure marock.system_uuid=11111111-2222-3333-4444-555555555555 marock.require_verity=1 marock.require_manifest=1 rd.shell\n' > "$WORK/cmdline-rdshell.txt"
+    expect_fail "rd.shell in cmdline refused at build" \
+        "$HERE/build-uki.sh" --kernel "$WORK/vmlinuz" --initrd "$WORK/initrd.img" \
+        --cmdline-file "$WORK/cmdline-rdshell.txt" --osrel-file "$WORK/os-release" \
+        --stub "$STUB" --uname 0.0.0-test --output "$WORK/rdshell.efi" \
+        --sign-key "$WORK/marock-mok.key" --sign-cert "$WORK/marock-mok.pem"
+    # Signing/verifying without openssl must fail closed, not skip the
+    # cert expiry + key-match checks. PATH with every needed tool except
+    # openssl (bash included: scripts use #!/usr/bin/env bash).
+    mkdir -p "$WORK/noopenssl"
+    for t in bash env ukify systemd-ukify objcopy objdump sbsign sbverify \
+             sha256sum stat date grep sed wc cat rm mktemp cp tr awk \
+             dirname basename python3; do
+        src=$(command -v "$t" 2>/dev/null || true)
+        [[ -n $src ]] && ln -sf "$src" "$WORK/noopenssl/$t"
+    done
+    expect_grep "signing without openssl refused" "openssl not installed" \
+        env PATH="$WORK/noopenssl" "$HERE/build-uki.sh" \
+        --kernel "$WORK/vmlinuz" --initrd "$WORK/initrd.img" \
+        --cmdline-file "$WORK/cmdline.txt" --osrel-file "$WORK/os-release" \
+        --stub "$STUB" --uname 0.0.0-test --output "$WORK/noopenssl.efi" \
+        --sign-key "$WORK/marock-mok.key" --sign-cert "$WORK/marock-mok.pem"
+    expect_fail "verify with cert but no openssl fails (validity unverified)" \
+        env PATH="$WORK/noopenssl" "$HERE/verify-uki.sh" \
+        --uki "$WORK/marock-secure.efi" --cert "$WORK/marock-mok.pem" \
+        --require-signature
 
     # --- make-stage0 ------------------------------------------------------
     SHIM=/usr/lib/shim/shimx64.efi.signed
@@ -177,6 +309,8 @@ if [[ -f $STUB ]] && command -v sbsign >/dev/null 2>&1 && command -v sbverify >/
         expect_ok "stage0 fingerprint card present" \
             test -s "$WORK/stage0/marock-mok-fingerprint.txt"
         expect_ok "stage0 hashes present" test -s "$WORK/stage0/stage0-sha256.txt"
+        expect_ok "stage0 hashes cover fingerprint card" \
+            grep -q 'marock-mok-fingerprint.txt' "$WORK/stage0/stage0-sha256.txt"
         expect_ok "no staging temp left" \
             bash -c "compgen -G '$WORK/.stage0-tmp.*' >/dev/null && exit 1 || exit 0"
         # Mismatched .cer (different key) must be refused.
@@ -186,7 +320,20 @@ if [[ -f $STUB ]] && command -v sbsign >/dev/null 2>&1 && command -v sbverify >/
             --grub "$WORK/grubx64.efi" --uki "$WORK/marock-secure.efi" \
             --cert "$WORK/marock-mok.pem" --cer "$WORK/other.cer"
         expect_ok "refused stage0 left no tree" test ! -e "$WORK/stage0-bad"
-        expect_fail "stage0 refuses unsigned UKI" \
+        # Signed but wrong-contract UKI: sbverify passes, stage0 must not.
+        sbsign --key "$WORK/marock-mok.key" --cert "$WORK/marock-mok.pem" \
+            --output "$WORK/conflict-signed.efi" "$WORK/conflict.efi" >/dev/null 2>&1
+        expect_fail "stage0 refuses signed UKI with conflicting cmdline" \
+            "$HERE/make-stage0.sh" --out "$WORK/stage0-conflict" --shim "$SHIM" --mm "$MM" \
+            --grub "$WORK/grubx64.efi" --uki "$WORK/conflict-signed.efi" \
+            --cert "$WORK/marock-mok.pem" --cer "$WORK/marock-mok.cer"
+        expect_ok "refused conflict stage0 left no tree" test ! -e "$WORK/stage0-conflict"
+        printf 'not a dir\n' > "$WORK/stage0-file"
+        expect_fail "stage0 refuses --out that is a regular file" \
+            "$HERE/make-stage0.sh" --out "$WORK/stage0-file" --shim "$SHIM" --mm "$MM" \
+            --grub "$WORK/grubx64.efi" --uki "$WORK/marock-secure.efi" \
+            --cert "$WORK/marock-mok.pem" --cer "$WORK/marock-mok.cer"
+        expect_fail "stage0 refuses unsigned UKI" \\
             "$HERE/make-stage0.sh" --out "$WORK/stage0-unsigned" --shim "$SHIM" --mm "$MM" \
             --grub "$WORK/grubx64.efi" --uki "$WORK/tampered.efi" \
             --cert "$WORK/marock-mok.pem" --cer "$WORK/marock-mok.cer"

@@ -10,9 +10,12 @@ live-boot path. Secure Mode boots only from the installed USB layout in
 ```
 UEFI -> shim/GRUB or signed UKI (Secure Boot + enrolled MOK, Agents 05/06)
   -> kernel + initramfs (cmdline inside UKI: boot=marock marock.secure=1)
-  -> scripts/init-top/marock-lockdown   (panic() must not offer a shell)
+  -> scripts/init-top/marock-lockdown   (panic() must not offer a shell;
+       marock.secure=1 without exactly one boot=marock powers off here,
+       before live-boot could run an unverified fallback)
   -> scripts/marock  mountroot()        (initramfs-tools boot script)
-       1. parse cmdline: reject secrets, reject break=, validate UUID
+       1. parse cmdline: reject secrets (incl. rd.luks.key=, *keyfile*),
+          reject break=/rd.break/systemd.unit=/systemd.mask=, validate UUID
        2. load pinned config /etc/marock/initramfs.conf (strict allowlist)
        3. discover LUKS2 volume: pinned UUID > PARTLABEL=MAROCK_SYSTEM
           > cmdline UUID (must match pinned) > single crypto_LUKS device;
@@ -48,10 +51,10 @@ hash authenticate the root filesystem. Neither alone is sufficient.
 | File | Installed as | Role |
 |---|---|---|
 | `scripts/marock` | `etc/initramfs-tools/scripts/marock` | boot script; pins PATH and production values, defines `mountroot()` |
-| `scripts/init-top/marock-lockdown` | `etc/initramfs-tools/scripts/init-top/marock-lockdown` | defense-in-depth `panic()` override in Secure Mode |
+| `scripts/init-top/marock-lockdown` | `etc/initramfs-tools/scripts/init-top/marock-lockdown` | defense-in-depth `panic()` override in Secure Mode; powers off if `marock.secure=1` appears without exactly one `boot=marock` (the shipped `boot=live marock.mode=secure` contract is untouched) |
 | `lib/marock-common.sh` | `lib/marock/marock-common.sh` | core logic (POSIX sh/dash) |
 | `lib/marock-verity-gate.sh` | `lib/marock/marock-verity-gate.sh` | installer-path gate: verify manifest + open verity + mount verified lowerdir after SYSTEM unlock, before live-boot |
-| `hooks/marock` | `etc/initramfs-tools/hooks/marock` | build hook: copies cryptsetup/veritysetup/openssl/blkid/losetup, modules, config, pinned key; **fails the build without the pinned key** |
+| `hooks/marock` | `etc/initramfs-tools/hooks/marock` | build hook: copies cryptsetup/veritysetup/openssl/blkid/losetup, modules, config, pinned key; **fails the build** without the pinned key, with an unpinned config (empty/invalid `PINNED_UUID`, missing `MIN_SECURITY_VERSION` floor, `REQUIRE_MANIFEST_V2=0`, `PUBKEY_PATH` not matching the embedded key location), or if the key file is not an Ed25519 public key (a private key in that slot is never embedded, even for unpinned prototypes) |
 | `etc/marock/initramfs.conf.example` | — | pinned config template |
 | `manifest.example` | — | signed-manifest format |
 | `install.sh` | — | `--destdir DIR [--dry-run]` installer |
@@ -135,14 +138,23 @@ signed system images for already-pinned initramfs builds.
 shellcheck -s sh lib/marock-common.sh scripts/marock \
     scripts/init-top/marock-lockdown hooks/marock
 shellcheck -s bash install.sh tests/run-tests.sh
-./tests/run-tests.sh   # 47 checks, mocks + real openssl Ed25519
+./tests/run-tests.sh   # 84 checks, mocks + real openssl Ed25519
 ```
 
-**Honest status:** this boot=marock path and the verity gate are
-implemented and unit-tested, but the shipped installer Secure path does
-not call the gate yet, no release signing key exists, and dm-verity has
-not been proven in QEMU/Lenovo. See `docs/product/dm-verity.md` for the
-exact remaining gates. Do not claim dm-verity enforcement until they pass.
+**Honest status:** this `boot=marock` path and the verity gate file are
+implemented and unit-tested, but they are not the shipped installer
+Secure path: that path (`marock.mode=secure`, GRUB cryptodisk ->
+encrypted BOOT -> keyfile unlocks SYSTEM) enforces dm-verity +
+signed manifest v2 fail-closed inside `marock-secure-unlock` itself
+(see `docs/product/grietas.md` G-02/G-31), with a **per-installation**
+signing key kept inside the encrypted BOOT — it authenticates SYSTEM
+against writes made without unlocking BOOT, but anyone with the boot
+password can extract it and re-sign, and it proves no official origin.
+No offline release signing key exists yet (G-03), Secure Boot/MOK does
+not yet authenticate the boot chain (G-01), and a complete physical
+Secure boot on the Lenovo is still unproven. Nothing here is "stable"
+or externally audited. See `docs/product/dm-verity.md` and
+`docs/product/grietas.md` for the exact remaining gates.
 
 Not yet proven here (needs QEMU/OVMF + real USB, Agents 09/25/27):
 actual initramfs-tools boot with `boot=marock`, Plymouth/tty passphrase

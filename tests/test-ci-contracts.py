@@ -15,8 +15,13 @@ Cheap source/behaviour contracts for failures that dry-runs cannot see:
     no restore-keys), saves it right after fetch+verify, and never
     offers the stable channel while the auditor NO-GO stands.
 """
+import importlib.util
+import json
+import os
+import shutil
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -88,7 +93,7 @@ class TestFetchContracts(unittest.TestCase):
         self.assertIn('mktemp -d "${MAROCK_CACHE_DIR}/.gnupg.XXXXXX"', self.src)
         self.assertIn('$2 == "VALIDSIG" {print $NF', self.src)
         self.assertIn(
-            '[ "${valid_primary}" = "${TAILS_SIGNING_KEY_FPR}" ]', self.src)
+            '[ "${valid_primary}" != "${TAILS_SIGNING_KEY_FPR}" ]', self.src)
         # Persistent shared keyring must not come back.
         self.assertNotIn('gnupg_home="${MAROCK_CACHE_DIR}/gnupg"', self.src)
 
@@ -161,6 +166,217 @@ class TestWorkflowV3Contracts(unittest.TestCase):
         self.assertIn("SHA256SUMS.tmp", self.src)
         self.assertNotIn("sha256sum ./*.iso", self.src)
 
+
+class TestBuildScriptHardeningContracts(unittest.TestCase):
+    def test_marocklive_fat_serial_short_uuid_documented(self):
+        # G-31: FAT blkid UUID is XXXX-XXXX (4D41-524C), not long form.
+        src = (ROOT / "build/scripts/make-installer-image.sh").read_text()
+        self.assertIn("-v MAROCKLIVE -N 4d41524c", src)
+        self.assertIn("4D41-524C", src)
+
+    def test_fetch_small_downloads_capped_and_mktemp(self):
+        src = FETCH.read_text()
+        self.assertIn("--max-filesize 16777216", src)
+        self.assertIn('mktemp "${dest}.tmp.XXXXXX"', src)
+        self.assertNotIn('.tmp.$$', src)
+
+    def test_isolinux_hardening_parity_with_grub(self):
+        grub = (ROOT / "build/scripts/make-grub-entries.py").read_text()
+        iso = (ROOT / "build/scripts/make-isolinux-entries.py").read_text()
+        for params in (grub, iso):
+            self.assertIn("lockdown=integrity iommu=force", params)
+        self.assertIn("marock.secure=1 {HARDENING_PARAMS}", iso)
+        self.assertIn("marock.mode=setup {HARDENING_PARAMS}", iso)
+        self.assertNotIn("marock.mode=normal {HARDENING_PARAMS}", iso)
+
+    def test_common_absolutizes_env_dirs(self):
+        proc = subprocess.run(
+            ["bash", "-c",
+             'MAROCK_OUT_DIR=rel/out; source build/scripts/common.sh; '
+             'printf %s "$MAROCK_OUT_DIR"'],
+            capture_output=True, text=True, cwd=ROOT, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, str(ROOT) + "/rel/out")
+
+    def test_sbom_lists_every_shipped_file_once(self):
+        proc = subprocess.run(
+            ["python3", "build/scripts/make-sbom.py", "--strict"],
+            capture_output=True, text=True, cwd=ROOT, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads(proc.stdout)
+        ids = [x["SPDXID"] for x in doc["packages"] + doc["files"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        listed = {f["fileName"][2:] for f in doc["files"]}
+        shipped = set()
+        for base in ("apps/rootfs", "build/installer/initramfs-overlay",
+                     "build/scripts"):
+            for dirpath, dirnames, filenames in os.walk(ROOT / base):
+                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+                for name in filenames:
+                    if not name.endswith((".pyc", ".pyo")):
+                        shipped.add(os.path.relpath(
+                            os.path.join(dirpath, name), ROOT))
+        self.assertEqual(listed, shipped)
+        self.assertTrue(any(f.get("comment", "").startswith("symlink")
+                            for f in doc["files"]))
+
+    def test_overlay_cpio_rejects_unsafe_prefix(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "src"); os.mkdir(src)
+            with open(os.path.join(src, "f"), "w") as fh:
+                fh.write("x")
+            for prefix in ("a/../b", "a/./b", "a//b"):
+                proc = subprocess.run(
+                    ["python3", "build/scripts/make-overlay-cpio.py", src,
+                     os.path.join(td, "o.gz"), "--prefix", prefix],
+                    capture_output=True, text=True, cwd=ROOT, timeout=30)
+                self.assertNotEqual(proc.returncode, 0, prefix)
+
+
+
+class TestUnsafeEscapeHatchDualGates(unittest.TestCase):
+    """G-19 pattern: a lone flag must not drop a verification."""
+
+    def run_script(self, argv, extra_env=None):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MAROCK_ALLOW_SKIP_PGP",
+                            "MAROCK_ALLOW_UNVERIFIED_INPUT")}
+        env.update(extra_env or {})
+        return subprocess.run(argv, capture_output=True, text=True,
+                              cwd=ROOT, timeout=60, env=env)
+
+    def test_skip_pgp_needs_env_too(self):
+        proc = self.run_script(
+            ["bash", "build/scripts/fetch-verify.sh",
+             "--dry-run", "--skip-pgp"])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("MAROCK_ALLOW_SKIP_PGP=1", proc.stderr)
+        proc = self.run_script(
+            ["bash", "build/scripts/fetch-verify.sh",
+             "--dry-run", "--skip-pgp"],
+            {"MAROCK_ALLOW_SKIP_PGP": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_allow_unverified_input_needs_env_too(self):
+        proc = self.run_script(
+            ["bash", "build/scripts/remaster.sh",
+             "--dry-run", "--allow-unverified-input"])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("MAROCK_ALLOW_UNVERIFIED_INPUT=1", proc.stderr)
+        proc = self.run_script(
+            ["bash", "build/scripts/remaster.sh",
+             "--dry-run", "--allow-unverified-input"],
+            {"MAROCK_ALLOW_UNVERIFIED_INPUT": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_fetch_part_symlink_refused(self):
+        # curl -o follows symlinks; the .part must never be one.
+        self.assertIn("refusing symlinked .part", FETCH.read_text())
+
+
+class TestDestructiveOutputGuards(unittest.TestCase):
+    def test_output_must_not_be_input_or_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            iso = os.path.join(td, "in.iso")
+            with open(iso, "w") as fh:
+                fh.write("fake-iso")
+            for script in ("build/scripts/remaster.sh",
+                           "build/scripts/make-installer-image.sh"):
+                proc = subprocess.run(
+                    ["bash", script, "--force",
+                     "--input", iso, "--output", iso],
+                    capture_output=True, text=True, cwd=ROOT, timeout=60)
+                self.assertNotEqual(proc.returncode, 0, script)
+                self.assertIn("input ISO itself", proc.stderr)
+                with open(iso) as fh:
+                    self.assertEqual(fh.read(), "fake-iso")
+                proc = subprocess.run(
+                    ["bash", script, "--force",
+                     "--input", iso, "--output", td],
+                    capture_output=True, text=True, cwd=ROOT, timeout=60)
+                self.assertNotEqual(proc.returncode, 0, script)
+                self.assertIn("output is a directory", proc.stderr)
+
+    def test_installer_version_is_plain_token(self):
+        # VERSION reaches a grub.cfg comment + output filename:
+        # newline = config injection, slash = path traversal.
+        for bad in ("../evil", "x\nmenuentry evil {}", "-leading",
+                    "a..b", "has space"):
+            proc = subprocess.run(
+                ["bash", "build/scripts/make-installer-image.sh",
+                 "--dry-run", "--version", bad],
+                capture_output=True, text=True, cwd=ROOT, timeout=60)
+            self.assertNotEqual(proc.returncode, 0, bad)
+        proc = subprocess.run(
+            ["bash", "build/scripts/make-installer-image.sh",
+             "--dry-run", "--version", "0.3.0-experimental"],
+            capture_output=True, text=True, cwd=ROOT, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_remaster_patches_every_distinct_initrd(self):
+        src = REMASTER.read_text()
+        self.assertIn("initrd_iso_paths", src)
+        self.assertIn("no grub.cfg found in input ISO", src)
+        # The old first-initrd-only variable must not come back.
+        self.assertNotIn('initrd_iso_path=""', src)
+
+
+class TestOverlayAndSbomContracts(unittest.TestCase):
+    def test_overlay_prefix_strict_and_output_outside_src(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "src"); os.mkdir(src)
+            with open(os.path.join(src, "f"), "w") as fh:
+                fh.write("x")
+            for prefix in ("/etc", "etc/", "/", "a\\b"):
+                proc = subprocess.run(
+                    ["python3", "build/scripts/make-overlay-cpio.py", src,
+                     os.path.join(td, "o.gz"), "--prefix", prefix],
+                    capture_output=True, text=True, cwd=ROOT, timeout=30)
+                self.assertNotEqual(proc.returncode, 0, prefix)
+            proc = subprocess.run(
+                ["python3", "build/scripts/make-overlay-cpio.py", src,
+                 os.path.join(src, "o.gz"), "--prefix", ""],
+                capture_output=True, text=True, cwd=ROOT, timeout=30)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("inside source tree", proc.stderr)
+
+    def _sbom_fixture(self, td, filename):
+        os.makedirs(os.path.join(td, "build"))
+        os.makedirs(os.path.join(td, "apps/rootfs/usr/local/bin"))
+        os.makedirs(os.path.join(td, "apps/rootfs/opt/realdir"))
+        shutil.copy(ROOT / "build/config.env",
+                    os.path.join(td, "build/config.env"))
+        with open(os.path.join(
+                td, "apps/rootfs/usr/local/bin", filename), "w") as fh:
+            fh.write("#!/bin/sh\necho x\n")
+        with open(os.path.join(
+                td, "apps/rootfs/opt/realdir/data"), "w") as fh:
+            fh.write("data\n")
+        os.symlink("../../opt/realdir",
+                   os.path.join(td, "apps/rootfs/usr/local/bin/linkdir"))
+        spec = importlib.util.spec_from_file_location(
+            "make_sbom", ROOT / "build/scripts/make-sbom.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.build_sbom(td)
+
+    def test_sbom_lists_symlinked_dir_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            doc = self._sbom_fixture(td, "marock-x")
+            names = [f["fileName"] for f in doc["files"]]
+            self.assertEqual(
+                names.count("./apps/rootfs/usr/local/bin/linkdir"), 1)
+            entry = [f for f in doc["files"]
+                     if f["fileName"].endswith("linkdir")][0]
+            self.assertTrue(entry["comment"].startswith("symlink"))
+
+    def test_sbom_namespace_changes_on_rename(self):
+        with tempfile.TemporaryDirectory() as td1, \
+                tempfile.TemporaryDirectory() as td2:
+            a = self._sbom_fixture(td1, "marock-x")
+            b = self._sbom_fixture(td2, "marock-y")
+            self.assertNotEqual(a["documentNamespace"],
+                                b["documentNamespace"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

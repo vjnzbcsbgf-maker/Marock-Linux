@@ -22,7 +22,14 @@ case "$EXPECTED" in *[!0-9a-fA-F]*|'') echo "root hash must be hex" >&2; exit 1 
 [ "${#EXPECTED}" -eq 64 ] || { echo "SHA-256 root hash must be 64 hex chars" >&2; exit 1; }
 command -v veritysetup >/dev/null || { echo "veritysetup not found (cryptsetup package)" >&2; exit 1; }
 
+if [ "$(realpath -m -- "$DATA")" = "$(realpath -m -- "$HASHDEV")" ]; then
+    echo "data image and hash tree are the same file" >&2; exit 1
+fi
 SIZE=$(stat -c %s "$DATA")
+# Zero blocks would "verify" vacuously; an empty rootfs is never valid.
+if [ "$SIZE" -eq 0 ] || [ ! -s "$HASHDEV" ]; then
+    echo "empty data image or hash tree: nothing to verify" >&2; exit 1
+fi
 if [ $(( SIZE % 4096 )) -ne 0 ]; then
     echo "data image size $SIZE is not a multiple of 4096 (use the padded image)" >&2
     exit 1

@@ -5,7 +5,12 @@
 Camera OFF is a real kernel-level kill: the uvcvideo module is unloaded,
 a modprobe blacklist+install-false rule prevents reload, and USBGuard (when
 present) blocks USB devices exposing a video interface class (0e).
-Camera ON reverses all of it.
+Camera ON reverses all of it. Boot default is OFF: the static
+/etc/modprobe.d/marock-privacy.conf blacklists uvcvideo and
+snd-usb-audio (no install-false), which stops modalias auto-loading
+but not an explicit `modprobe <module>` by name -- so toggle ON
+below still loads the module, and toggle OFF writes the stronger
+runtime install-false file on top.
 
 Microphone OFF: capture is muted at PipeWire (wpctl) and ALSA (amixer),
 and snd-usb-audio is blacklisted/unloaded so USB mics disappear.
@@ -164,6 +169,10 @@ def camera_set(enabled, runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
     if enabled:
         if _remove_file(conf):
             actions.append("removed camera blacklist %s" % conf)
+        # Explicit modprobe by name loads despite the static boot
+        # blacklist in marock-privacy.conf (blacklist only blocks
+        # modalias auto-loading; only the runtime install-false
+        # file removed above blocks this).
         rc, _, err = runner(["modprobe", "uvcvideo"])
         if rc == 0:
             actions.append("loaded uvcvideo")
@@ -222,6 +231,8 @@ def mic_set(enabled, runner=None, modprobe_dir=DEFAULT_MODPROBE_DIR,
     if enabled:
         if _remove_file(conf):
             actions.append("removed snd-usb-audio blacklist %s" % conf)
+        # Same as camera: explicit modprobe by name overrides the
+        # static boot blacklist in marock-privacy.conf.
         rc, _, err = runner(["modprobe", "snd-usb-audio"])
         if rc == 0:
             actions.append("loaded snd-usb-audio")

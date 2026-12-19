@@ -82,9 +82,21 @@ class Detection(unittest.TestCase):
         self.assertIn("IPV6_EGRESS", self.kinds(r))
 
     def test_local_traffic_ignored(self):
-        flows = [ac.Flow("udp", "192.168.1.1", 53, 500, "dhclient"),
-                 ac.Flow("tcp", "127.0.0.1", 9050, 999, "firefox")]  # Tor SOCKS
+        flows = [ac.Flow("tcp", "192.168.1.1", 631, 500, "firefox"),
+                 ac.Flow("tcp", "127.0.0.1", 9050, 999, "firefox"),  # Tor SOCKS
+                 ac.Flow("udp", "127.0.0.1", 53, 500, "firefox")]  # Tor DNSPort
         self.assertEqual(ac.build_report([], {}, flows, CFG).state, "OK")
+
+    def test_lan_and_cgnat_dns_alerts(self):
+        # Cleartext DNS to the LAN router / carrier resolver leaks
+        # exactly what Tor DNS hides; the old blanket local-skip
+        # made it invisible, for any process including "tor".
+        for dst, proc in (("192.168.1.1", "firefox"),
+                          ("100.64.0.1", "telemetryd"),
+                          ("10.0.0.1", "tor")):
+            flows = [ac.Flow("udp", dst, 53, 500, proc)]
+            r = ac.build_report([], {}, flows, CFG)
+            self.assertIn("CLEARTEXT_DNS", self.kinds(r), (dst, proc))
 
     def test_destinations_hashed_by_default(self):
         r = sample_report()
@@ -167,6 +179,27 @@ class BlockedCounters(unittest.TestCase):
         r = ac.build_report([], counters, [], CFG, prev_counters=prev)
         self.assertEqual(r.state, "BLOCKED")
         self.assertIn("reset", r.alerts[0]["detail"])
+
+    def test_main_table_blocked_counter_naming_alerts(self):
+        # firewall/nftables/marock.nft names them ac_*_blocked, the
+        # enforce table ac_blocked_*: both must drive BLOCKED state,
+        # summary and session totals (regression: only ac_blocked_*
+        # was matched, so the Secure table's blocked packets were
+        # silently ignored).
+        counters = {"ac_dns_blocked": {"packets": 4, "bytes": 280},
+                    "ac_clearnet_blocked": {"packets": 2, "bytes": 140},
+                    "ac_tor_egress": {"packets": 9, "bytes": 900}}
+        session = ac.new_state(0.0)
+        r = ac.build_report([], counters, [], CFG, session=session, now=0.0)
+        self.assertEqual(r.state, "BLOCKED")
+        self.assertEqual(r.summary["blocked_packets"], 6)
+        self.assertEqual(r.summary["blocked_bytes"], 420)
+        self.assertEqual(r.history["session_blocked_packets"], 6)
+        # Both counters alert (aggregated into one BLOCKED_TRAFFIC
+        # alert with count 2, bytes summed).
+        self.assertEqual([a["kind"] for a in r.alerts], ["BLOCKED_TRAFFIC"])
+        self.assertEqual(r.alerts[0]["count"], 2)
+        self.assertEqual(r.alerts[0]["bytes_total"], 420)
 
     def test_blocked_volume_threshold(self):
         cfg = ac.validate_config({"blocked_bytes_threshold": 100})
@@ -277,6 +310,72 @@ class StateFiles(unittest.TestCase):
             cfg = Path(td) / "cfg.json"
             cfg.write_text('{"nope": 1}')
             self.assertEqual(ac.main(["--config", str(cfg)]), 1)
+
+
+class RobustnessRegressions(unittest.TestCase):
+    def test_type_corrupt_state_does_not_crash(self):
+        # Valid JSON, wrong types everywhere: used to crash
+        # build_report with AttributeError/TypeError.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "state.json"
+            p.write_text(json.dumps(
+                {"version": 2, "salt": "zz", "session_tx_bytes": "x",
+                 "alert_totals": [], "interfaces": [],
+                 "nft_counters": {"ac_dns_blocked": 5},
+                 "samples": ["junk", {"alerts": {}}],
+                 "last_sample_at": "soon", "peak_tx_rate": None}))
+            state, _ = ac.load_state(p, 1000.0)
+            counters = {"ac_dns_blocked": {"packets": 1, "bytes": 10}}
+            r = ac.build_report([iface(100, 200)], counters, [], CFG,
+                                prev_counters=state["nft_counters"],
+                                session=state, now=1001.0)
+            self.assertIn(r.state, ("OK", "ALERT", "BLOCKED"))
+            json.dumps(state)  # sanitized state must stay serializable
+
+    def test_malformed_nft_json_and_proc_dev(self):
+        self.assertEqual(ac.parse_nft_json({"nftables": 5}), {})
+        self.assertEqual(ac.parse_nft_json({"nftables": [5, None]}), {})
+        self.assertEqual(ac.parse_proc_net_dev(
+            " eth0: 100 x 0 0 0 0 0 0 200 3 0 0 0 0 0 0\n"), [])
+
+    def test_ss_attribution_same_peer_two_processes(self):
+        # firefox and tor both connected to the same relay IP:443.
+        # Peer-only attribution (last ss line wins) labelled the
+        # firefox flow "tor" and it passed as OK.
+        ss = ('tcp ESTAB 0 0 10.0.0.2:40000 1.2.3.4:443 '
+              'users:(("firefox",pid=1,fd=1))\n'
+              'tcp ESTAB 0 0 10.0.0.2:40001 1.2.3.4:443 '
+              'users:(("tor",pid=2,fd=1))')
+        ct = ('tcp 6 100 ESTABLISHED src=10.0.0.2 dst=1.2.3.4 '
+              'sport=40000 dport=443 bytes=999 src=1.2.3.4 '
+              'dst=10.0.0.2 sport=443 dport=40000 bytes=1')
+        flows = ac.attribute_flows(ac.parse_conntrack(ct), ac.parse_ss(ss))
+        self.assertEqual(flows[0].process, "firefox")
+        r = ac.build_report([], {}, flows, CFG)
+        self.assertIn("NON_TOR_EGRESS",
+                      {a["kind"] for a in r.alerts})
+
+    def test_atomic_write_does_not_follow_planted_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            victim = Path(td) / "victim"
+            victim.write_text("original")
+            status = Path(td) / "status.json"
+            # Old predictable tmp name, pre-planted as a symlink.
+            (Path(td) / "status.json.tmp").symlink_to(victim)
+            ac._atomic_write(status, "{}", mode=0o644)
+            self.assertEqual(victim.read_text(), "original")
+            self.assertEqual(status.read_text(), "{}")
+
+    def test_status_out_private_when_destinations_shown(self):
+        with tempfile.TemporaryDirectory() as td:
+            status = Path(td) / "status.json"
+            rc = ac.main(["--proc-net-dev", str(S / "proc_net_dev.txt"),
+                          "--conntrack", str(S / "conntrack.txt"),
+                          "--ss", str(S / "ss.txt"),
+                          "--show-destinations",
+                          "--status-out", str(status)])
+            self.assertEqual(rc, 2)
+            self.assertEqual(stat.S_IMODE(os.stat(status).st_mode), 0o600)
 
 
 class CountersTable(unittest.TestCase):

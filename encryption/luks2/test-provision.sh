@@ -57,6 +57,26 @@ else
     printf 'NOTE: reduced TEST Argon2id params (64 MiB / 500 ms) — VM RAM constraint.\n'
 fi
 
+# 0. Malformed KDF params and symlinked secret paths refuse cleanly
+# (bash arithmetic on "abc"/"08" used to abort; a dangling header-backup
+# symlink would have been followed with secret material).
+check "non-numeric KDF memory refuses" nonzero \
+    "$provision" --target "$img" --allow-file --allow-weak-test-params \
+    --pbkdf-memory-kib abc --iter-time-ms 500 --key-file "$key"
+check "leading-zero KDF memory refuses" nonzero \
+    "$provision" --target "$img" --allow-file --allow-weak-test-params \
+    --pbkdf-memory-kib 065536 --iter-time-ms 500 --key-file "$key"
+check "absurd KDF memory refuses" nonzero \
+    "$provision" --target "$img" --allow-file \
+    --pbkdf-memory-kib 999999999 --iter-time-ms 3000 --key-file "$key"
+ln -s "$key" "$work/key-link"
+check "symlinked key file refuses" nonzero \
+    "$provision" --target "$img" "${kdf_args[@]}" --key-file "$work/key-link"
+ln -s "$work/victim" "$work/backup-link"
+check "dangling header-backup symlink refuses" nonzero \
+    "$provision" --target "$img" "${kdf_args[@]}" --key-file "$key" \
+    --header-backup "$work/backup-link"
+
 # 1. Dry-run (default) must not modify the image.
 before=$(sha256sum "$img" | cut -d' ' -f1)
 "$provision" --target "$img" "${kdf_args[@]}" --key-file "$key" > "$work/dryrun.log"

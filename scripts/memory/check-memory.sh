@@ -29,8 +29,13 @@ warn() { printf 'WARN  %s\n' "$1"; warns=$((warns + 1)); }
 fail() { printf 'FAIL  %s\n' "$1"; fails=$((fails + 1)); }
 
 # --- Swap -----------------------------------------------------------------
-swap_entries="$(tail -n +2 /proc/swaps 2>/dev/null || true)"
-if [[ -z "$swap_entries" ]]; then
+if [[ ! -r /proc/swaps ]]; then
+    warn "cannot read /proc/swaps; swap state unknown (not a pass)"
+    swap_entries=""
+else
+    swap_entries="$(tail -n +2 /proc/swaps 2>/dev/null || true)"
+fi
+if [[ -r /proc/swaps && -z "$swap_entries" ]]; then
     pass "no active swap"
 else
     while read -r dev _type _size _used _prio; do
@@ -52,15 +57,26 @@ fi
 
 # --- Kernel cmdline --------------------------------------------------------
 cmdline="$(cat /proc/cmdline 2>/dev/null || true)"
-case " $cmdline " in
-    *" init_on_free=1 "*) pass "init_on_free=1 (zero-on-free erasure active)" ;;
-    *) fail "init_on_free=1 missing from kernel cmdline (shutdown erasure weakened)" ;;
-esac
-case " $cmdline " in
-    *" resume="*|*" resume_offset="*)
-        fail "resume= on cmdline (hibernation image would be restored)" ;;
-    *) pass "no resume= on kernel cmdline" ;;
-esac
+init_on_free="" resume_seen=0
+for tok in $cmdline; do
+    case "$tok" in
+        init_on_free) init_on_free="1" ;;  # bare bool param = on
+        init_on_free=on|init_on_free=y) init_on_free="1" ;;
+        init_on_free=*) init_on_free="${tok#init_on_free=}" ;;
+        resume=?*) resume_seen=1 ;;  # resume= (empty) disables resume
+        resume_offset=?*) resume_seen=1 ;;
+    esac
+done
+if [[ "$init_on_free" == "1" ]]; then
+    pass "init_on_free=1 (zero-on-free erasure active)"
+else
+    fail "init_on_free effective value is '${init_on_free:-unset}', expected 1 (shutdown erasure weakened)"
+fi
+if (( resume_seen )); then
+    fail "resume= on cmdline (hibernation image would be restored)"
+else
+    pass "no resume= on kernel cmdline"
+fi
 
 # --- Hibernation -----------------------------------------------------------
 if [[ -r /sys/power/state ]]; then
@@ -84,7 +100,8 @@ fi
 # --- Core dumps ------------------------------------------------------------
 core_pattern="$(cat /proc/sys/kernel/core_pattern 2>/dev/null || true)"
 case "$core_pattern" in
-    "|/bin/false"*|"|/usr/bin/false"*) pass "core dumps discarded (core_pattern=$core_pattern)" ;;
+    "|/bin/false"|"|/bin/false "*|"|/usr/bin/false"|"|/usr/bin/false "*)
+        pass "core dumps discarded (core_pattern=$core_pattern)" ;;
     "|"*) warn "core_pattern pipes to a handler: $core_pattern (verify Storage=none)" ;;
     *) fail "core_pattern writes core files to disk: ${core_pattern:-unknown}" ;;
 esac
@@ -113,10 +130,14 @@ check_sysctl /proc/sys/kernel/kptr_restrict 2 kernel.kptr_restrict
 check_sysctl /proc/sys/kernel/dmesg_restrict 1 kernel.dmesg_restrict
 
 # --- tmpfs / overlay --------------------------------------------------------
-if grep -qE ' (tmpfs|overlay) ' /proc/mounts 2>/dev/null; then
-    pass "tmpfs/overlay mounts present (session writes stay in RAM)"
+# Any tmpfs (e.g. /run on a disk-installed system) proves nothing:
+# the ROOT mount itself must be overlay/tmpfs for session writes to
+# stay in RAM.
+if awk '$2 == "/" && ($3 == "overlay" || $3 == "tmpfs") {f=1} END {exit !f}' \
+        /proc/mounts 2>/dev/null; then
+    pass "root mount is overlay/tmpfs (session writes stay in RAM)"
 else
-    warn "no tmpfs/overlay mount found (expected on Marock live session)"
+    warn "root mount is not overlay/tmpfs (expected on Marock live session)"
 fi
 
 # --- Summary ----------------------------------------------------------------

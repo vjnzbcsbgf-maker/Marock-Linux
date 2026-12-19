@@ -24,16 +24,17 @@ Two artifacts, with different properties:
 
 | Artifact | What it is | Protection |
 |---|---|---|
-| **Marock ISO** | Transport + live medium. Boots Normal Mode. | SHA-256 + signed metadata. **Not encrypted** — anyone can read it. An ISO cannot be LUKS-encrypted and still boot. |
+| **Marock ISO** | Transport + live medium. Boots Normal Mode. | SHA-256 checksum (unsigned today; signed metadata is a target gate, no release key exists yet). **Not encrypted** — anyone can read it. An ISO cannot be LUKS-encrypted and still boot. |
 | **Installer image (`.img`)** | Flash to a 16+ GiB USB; first boot provisions encrypted partitions on the same stick. | LUKS2-encrypted BOOT + SYSTEM partitions, unlocked by your single boot password. |
 
 Two modes on the installed USB:
 
 - **Marock Normal Mode** (default entry, 10 s timeout) — upstream-compatible
   behavior with Tor enforcement intact. The Marock apps are available, but
-  the encrypted partitions stay sealed: Normal Mode never mounts, unlocks,
-  or probes them. Use it when you want a clean live session without your
-  encrypted data.
+  the encrypted partitions stay sealed: Normal Mode does not mount or
+  unlock them. Their partition labels and LUKS metadata are still visible
+  to anyone who inspects the stick — there is no plausible deniability.
+  Use it when you want a clean live session without your encrypted data.
 - **Marock Secure Mode** — asks your boot password in a text (TTY) prompt
   **before the boot menu and before the OS**. It unlocks the
   LUKS2-encrypted BOOT partition (kernel, initramfs and menu live inside
@@ -61,7 +62,9 @@ You need: a trusted computer to verify the download, a 16+ GiB USB stick
    the checksum file — confirm the release through an independent channel
    when one is published.
 3. **Flash** the `.img` to the USB stick with Rufus (**DD mode**) or
-   balenaEtcher. This erases the stick completely.
+   balenaEtcher. This destroys access to whatever was on the stick,
+   but it does not physically overwrite the whole medium: space left
+   unassigned can retain recoverable old data (see step 5).
 4. **Boot** the target computer from the USB in UEFI mode (often F12 for
    the boot menu; exact key varies by vendor).
 5. **First boot only:** choose **Marock First-Boot Setup**. A text wizard
@@ -69,12 +72,38 @@ You need: a trusted computer to verify the download, a 16+ GiB USB stick
    password** (typed twice, echo off). It must be strong: at least 14
    characters with mixed classes, or a long passphrase. Optionally add a
    recovery passphrase and encrypted persistence. Type `CREATE` to
-   confirm. The wizard provisions the encrypted BOOT (512 MiB) and SYSTEM
-   (4 GiB) partitions in the stick's free space and ends with
-   **SETUP COMPLETE**, then powers off.
+   confirm. The wizard first overwrites the whole BOOT, SYSTEM and
+   PERSIST (if requested) partitions with zeros, then encrypts them
+   (LUKS2; BOOT 512 MiB, SYSTEM 4 GiB) in the stick's free space and
+   ends with **SETUP COMPLETE**, then powers off. On a slow stick the
+   overwrite adds several minutes: plug in power and do not remove
+   the USB. It is a *logical* overwrite — flash wear-leveling can
+   retain old cells no host write can reach, so it is not a physical
+   secure-erase guarantee for a reused stick. Free space outside
+   those partitions is untouched and may retain recoverable old
+   data; if the stick ever held anything sensitive, use a new one or
+   verifiably secure-erase it first.
 6. **Every later boot:** pick **Marock Linux (Secure Mode)** and type your
    boot password at the TTY prompt, or let the default **Normal Mode**
    start after 10 seconds.
+
+**Interrupted setup (power cut, forced off mid-wizard):** re-enter
+**First-Boot Setup**. If the wizard finds half-provisioned Marock
+partitions and the ESP has **no** "already provisioned" marker, it
+offers typing `BORRAR` to delete **only** those interrupted
+partitions (partial BOOT/SYSTEM/PERSIST; ESP and MAROCKLIVE are not
+touched) and retry without re-flashing. Check the disk identity it
+shows first — if the disk does not report as removable, confirm it is
+your USB stick and not an internal drive. Deleting an interrupted
+persistence destroys its contents, and cancelling after `BORRAR`
+does not restore it. If it instead says the stick is **already
+provisioned** (marker present), do not use Setup: boot Secure Mode.
+If it cannot read the ESP or the identity changes, it refuses to
+delete anything (fail-closed): do not force it; re-flash from a
+verified image. This recovery flow does not yet have complete
+evidence on the physical Lenovo; treat it as experimental. On wizard
+failure it leaves `marock-wizard.log` on the MAROCKESP partition —
+photograph the exact screen and keep that log.
 
 > **Write your password down offline** (password manager or sealed note).
 > There is no master key, no escrow, and no reset. A forgotten boot
@@ -86,7 +115,31 @@ You need: a trusted computer to verify the download, a 16+ GiB USB stick
 The GNOME menu has a **Marock** folder (black ML wallpaper by default).
 Bluetooth is **off at boot** (rfkill + masked service + driver blacklist);
 turn it on from the privacy app only when you need it — it returns to off
-at reboot.
+at reboot. Camera, microphone and location do **not** start off by
+default: switch them off in the privacy app if you will not use them
+(and cover the camera for maximum certainty).
+
+### Presence confirmation
+
+Destructive or *de-protecting* actions (erasing persistence, lowering
+the firewall, enabling camera/mic/GPS/Bluetooth, restoring network or
+killswitch, setting up Duress, pinning Tor relays/countries, restoring
+or pruning backups…) require a **single-use code** that expires in
+90 seconds, allows 3 attempts, and is bound to the action and its
+parameters. The code is shown only in the verified Marock GUI or on
+the console (tty); it **never travels in a desktop notification** —
+any process in your session could monitor the session bus and read
+it, so a notification, if one appears, is only a code-less alert.
+Typing words such as `BORRAR`, `RESTAURAR` or `PODAR` is only a typo
+guard, not the authorization. Before typing the code, check that the
+described action is exactly the one you initiated; if you are asked
+for a code you did not trigger, ignore it: nothing will run. With no
+safe delivery channel the action is refused (fail-closed); it never
+falls back to sending the code by notification. This channel was
+redesigned after the notification path was found capturable by other
+session processes, and a real session-bus test plus evidence in a
+real GNOME session on the Lenovo are still pending: do not treat it
+as proven.
 
 | App | What it does |
 |---|---|
@@ -111,8 +164,10 @@ pretending success.
 
 - **Normal** — Tails-compatible egress; captive portals and the Unsafe
   Browser keep working. Anti-Chupón still counts traffic.
-- **Secure** — default-deny egress except loopback, established traffic,
-  DHCP and Tor itself. DNS, IPv6 and LAN are dropped and counted.
+- **Secure** — designed as default-deny egress except loopback,
+  established traffic, DHCP and Tor itself; DNS, IPv6 and LAN are
+  dropped and counted. A leak test on physical hardware is still
+  pending, so treat this as design intent, not measured proof.
   Captive portals will not work in this mode: sign in under Normal, then
   switch back.
 - **Lockdown** — Secure plus ICMP dropped.
@@ -160,7 +215,7 @@ where your traffic appears to come from, not your physical location.
 
 ## 7. Duress PIN
 
-Set a PIN in the Duress app. Entering it triggers, immediately: radios
+Set a PIN (6 to 12 digits) in the Duress app. Entering it triggers, immediately: radios
 off (rfkill), session lock, clipboard wipe, optional crypto-erase of
 persistence **only if you enabled that at setup**, then poweroff. Five
 wrong attempts lock the app for 15 minutes.
@@ -175,7 +230,10 @@ be recovered.
 
 Built-in profiles apply a whole posture in one click:
 
-- **Normal** — Tails-compatible, Tor automatic, no rotation.
+- **Normal** — Tails-compatible, Tor automatic, no rotation. Applying
+  it turns camera, microphone and Bluetooth **on**, even though
+  Bluetooth starts off at boot; that is your explicit action, and
+  Bluetooth is off again after reboot.
 - **Blindado (Armored)** — Secure firewall, camera/mic/GPS/Bluetooth off,
   rotation every 10 minutes.
 - **Lockdown** — Lockdown firewall, all tracking off, rotation 5 minutes.
@@ -231,7 +289,28 @@ and the app says so. Elapsed time is approximate (the clock may be
 wrong before Tor synchronizes it). The killswitch cuts the network; it
 does not erase data — that is the Duress PIN's job.
 
-## 11. Recovery and troubleshooting
+## 11. Backup, updates and re-flashing
+
+The **Backup** tab in Control Center creates encrypted backups of your
+persistence on another USB, and can restore or prune them. Restore and
+prune are destructive: they require the presence-confirmation code
+above; typing `RESTAURAR`/`PODAR` alone authorizes nothing. Test that
+a backup actually restores before you depend on it.
+
+Marock follows Tails: when Tails ships a security release, Marock is
+rebuilt on it. There is **no Marock release signing key yet**:
+`SHA256SUMS` is unsigned, so a checksum only proves the file matches
+that checksum file, not who published it. Confirm releases through an
+independent channel when one is published, and never accept images
+from third parties. There is no silent auto-update: you decide when.
+
+⚠ Re-flashing the same stick **destroys access** to BOOT, SYSTEM and
+persistence (the image rewrites the partition table and the wizard
+recreates the encrypted partitions): persistence is **not** carried
+over. Before re-flashing, make a verified encrypted backup on a
+different USB and confirm it restores.
+
+## 12. Recovery and troubleshooting
 
 - **Forgotten password:** unrecoverable by design. Check Caps Lock and
   keyboard layout first (early-boot layout may differ). Otherwise
@@ -240,6 +319,14 @@ does not erase data — that is the Duress PIN's job.
 - **Secure Mode will not unlock:** confirm you are typing the boot
   password (not the persistence passphrase). Retries are limited and the
   machine powers off — that is intentional.
+- **Secure Mode powers off again and again:** that is fail-closed
+  behavior — rejected password after retries, a dm-verity/manifest
+  mismatch, or the app layer not installing completely. Do not keep
+  typing your password if the boot screen looks different from usual
+  (possible ESP tampering; see limits): photograph the exact screen
+  and re-provision from a verified image, restoring your encrypted
+  backup. Normal Mode remains available without touching the
+  encrypted partitions.
 - **Wi-Fi captive portal fails:** switch the firewall to Normal, sign in,
   switch back to Secure.
 - **An app shows a daemon error:** the privileged helper is not running;
@@ -247,20 +334,31 @@ does not erase data — that is the Duress PIN's job.
   with the exact error text.
 - **Something looks tampered with** (unexpected boot prompt, changed
   menu): stop, do not type your password, and re-provision from a
-  verified image. Without enrolled Secure Boot keys, boot files on the
-  ESP are not authenticated (see limits).
+  verified image. Boot files on the ESP are not authenticated today, even after
+  guided MOK enrollment (see limits).
 
 ## Honest limits
 
-- **Experimental, unaudited.** The independent auditor's verdict is NO-GO
-  for any "stable"/production claim until physical Secure-mode boot,
-  negative/tamper tests, Secure Boot proof and a second audit pass.
-- **Secure Boot is not claimed** until you enroll the Marock MOK key.
-  Remastering breaks upstream signatures; without MOK the ESP/stage-0 is
-  unauthenticated (evil-maid risk).
-- **dm-verity + signed manifest are designed and unit-tested but not yet
-  enforced** in the Secure boot path. Encryption hides content; it does
-  not by itself prove the system is untampered.
+- **Experimental, not externally audited.** The internal verdict is
+  NO-GO for any "stable" claim or sale as a finished product until,
+  with evidence: a complete physical Lenovo test (wizard, Secure,
+  Normal, negative tests), a signed Secure Boot chain, the offline
+  release-key ceremony, an external audit and legal review.
+- **Secure Boot is not claimed.** The guided MOK flow can enroll a
+  key, but today that does not authenticate `grub.cfg`, the kernel
+  command line, the initrd or the squashfs: the state remains
+  `protected=false`. The ESP is unencrypted FAT32 (UEFI requires it);
+  without a signed chain, anyone holding the stick briefly can
+  replace the password prompt (evil-maid). If boot looks different,
+  do not type your password.
+- **dm-verity in Secure Mode**: the wizard builds the dm-verity tree
+  and an Ed25519-signed manifest, and Secure Mode verifies the
+  signature and the full tree before exposing the system, powering
+  off on any mismatch. But the key is **per-installation** and lives
+  inside the encrypted BOOT: it catches someone writing SYSTEM
+  without your password, it does not prove official origin, and
+  whoever has the password can extract it and re-sign. Authenticated
+  anti-rollback is still pending.
 - **GRUB unlocks LUKS2 with PBKDF2 only** (no Argon2id at that stage):
   mitigated with maximum tolerable iterations, an enforced strong
   password, and an Argon2id slot for later stages.
@@ -279,7 +377,11 @@ does not erase data — that is the Duress PIN's job.
 
 ## Licenses and attribution
 
-Marock Linux code is GPL-3.0-or-later. It is derived from Tails
+Marock Linux code is GPL-3.0-or-later: you may use, study, modify and
+redistribute it — including charging for support, hardware or
+distribution — as long as you provide the corresponding source under
+the same license; the GPL does not allow closing derived code. It is
+derived from Tails
 (GPL-3.0-or-later, © the Tails developers) and includes Debian packages
 under their own licenses; see `LICENSES/` in the source tree. Marock
 Linux is an independent project, not affiliated with or endorsed by the

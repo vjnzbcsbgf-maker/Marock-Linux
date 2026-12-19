@@ -114,6 +114,7 @@ class Flow:
     dport: int | None
     bytes_total: int
     process: str | None = None
+    sport: int | None = None  # original-direction source port (attribution)
     bytes_tx: int = 0   # original direction (approx. upload)
     bytes_rx: int = 0   # reply direction (approx. download)
 
@@ -157,7 +158,8 @@ def parse_proc_net_dev(text: str) -> list[InterfaceCounters]:
             continue
         name, _, rest = line.partition(":")
         nums = rest.split()
-        if len(nums) < 16 or not nums[0].isdigit() or not nums[8].isdigit():
+        if len(nums) < 16 or not all(nums[i].isdigit()
+                                     for i in (0, 1, 8, 9)):
             continue
         out.append(InterfaceCounters(name.strip(), int(nums[0]), int(nums[1]),
                                      int(nums[8]), int(nums[9])))
@@ -175,7 +177,10 @@ def parse_nft_json(obj: dict) -> dict[str, dict]:
     counters: dict[str, dict] = {}
     if not isinstance(obj, dict):
         return counters
-    for entry in obj.get("nftables", []):
+    entries = obj.get("nftables", [])
+    if not isinstance(entries, list):
+        return counters
+    for entry in entries:
         c = entry.get("counter") if isinstance(entry, dict) else None
         if isinstance(c, dict) and isinstance(c.get("name"), str):
             counters[c["name"]] = {
@@ -200,6 +205,7 @@ def parse_conntrack(text: str) -> list[Flow]:
         kv = _CT_KV.findall(line)
         dsts = [v for k, v in kv if k == "dst"]
         dports = [v for k, v in kv if k == "dport"]
+        sports = [v for k, v in kv if k == "sport"]
         byte_vals = [int(v) for k, v in kv if k == "bytes" and v.isdigit()]
         if not dsts:
             continue
@@ -207,7 +213,8 @@ def parse_conntrack(text: str) -> list[Flow]:
         rx = byte_vals[1] if len(byte_vals) > 1 else 0
         flows.append(Flow(proto=proto, dst=dsts[0],
                           dport=int(dports[0]) if dports and dports[0].isdigit() else None,
-                          bytes_total=sum(byte_vals), bytes_tx=tx, bytes_rx=rx))
+                          bytes_total=sum(byte_vals), bytes_tx=tx, bytes_rx=rx,
+                          sport=int(sports[0]) if sports and sports[0].isdigit() else None))
     return flows
 
 
@@ -215,15 +222,32 @@ _SS_PROC = re.compile(r'users:\(\("([^"]+)"')
 
 
 def parse_ss(text: str) -> dict[str, str]:
-    """Map peer 'ip:port' (and '[ipv6]:port') -> process name from `ss -tunap`."""
+    """Map sockets to process names from `ss -tunap`.
+
+    Keys: "sport->peer" for every socket (exact attribution), plus a
+    bare "peer" key only when exactly one process owns that peer.
+    The old peer-only map let the last socket win: a firefox flow and
+    a tor flow to the same relay IP:443 collapsed to whichever ss
+    listed last, so direct egress could be attributed to Tor and
+    silently pass as OK.
+    """
     mapping: dict[str, str] = {}
+    peer_owners: dict[str, set] = {}
     for line in text.splitlines():
         m = _SS_PROC.search(line)
         if not m:
             continue
         cols = line.split()
-        if len(cols) >= 6:
-            mapping[cols[5]] = m.group(1)  # Peer Address:Port column
+        if len(cols) < 6:
+            continue
+        local, peer, proc = cols[4], cols[5], m.group(1)
+        local_port = local.rsplit(":", 1)[-1]
+        if local_port.isdigit():
+            mapping[f"{local_port}->{peer}"] = proc
+        peer_owners.setdefault(peer, set()).add(proc)
+    for peer, owners in peer_owners.items():
+        if len(owners) == 1:
+            mapping[peer] = next(iter(owners))
     return mapping
 
 
@@ -231,7 +255,12 @@ def attribute_flows(flows: list[Flow], ss_map: dict[str, str]) -> list[Flow]:
     for f in flows:
         if f.dport is None:
             continue
-        for key in (f"{f.dst}:{f.dport}", f"[{f.dst}]:{f.dport}"):
+        peers = (f"{f.dst}:{f.dport}", f"[{f.dst}]:{f.dport}")
+        keys = []
+        if f.sport is not None:
+            keys += [f"{f.sport}->{peer}" for peer in peers]
+        keys += list(peers)  # bare peer only present when unambiguous
+        for key in keys:
             if key in ss_map:
                 f.process = ss_map[key]
                 break
@@ -254,6 +283,16 @@ def _delta(current: int, previous: int) -> tuple[int, bool]:
     return current, True
 
 
+def _is_blocked_counter(name: str) -> bool:
+    """Both shipped namings count as blocked-traffic counters:
+    ac_blocked_* (anti-chupon-enforce.nft) and ac_*_blocked
+    (firewall/nftables/marock.nft: ac_dns_blocked, ac_lan_blocked,
+    ...). Matching only the first silently ignored every blocked
+    packet the main Secure table counted -- no BLOCKED state, no
+    session blocked totals."""
+    return name.startswith("ac_blocked") or (
+        name.startswith("ac_") and name.endswith("_blocked"))
+
 def _aggregate(alerts: list[Alert]) -> list[Alert]:
     """Merge repeats (same kind/process/destination) for a readable GUI."""
     merged: dict[tuple, Alert] = {}
@@ -270,14 +309,33 @@ def _aggregate(alerts: list[Alert]) -> list[Alert]:
                   key=lambda a: (rank.get(a.severity, 3), -a.bytes_total))
 
 
+def _is_loopback(dst: str) -> bool:
+    try:
+        return ipaddress.ip_address(dst).is_loopback
+    except ValueError:
+        return False
+
+
 def evaluate(flows, nft_counters, config, prev_counters=None,
              show_destinations=False, salt: bytes = b"") -> tuple[list[Alert], dict]:
+    if not salt and not show_destinations:
+        # Never hash destinations unsalted: an unsalted IPv4 hash is
+        # reversible by enumeration. Ephemeral per-call salt keeps
+        # hashes uncorrelatable rather than reversible.
+        salt = secrets.token_bytes(16)
     alerts: list[Alert] = []
     per_process: dict[str, int] = {}
     for f in flows:
         per_process[f.process or "unknown"] = \
             per_process.get(f.process or "unknown", 0) + f.bytes_total
-        if _is_local(f.dst, config["local_networks"]):
+        # Local traffic is ignored EXCEPT cleartext DNS to a
+        # non-loopback resolver: a query to the LAN router or the
+        # carrier CGNAT resolver leaks exactly what Tor DNS exists
+        # to hide, and the old blanket local-skip made it invisible.
+        # Loopback (Tor DNSPort/SOCKS) stays exempt.
+        is_dns = f.dport in config["dns_ports"]
+        if _is_local(f.dst, config["local_networks"]) and not (
+                is_dns and not _is_loopback(f.dst)):
             continue
         dst_ref = f.dst if show_destinations else None
         dh = None if show_destinations else hash_dst(f.dst, salt)
@@ -286,7 +344,7 @@ def evaluate(flows, nft_counters, config, prev_counters=None,
             is_v6 = ipaddress.ip_address(f.dst).version == 6
         except ValueError:
             is_v6 = ":" in f.dst
-        if f.dport in config["dns_ports"] and not is_tor:
+        if is_dns and (not is_tor or _is_local(f.dst, config["local_networks"])):
             alerts.append(Alert("CLEARTEXT_DNS", "critical",
                                 f"DNS port {f.dport} egress outside Tor"
                                 + (f" to {dst_ref}" if dst_ref else ""),
@@ -319,11 +377,11 @@ def evaluate(flows, nft_counters, config, prev_counters=None,
                     "PROCESS_DRAIN", "warning",
                     f"{proc} moved {total} B in window "
                     f"(threshold {limit} B)", proc, None, total))
-    # Blocked-traffic counters: any ac_blocked_* counter growing means the
+    # Blocked-traffic counters: any blocked counter growing means the
     # default-deny layer stopped something -> surface it, do not hide it.
     blocked_bytes_window = 0
     for name, cur in sorted(nft_counters.items()):
-        if not name.startswith("ac_blocked"):
+        if not _is_blocked_counter(name):
             continue
         prev = (prev_counters or {}).get(name, {"packets": 0, "bytes": 0})
         d_pkts, reset = _delta(cur["packets"], prev.get("packets", 0))
@@ -363,6 +421,69 @@ def new_state(now: float) -> dict:
             "alert_totals": {}, "samples": []}
 
 
+def _counter_map(value) -> dict:
+    """Sanitize a {name: {packets, bytes}} map from untrusted state."""
+    out = {}
+    if isinstance(value, dict):
+        for name, cur in value.items():
+            if isinstance(name, str) and isinstance(cur, dict):
+                out[name] = {"packets": _counter_value(cur.get("packets", 0)),
+                             "bytes": _counter_value(cur.get("bytes", 0))}
+    return out
+
+
+def _sanitize_state(state: dict, data: dict) -> dict:
+    """Copy only well-typed fields from a v2 state file.
+
+    Valid JSON with wrong types (hand-edited, torn write, foreign
+    file) used to crash build_report/update_session with TypeError /
+    AttributeError, killing the accounting this module promises
+    never dies on a bad file. Each field falls back to its fresh
+    default independently so good history survives a bad field.
+    """
+    def num(key, kinds=(int, float)):
+        v = data.get(key)
+        return v if isinstance(v, kinds) and not isinstance(v, bool) \
+            and v >= 0 else state[key]
+
+    salt = data.get("salt")
+    if isinstance(salt, str):
+        try:
+            if len(bytes.fromhex(salt)) >= 8:
+                state["salt"] = salt
+        except ValueError:
+            pass
+    state["session_started_at"] = num("session_started_at")
+    last = data.get("last_sample_at")
+    state["last_sample_at"] = last if isinstance(last, (int, float)) \
+        and not isinstance(last, bool) else None
+    state["nft_counters"] = _counter_map(data.get("nft_counters"))
+    ifaces = data.get("interfaces")
+    state["interfaces"] = {
+        name: {"tx_bytes": _counter_value(v.get("tx_bytes", 0)),
+               "rx_bytes": _counter_value(v.get("rx_bytes", 0))}
+        for name, v in ifaces.items()
+        if isinstance(name, str) and isinstance(v, dict)
+    } if isinstance(ifaces, dict) else {}
+    for key in ("session_tx_bytes", "session_rx_bytes",
+                "session_blocked_packets", "session_blocked_bytes"):
+        state[key] = int(num(key, (int,)))
+    for key in ("peak_tx_rate", "peak_rx_rate"):
+        state[key] = float(num(key))
+    totals = data.get("alert_totals")
+    state["alert_totals"] = {
+        k: v for k, v in totals.items()
+        if isinstance(k, str) and isinstance(v, int)
+        and not isinstance(v, bool) and v >= 0
+    } if isinstance(totals, dict) else {}
+    samples = data.get("samples")
+    state["samples"] = [
+        s for s in samples
+        if isinstance(s, dict) and isinstance(s.get("alerts"), dict)
+    ] if isinstance(samples, list) else []
+    return state
+
+
 def load_state(path: Path, now: float) -> tuple[dict, str | None]:
     """Read state; corrupt/foreign state starts fresh with a note instead
     of crashing the accounting (alerts must never die on a bad file)."""
@@ -376,29 +497,35 @@ def load_state(path: Path, now: float) -> tuple[dict, str | None]:
         return new_state(now), f"state unreadable ({exc}); session restarted"
     state = new_state(now)
     if data.get("version") == STATE_VERSION:
-        for key in state:
-            if key in data:
-                state[key] = data[key]
-        if not isinstance(state["samples"], list):
-            state["samples"] = []
-        return state, None
+        return _sanitize_state(state, data), None
     # v1 state: only nft_counters; keep them so blocked deltas stay honest.
     if isinstance(data.get("nft_counters"), dict):
-        state["nft_counters"] = data["nft_counters"]
+        state["nft_counters"] = _counter_map(data["nft_counters"])
         return state, "state upgraded from v1"
     return state, "unknown state format; session restarted"
 
 
 def _atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    # mkstemp: O_EXCL random name in the target directory. The old
+    # predictable "<name>.tmp" opened with O_TRUNC followed a
+    # pre-planted symlink, so a uid-1000 process that could write
+    # the status/state directory could redirect a root-run write
+    # onto an arbitrary file.
+    import tempfile
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                    prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(tmp_name)
     try:
-        os.write(fd, text.encode())
-    finally:
-        os.close(fd)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def update_session(state: dict, interfaces, nft_counters, alerts,
@@ -435,7 +562,7 @@ def update_session(state: dict, interfaces, nft_counters, alerts,
     d_blocked_pkts = d_blocked_bytes = 0
     prev_counters = state.get("nft_counters") or {}
     for name, cur in nft_counters.items():
-        if not name.startswith("ac_blocked"):
+        if not _is_blocked_counter(name):
             continue
         prev = prev_counters.get(name, {"packets": 0, "bytes": 0})
         dp, _ = _delta(cur["packets"], prev.get("packets", 0))
@@ -495,7 +622,7 @@ def _summary(interfaces, nft_counters, flows, alerts) -> dict:
         if counter in nft_counters:
             categories[label] = dict(nft_counters[counter])
     blocked = {n: dict(c) for n, c in sorted(nft_counters.items())
-               if n.startswith("ac_blocked")}
+               if _is_blocked_counter(n)}
     per_proc: dict[str, dict] = {}
     for f in flows:
         row = per_proc.setdefault(f.process or "unknown",
@@ -646,7 +773,7 @@ def main(argv=None) -> int:
         counters = parse_nft_json(json.loads(_read(args.nft_json))) if args.nft_json else {}
         flows = attribute_flows(parse_conntrack(_read(args.conntrack)),
                                 parse_ss(_read(args.ss)))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         print(f"anti-chupon: input error: {exc}", file=sys.stderr)
         return 1
 
@@ -681,7 +808,10 @@ def main(argv=None) -> int:
                 "alerts": report.alerts, "summary": report.summary,
                 "thresholds": report.thresholds,
                 "history": report.history}, indent=2, sort_keys=True),
-                mode=0o644)
+                # With --show-destinations the alerts carry raw
+                # destination IPs; a world-readable status file would
+                # publish them to every local uid.
+                mode=0o600 if args.show_destinations else 0o644)
         if args.state:
             _atomic_write(Path(args.state),
                           json.dumps(session, sort_keys=True), mode=0o600)

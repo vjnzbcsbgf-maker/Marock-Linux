@@ -8,6 +8,15 @@
 # Fails the build if the pinned release public key is absent, unless
 # MAROCK_ALLOW_UNPINNED_BUILD=1 is set explicitly for a throwaway prototype
 # (the resulting image still refuses Secure Mode at runtime without a key).
+# Presence is not enough: a config copied verbatim from the .example
+# (empty PINNED_UUID) used to pass this hook and silently downgrade
+# discovery to PARTLABEL / single-LUKS guessing, where a foreign LUKS
+# header can harvest the passphrase prompt. The config must therefore
+# actually pin a UUID and an anti-rollback floor, must not re-enable
+# manifest v1, and its PUBKEY_PATH must match where this hook embeds
+# the key. The key file must be an Ed25519 *public* key: embedding a
+# private key by mistake would publish the release signing key inside
+# every initramfs, so that check applies even to unpinned prototypes.
 
 set -e
 
@@ -40,6 +49,92 @@ for _mod in dm-mod dm-bufio dm-crypt dm-verity squashfs overlay loop ext4 \
     manual_add_modules "$_mod" || true
 done
 
+_marock_unpinned=${MAROCK_ALLOW_UNPINNED_BUILD:-0}
+
+# Config problem: fatal for a pinned build, loud warning for an
+# explicitly unpinned prototype.
+_marock_config_problem() {
+    if [ "$_marock_unpinned" = 1 ]; then
+        echo "marock hook: WARNING (unpinned prototype): $1" >&2
+    else
+        echo "marock hook: $1" >&2
+        echo "  (fix $MAROCK_HOST_ETC/initramfs.conf, or set" >&2
+        echo "   MAROCK_ALLOW_UNPINNED_BUILD=1 only for throwaway prototypes)" >&2
+        exit 1
+    fi
+}
+
+_marock_check_config() {
+    _pinned=
+    _floor=
+    _seen=' '
+    while IFS='=' read -r _key _val || [ -n "$_key" ]; do
+        case $_key in '' | '#'*) continue ;; esac
+        case $_key in
+            PINNED_UUID | MIN_SECURITY_VERSION | REQUIRE_MANIFEST_V2 | \
+            PUBKEY_PATH)
+                case $_seen in *" $_key "*)
+                    _marock_config_problem "duplicate config key: $_key"
+                    ;;
+                esac
+                _seen="$_seen$_key "
+                ;;
+        esac
+        case $_key in
+            PINNED_UUID) _pinned=$_val ;;
+            MIN_SECURITY_VERSION) _floor=$_val ;;
+            REQUIRE_MANIFEST_V2)
+                if [ "$_val" != 1 ]; then
+                    _marock_config_problem \
+                        "REQUIRE_MANIFEST_V2 must be 1 (v1 manifests have unsigned verity parameters)"
+                fi
+                ;;
+            PUBKEY_PATH)
+                if [ "$_val" != /etc/marock/marock-release.pubkey.pem ]; then
+                    _marock_config_problem \
+                        "PUBKEY_PATH=$_val does not match where this hook embeds the key (/etc/marock/marock-release.pubkey.pem); Secure Mode would not find its pinned key"
+                fi
+                ;;
+        esac
+    done <"$1"
+    case $_pinned in
+        [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+        *)
+            _marock_config_problem \
+                "PINNED_UUID is empty or not a LUKS UUID; discovery would fall back to PARTLABEL/single-LUKS guessing"
+            ;;
+    esac
+    case $_floor in '' | *[!0-9]* | 0?* | 0)
+        _marock_config_problem \
+            "MIN_SECURITY_VERSION is missing or not a positive integer; the anti-rollback floor must be pinned explicitly"
+        ;;
+    esac
+    if [ "${#_floor}" -gt 9 ]; then
+        _marock_config_problem \
+            "MIN_SECURITY_VERSION is implausibly large (max 9 digits)"
+    fi
+}
+
+_marock_check_pubkey() {
+    if grep -q 'PRIVATE KEY' "$1" 2>/dev/null; then
+        echo "marock hook: $1 contains PRIVATE KEY material;" >&2
+        echo "  refusing to embed a signing key in the initramfs." >&2
+        echo "  Point marock-release.pubkey.pem at the Ed25519 public key." >&2
+        exit 1
+    fi
+    _desc=$(openssl pkey -pubin -in "$1" -text -noout 2>/dev/null) ||
+        _desc=
+    case $_desc in
+        *ED25519* | *Ed25519*) ;;
+        *)
+            echo "marock hook: $1 is not a parseable Ed25519 public key;" >&2
+            echo "  manifest signatures are raw Ed25519, so Secure Mode" >&2
+            echo "  could never verify with this key." >&2
+            exit 1
+            ;;
+    esac
+}
+
 mkdir -p "$DESTDIR/lib/marock" "$DESTDIR/etc/marock"
 if [ -f "$MAROCK_HOST_LIB/marock-common.sh" ]; then
     cp "$MAROCK_HOST_LIB/marock-common.sh" "$DESTDIR/lib/marock/"
@@ -49,6 +144,7 @@ else
 fi
 
 if [ -f "$MAROCK_HOST_ETC/initramfs.conf" ]; then
+    _marock_check_config "$MAROCK_HOST_ETC/initramfs.conf"
     cp "$MAROCK_HOST_ETC/initramfs.conf" "$DESTDIR/etc/marock/"
 elif [ "${MAROCK_ALLOW_UNPINNED_BUILD:-0}" = 1 ]; then
     echo "marock hook: WARNING building without pinned initramfs.conf" >&2
@@ -65,6 +161,7 @@ if [ -f "$MAROCK_HOST_LIB/marock-verity-gate.sh" ]; then
 fi
 
 if [ -f "$MAROCK_HOST_ETC/marock-release.pubkey.pem" ]; then
+    _marock_check_pubkey "$MAROCK_HOST_ETC/marock-release.pubkey.pem"
     cp "$MAROCK_HOST_ETC/marock-release.pubkey.pem" "$DESTDIR/etc/marock/"
 elif [ "${MAROCK_ALLOW_UNPINNED_BUILD:-0}" = 1 ]; then
     echo "marock hook: WARNING building without pinned release key;" >&2

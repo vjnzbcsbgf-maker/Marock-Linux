@@ -132,6 +132,143 @@ class TestNftStructural(unittest.TestCase):
                         f"the whole file (conflicting intervals)")
 
 
+class TestMarockDhcpNdHardening(unittest.TestCase):
+    """G-08: DHCP/ND exceptions in firewall/nftables/marock.nft must
+    stay family/length/hop-limit pinned, never a bulk channel."""
+
+    def test_dhcp_accepts_pinned(self):
+        body = strip_comments(render("marock"))
+        dhcp = [l.strip() for l in body.splitlines()
+                if re.search(r"udp sport (67|68|546|547)\b", l)
+                and "accept" in l]
+        self.assertEqual(len(dhcp), 4, dhcp)
+        for line in dhcp:
+            self.assertRegex(line, r"meta nfproto ipv[46]\b", line)
+            self.assertRegex(line, r"meta length <= (1024|1280|1500)\b",
+                             line)
+        # Client egress is the tightest cap (root exfil surface).
+        out_v4 = [l for l in dhcp if "sport 68" in l]
+        self.assertEqual(len(out_v4), 1)
+        self.assertIn("meta skuid 0", out_v4[0])
+        self.assertIn("meta length <= 1024", out_v4[0])
+
+    def test_nd_mld_accepts_hop_limit_pinned(self):
+        body = strip_comments(render("marock"))
+        # Join multi-line icmpv6 type sets into logical lines.
+        logical, buf = [], ""
+        for raw in body.splitlines():
+            buf = f"{buf} {raw.strip()}".strip()
+            if buf.count("{") <= buf.count("}"):
+                logical.append(buf)
+                buf = ""
+        nd = [l for l in logical if "icmpv6 type" in l and "accept" in l]
+        self.assertTrue(nd)
+        for line in nd:
+            self.assertRegex(line, r"ip6 hoplimit (1|255)\b", line)
+            # Length-capped: uncapped ND accepts are a bulk LAN
+            # channel in crafted options. No RA/RS either (no
+            # SLAAC in Secure Mode; rogue-RA channel).
+            self.assertIn("meta length <= 512", line)
+            self.assertNotIn("nd-router-", line)
+            if "mld" in line:
+                self.assertIn("ip6 hoplimit 1", line)
+            else:
+                self.assertIn("ip6 hoplimit 255", line)
+
+    def test_dhcpv6_link_local_and_client_rate_limited(self):
+        body = strip_comments(render("marock"))
+        dhcp = [l.strip() for l in body.splitlines()
+                if re.search(r"udp sport (67|68|546|547)\b", l)
+                and "accept" in l]
+        v6 = [l for l in dhcp if "546" in l or "547" in l]
+        self.assertEqual(len(v6), 2)
+        for line in v6:
+            self.assertIn("fe80::/10", line, line)
+        client = [l for l in dhcp if re.search(r"udp sport (68|546)\b", l)]
+        self.assertEqual(len(client), 2)
+        for line in client:
+            self.assertIn("meta skuid 0", line)
+            self.assertIn("limit rate", line)
+
+    def test_enforce_table_no_tor_dns_exemption(self):
+        body = strip_comments(render("anti-chupon-enforce"))
+        self.assertIn("udp dport { 53, 853, 5353, 5355 }", body)
+        self.assertIn("tcp dport { 53, 853, 5353, 5355 }", body)
+        self.assertNotIn("skuid != $TOR_UID", body)
+
+
+class TestValidatorNegativeControls(unittest.TestCase):
+    """validate_rules.py must reject widenings a marker-only
+    allowlist used to wave through (all verified rc=0 before)."""
+
+    def validate(self, text):
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".nft", delete=False) as fh:
+            fh.write(text)
+            path = fh.name
+        try:
+            return subprocess.run(
+                ["python3", str(ROOT / "firewall/nftables/validate_rules.py"),
+                 path], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+
+    def test_rendered_template_passes(self):
+        proc = self.validate(render("marock"))
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
+    def test_widenings_rejected(self):
+        base = render("marock")
+        cases = {
+            # dport 680 rode the `udp dport 68` marker (no \b).
+            "dport680": base.replace("udp sport 67 udp dport 68",
+                                     "udp sport 67 udp dport 680"),
+            # Negated icmpv6 type accepts every other type.
+            "icmpv6-negated": base.replace(
+                "icmpv6 type mld-listener-query",
+                "icmpv6 type != mld-listener-query"),
+            # Foreign-table flush/delete with variant whitespace.
+            "flush-foreign": base + "\nflush  table inet filter\n",
+            "delete-foreign": base + "\ndelete table inet filter\n",
+            # Priority 0 races upstream instead of running after it.
+            "priority0": base.replace("priority 10", "priority 0"),
+            # Gutted PRIVATE_V4: LAN drop line present, set empty-ish.
+            "private-gutted": base.replace("192.168.0.0/16,", ""),
+            # Tor accept smuggled into the input chain.
+            "tor-in-input": base.replace(
+                "counter name ac_input_blocked drop",
+                "meta skuid $TOR_UID accept\n"
+                "        counter name ac_input_blocked drop"),
+            # Helper chain reached by jump, accept marker inside it.
+            "jump-helper": base.replace(
+                "counter name ac_clearnet_blocked drop",
+                "udp dport 53 jump helper\n"
+                "        counter name ac_clearnet_blocked drop").replace(
+                "chain forward {",
+                'chain helper { iifname "lo" accept }\n'
+                "    chain forward {"),
+            # Router advertisements creeping back in.
+            "ra-back": base.replace(
+                "nd-neighbor-solicit, nd-neighbor-advert\n"
+                "        } ip6 hoplimit 255",
+                "nd-neighbor-solicit, nd-neighbor-advert, "
+                "nd-router-advert\n        } ip6 hoplimit 255", 1),
+            # Out-of-uid_t-range Tor UID.
+            "uid-huge": base.replace("define TOR_UID = 109",
+                                     "define TOR_UID = 99999999999"),
+            # Any accept at all on forward.
+            "forward-accept": base.replace(
+                "counter name ac_forward_blocked drop",
+                'oifname "lo" accept'),
+        }
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                self.assertNotEqual(text, base, f"{name}: mutation no-op")
+                proc = self.validate(text)
+                self.assertEqual(proc.returncode, 1,
+                                 f"{name} validated clean:\n{proc.stdout}")
+
+
 def nft_check(text):
     with tempfile.NamedTemporaryFile(
             "w", suffix=".nft", delete=False) as fh:

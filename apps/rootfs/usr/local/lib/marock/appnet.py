@@ -75,7 +75,7 @@ _WRAPPER_MARKERS = (b"--mode=nonet", b"PrivateNetwork=yes", b"unshare")
 MAX_WRAPPER_BYTES = 64 * 1024
 _TRYEXEC_DIRS = ("/usr/local/bin", "/usr/bin", "/bin",
                  "/usr/local/sbin", "/usr/sbin", "/sbin")
-APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 SHELL_META = set(";&|$`><\n\r")
 FIELD_CODES = {"%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N",
                "%i", "%c", "%k", "%v", "%m"}
@@ -89,8 +89,8 @@ _COPY_KEYS = ("Name", "GenericName", "Comment", "Icon",
               "StartupNotify", "Keywords")
 _LOCALIZED_KEY_RE = re.compile(
     r"^(?:Name|GenericName|Comment|Keywords)"
-    r"\[[A-Za-z]{2,3}(?:_[A-Za-z]{2})?(?:@[A-Za-z]+)?\]$")
-_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+    r"\[[A-Za-z]{2,3}(?:_[A-Za-z]{2})?(?:@[A-Za-z]+)?\]\Z")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+\Z")
 
 
 def _has_control(text):

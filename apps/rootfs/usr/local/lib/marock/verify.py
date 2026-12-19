@@ -16,7 +16,11 @@ Verifica, todo en local y sin privilegios (nunca red, nunca daemon):
     trae entradas para sbom.json/manifest.json y el usuario los
     adjuntó, esos archivos también se hashean y comparan.
   * Firma opcional Ed25519 desacoplada del SHA256SUMS vía openssl
-    (mismo esquema que updates.py) si hay .sig + clave pública.
+    (mismo esquema que updates.py) si hay .sig + clave pública. El
+    veredicto "ok-signed" exige además que la huella de esa clave
+    (SHA-256 del DER) coincida con la que el usuario confirmó por un
+    canal independiente: una firma válida de una clave cualquiera
+    adjunta por el atacante no prueba nada.
   * Cordura del contenedor: magia ISO9660 (CD001) o GPT (EFI PART)
     / MBR 0x55AA según extensión; tamaño > 0.
 
@@ -34,8 +38,8 @@ import os
 import re
 import subprocess
 
-HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
-SUMS_LINE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+(\*?)(.+?)\s*$")
+HEX64 = re.compile(r"^[0-9a-fA-F]{64}\Z")
+SUMS_LINE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+(\*?)(.+?)\s*\Z")
 CHUNK = 1 << 20
 
 
@@ -232,9 +236,28 @@ def verify_sums_signature(sums_path, sig_path, pubkey_path):
     return proc.returncode == 0
 
 
+def pubkey_fingerprint(pubkey_path):
+    """SHA-256 del DER de la pública, o VerifyError si no es válida."""
+    if not os.path.isfile(pubkey_path):
+        raise VerifyError("Falta el archivo de clave pública: %s"
+                          % pubkey_path)
+    try:
+        proc = subprocess.run(
+            ["openssl", "pkey", "-pubin", "-in", pubkey_path,
+             "-outform", "DER"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VerifyError("No se pudo ejecutar openssl: %s" % exc)
+    if proc.returncode != 0 or not proc.stdout:
+        raise VerifyError("Clave pública ilegible o no válida: %s"
+                          % pubkey_path)
+    return hashlib.sha256(proc.stdout).hexdigest()
+
+
 def verify_image(image_path, expected_sha256=None, sums_path=None,
                  sbom_path=None, manifest_path=None, sig_path=None,
-                 pubkey_path=None, progress=None, cancel=None):
+                 pubkey_path=None, expected_fingerprint=None,
+                 progress=None, cancel=None):
     """Verificación completa. Devuelve dict con checks y veredicto.
 
     verdict: "fail" | "ok-unsigned" | "ok-signed" | "incomplete"
@@ -243,7 +266,8 @@ def verify_image(image_path, expected_sha256=None, sums_path=None,
     checks = []
     result = {"image": image_path, "sha256": None, "size": None,
               "container": None, "checks": checks, "verdict": "fail",
-              "signed": False}
+              "signed": False, "signature_valid": False,
+              "pubkey_fingerprint": None}
     if not image_path or not os.path.isfile(image_path):
         _check(checks, "fail", "Imagen no encontrada", str(image_path))
         return result
@@ -285,6 +309,7 @@ def verify_image(image_path, expected_sha256=None, sums_path=None,
                        "esperado %s…" % expected[:16])
 
     entries = {}
+    sums_match = False
     if sums_path:
         try:
             with open(sums_path, "r", encoding="utf-8",
@@ -299,6 +324,7 @@ def verify_image(image_path, expected_sha256=None, sums_path=None,
         if name in entries:
             compared = True
             if hmac.compare_digest(digest, entries[name]):
+                sums_match = True
                 _check(checks, "ok", "Coincide con SHA256SUMS",
                        "entrada «%s»" % name)
             else:
@@ -312,11 +338,46 @@ def verify_image(image_path, expected_sha256=None, sums_path=None,
     if sig_path or pubkey_path:
         if sig_path and pubkey_path and sums_path:
             try:
+                fingerprint = pubkey_fingerprint(pubkey_path)
+                result["pubkey_fingerprint"] = fingerprint
+                pinned = re.sub(r"[\s:]", "",
+                                str(expected_fingerprint or "")).lower()
                 if verify_sums_signature(sums_path, sig_path,
                                          pubkey_path):
-                    result["signed"] = True
-                    _check(checks, "ok", "Firma Ed25519 del SHA256SUMS "
-                           "válida", "autenticidad según la clave dada")
+                    result["signature_valid"] = True
+                    if not pinned:
+                        _check(checks, "warn",
+                               "Firma válida pero huella SIN comparar",
+                               "huella de la clave dada: %s — compárala "
+                               "con releases/keys/README.md y un canal "
+                               "independiente; sin eso no hay "
+                               "autenticidad" % fingerprint)
+                    elif not HEX64.match(pinned):
+                        _check(checks, "fail",
+                               "Huella esperada mal formada",
+                               "debe ser 64 caracteres hexadecimales")
+                    elif not hmac.compare_digest(fingerprint, pinned):
+                        _check(checks, "fail",
+                               "Huella de la clave NO coincide",
+                               "esperada %s…, clave dada %s…; no "
+                               "flashees esta imagen"
+                               % (pinned[:16], fingerprint[:16]))
+                    elif not sums_match:
+                        # Firma válida sobre un SHA256SUMS que no
+                        # contiene ESTA imagen (o no coincide) no
+                        # autentica la imagen: un hash pegado que
+                        # coincide no basta para ok-signed.
+                        _check(checks, "warn",
+                               "Firma válida pero la imagen no está "
+                               "en el SHA256SUMS firmado",
+                               "sin entrada coincidente en el sums "
+                               "firmado no hay autenticidad de esta "
+                               "imagen")
+                    else:
+                        result["signed"] = True
+                        _check(checks, "ok",
+                               "Firma Ed25519 válida y huella "
+                               "confirmada", fingerprint)
                 else:
                     _check(checks, "fail", "Firma del SHA256SUMS INVÁLIDA",
                            "no flashees esta imagen")
@@ -373,9 +434,15 @@ def verify_image(image_path, expected_sha256=None, sums_path=None,
         result["verdict"] = "ok-signed"
     else:
         result["verdict"] = "ok-unsigned"
-        _check(checks, "warn", "Sin firma verificada",
-               "coincide con lo esperado, pero un SHA256SUMS sin "
-               "firmar del mismo sitio no prueba autenticidad")
+        if result["signature_valid"]:
+            _check(checks, "warn", "Firma sin huella confirmada",
+                   "la firma verifica con la clave adjunta, pero esa "
+                   "clave no se comparó con la huella publicada por "
+                   "un canal independiente")
+        else:
+            _check(checks, "warn", "Sin firma verificada",
+                   "coincide con lo esperado, pero un SHA256SUMS sin "
+                   "firmar del mismo sitio no prueba autenticidad")
     return result
 
 
@@ -384,5 +451,6 @@ VERDICT_TEXT = {
     "incomplete": "⚠ Incompleto: falta hash o SHA256SUMS de referencia.",
     "ok-unsigned": "✓ Coincide con lo esperado (sin firma: obtén el "
                    "hash por un canal independiente).",
-    "ok-signed": "✓ Coincide y la firma del SHA256SUMS es válida.",
+    "ok-signed": "✓ Coincide, firma válida y huella de la clave "
+                 "confirmada.",
 }

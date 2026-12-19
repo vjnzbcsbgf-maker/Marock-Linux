@@ -29,7 +29,7 @@ def make_manifest(**over):
         "tails_base": "7.19.1",
         "released_utc": "2026-12-17T00:00:00Z",
         "expires_utc": "2027-06-17T00:00:00Z",
-        "key_id": "marock-release-test",
+        "key_id": "marock-release-2026",
         "artifacts": [{
             "name": "marock-linux-0.3.1-experimental-installer-amd64.img",
             "kind": "installer-img",
@@ -54,6 +54,9 @@ class KeyFixture(unittest.TestCase):
         subprocess.run(["openssl", "pkey", "-in", cls.priv, "-pubout",
                         "-out", cls.pub], check=True,
                        capture_output=True)
+        cls.key_id_file = os.path.join(cls.td.name, "release-key.id")
+        with open(cls.key_id_file, "w", encoding="utf-8") as fh:
+            fh.write("marock-release-2026\n")
 
     @classmethod
     def tearDownClass(cls):
@@ -80,7 +83,8 @@ class KeyFixture(unittest.TestCase):
     def check(self, manifest, state_dir, **kw):
         return updates.check(
             fetch=lambda url: self.envelope(manifest),
-            pubkey_path=self.pub, state_dir=state_dir,
+            pubkey_path=self.pub, key_id_path=self.key_id_file,
+            state_dir=state_dir,
             persistence_dir=os.path.join(state_dir, "nope"),
             now=datetime(2026, 12, 17, tzinfo=timezone.utc), **kw)
 
@@ -132,7 +136,8 @@ class TestCheck(KeyFixture):
             env["manifest"]["version"] = "9.9.9"
             r = updates.check(
                 fetch=lambda url: json.dumps(env).encode(),
-                pubkey_path=self.pub, state_dir=sd,
+                pubkey_path=self.pub, key_id_path=self.key_id_file,
+                state_dir=sd,
                 persistence_dir=os.path.join(sd, "nope"),
                 now=datetime(2026, 12, 17, tzinfo=timezone.utc))
             self.assertFalse(r["ok"])
@@ -148,7 +153,8 @@ class TestCheck(KeyFixture):
     def test_expired_manifest_rejected(self):
         with tempfile.TemporaryDirectory() as sd:
             r = self.check(
-                make_manifest(expires_utc="2026-12-16T00:00:00Z"), sd)
+                make_manifest(released_utc="2026-06-16T00:00:00Z",
+                              expires_utc="2026-12-16T00:00:00Z"), sd)
             self.assertFalse(r["ok"])
             self.assertIn("expired", r["error"])
 
@@ -185,6 +191,7 @@ class TestMisc(unittest.TestCase):
     def test_status_no_key(self):
         with tempfile.TemporaryDirectory() as sd:
             r = updates.status(pubkey_path="/nonexistent/k.pub",
+                               key_id_path="/nonexistent/k.id",
                                state_dir=sd,
                                persistence_dir=os.path.join(sd, "nope"))
             self.assertFalse(r["release_key_pinned"])
@@ -287,7 +294,9 @@ class TestDaemonWiring(unittest.TestCase):
                 self.assertFalse(resp["ok"])
                 self.assertIn("SHA-256 verification failed",
                               resp["error"])
-                self.assertIn(digest, resp["error"])
+                # No hash oracle: the computed digest must not leak
+                # to a caller guessing expected hashes.
+                self.assertNotIn(digest, resp["error"])
             finally:
                 self.agentd.ARTIFACT_PREFIXES = old
 

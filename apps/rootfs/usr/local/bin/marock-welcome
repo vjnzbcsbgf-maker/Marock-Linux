@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Marock Linux contributors
 """Marock Welcome — bienvenida de primera sesión + checklist de seguridad.
@@ -66,38 +66,29 @@ FETCH_ACTIONS = {
 }
 
 
-class AgentError(Exception):
-    pass
+# Cliente del daemon compartido (marock.confirm): una sola
+# implementación del protocolo y del reto de presencia. Si el
+# daemon exige confirmación, agent_call pide el código a la persona
+# (prompt registrado al crear la ventana) y reintenta una vez desde
+# este mismo proceso; sin código tecleado no se ejecuta la acción.
+for _p in ("/usr/local/lib",
+           os.path.join(os.getcwd(), "apps", "rootfs", "usr",
+                        "local", "lib"),
+           os.path.join(os.path.dirname(os.path.abspath(
+                        globals().get("__file__",
+                                      "/usr/local/bin/marock"))),
+                        "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "marock")) and _p not in sys.path:
+        sys.path.insert(0, os.path.normpath(_p))
+from marock import confirm as _confirm  # noqa: E402
+
+AgentError = _confirm.AgentError
 
 
 def agent_call(action, params=None, timeout=30):
-    req = json.dumps({"action": action, "params": params or {}}) + "\n"
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect(SOCKET_PATH)
-            sock.sendall(req.encode("utf-8"))
-            buf = b""
-            while not buf.endswith(b"\n"):
-                chunk = sock.recv(262144)
-                if not chunk:
-                    break
-                buf += chunk
-    except (FileNotFoundError, ConnectionRefusedError):
-        raise AgentError(
-            "El agente de Marock no está corriendo (no existe %s)."
-            % SOCKET_PATH)
-    except (socket.timeout, OSError) as exc:
-        raise AgentError("No se pudo contactar al agente: %s" % exc)
-    try:
-        resp = json.loads(buf.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise AgentError("Respuesta inválida del agente: %s" % exc)
-    if not isinstance(resp, dict) or not resp.get("ok"):
-        error = resp.get("error") if isinstance(resp, dict) else None
-        raise AgentError(error or "El agente rechazó la acción.")
-    data = resp.get("data")
-    return data if isinstance(data, dict) else {}
+    """Send one JSON-line request to marock-agentd; return data dict."""
+    return _confirm.agent_call(action, params, timeout=timeout,
+                               socket_path=SOCKET_PATH)
 
 
 # ----------------------------------------------------------------------
@@ -452,6 +443,8 @@ def run_gui(autostart=False):
            "muted": COLOR_MUTED}).encode("utf-8"))
 
     win = Gtk.Window(title="Marock Welcome")
+    _confirm.set_confirmation_prompt(
+        _confirm.gtk_confirmation_prompt(win))
     win.set_default_size(640, 720)
     win.set_position(Gtk.WindowPosition.CENTER)
     Gtk.StyleContext.add_provider_for_screen(

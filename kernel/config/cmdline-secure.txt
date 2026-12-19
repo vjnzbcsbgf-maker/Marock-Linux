@@ -1,0 +1,3 @@
+lockdown=integrity iommu=force iommu.strict=1 init_on_free=1 init_on_alloc=1 slab_nomerge pti=on vsyscall=none debugfs=off mitigations=auto page_alloc.shuffle=1 randomize_kstack_offset=on spec_store_bypass_disable=on mds=full,nosmt oops=panic panic=0
+# module.sig_enforce=1 solo Fase B con módulos firmados Marock probados;
+# en Fase A lockdown=integrity ya bloquea módulos sin firma Debian.

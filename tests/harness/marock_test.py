@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -33,7 +34,15 @@ from pathlib import Path
 REPO_DEFAULT = Path(__file__).resolve().parents[2]
 SHELL_SUFFIXES = {".sh", ".bash"}
 SHELL_SHEBANG = re.compile(r"^#!.*\b(?:ba|da|z|k)?sh\b")
-SKIP_DIRS = {".git", "__pycache__", "node_modules"}
+# Never shellcheck/execute caches, scratch or build output: a script
+# under .cache or build/out is not source, and dry-running it would
+# execute unreviewed generated code on the host.
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".cache",
+             ".scratch", ".tmp"}
+SKIP_REL_PREFIXES = (("build", "out"),)
+# Fixtures/samples may contain deliberately broken or hostile scripts;
+# they are data for other tests, never host dry-run candidates.
+DRY_RUN_SKIP_DIRS = {"fixtures", "samples"}
 OVMF_CODE_CANDIDATES = [
     "/usr/share/OVMF/OVMF_CODE_4M.fd",
     "/usr/share/OVMF/OVMF_CODE.fd",
@@ -55,7 +64,11 @@ def result(name: str, status: str, detail: str = "", **extra) -> dict:
 def discover_shell_scripts(repo: Path) -> list[Path]:
     found: list[Path] = []
     for path in sorted(repo.rglob("*")):
-        if any(part in SKIP_DIRS for part in path.relative_to(repo).parts):
+        rel_parts = path.relative_to(repo).parts
+        if any(part in SKIP_DIRS for part in rel_parts):
+            continue
+        if any(rel_parts[:len(prefix)] == prefix
+               for prefix in SKIP_REL_PREFIXES):
             continue
         if not path.is_file() or path.is_symlink():
             continue
@@ -74,18 +87,23 @@ def discover_shell_scripts(repo: Path) -> list[Path]:
 
 # ---------------------------------------------------------------- shellcheck
 def run_shellcheck(repo: Path, severity: str = "warning") -> dict:
-    if shutil.which("shellcheck") is None:
-        return result("shellcheck", "error", "shellcheck not found in PATH")
     scripts = discover_shell_scripts(repo)
     if not scripts:
         return result("shellcheck", "skip", "no shell scripts found in repo",
                       scripts=[])
+    if shutil.which("shellcheck") is None:
+        return result("shellcheck", "error", "shellcheck not found in PATH")
     rel = [str(p.relative_to(repo)) for p in scripts]
-    proc = subprocess.run(
-        ["shellcheck", "--format=json", f"--severity={severity}", "--",
-         *[str(p) for p in scripts]],
-        capture_output=True, text=True, timeout=300,
-    )
+    try:
+        proc = subprocess.run(
+            ["shellcheck", "--format=json", f"--severity={severity}", "--",
+             *[str(p) for p in scripts]],
+            capture_output=True, text=True, timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        return result("shellcheck", "error",
+                      "shellcheck timed out after 300s",
+                      scripts=rel, findings=[])
     try:
         findings = json.loads(proc.stdout or "[]")
     except json.JSONDecodeError:
@@ -116,10 +134,68 @@ def load_dry_run_manifest(repo: Path) -> dict:
     path = repo / "tests" / "harness" / "dry-run-manifest.json"
     if not path.is_file():
         return {}
+    # Fail closed: a malformed manifest must NOT degrade to "run every
+    # --dry-run script with default argv" — the manifest is exactly
+    # where owners record skips for destructive/guest-only scripts.
     try:
-        return json.loads(path.read_text()).get("scripts", {})
-    except (json.JSONDecodeError, AttributeError):
-        return {}
+        data = json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"dry-run manifest unreadable: {exc}") from exc
+    scripts = data.get("scripts", {}) if isinstance(data, dict) else None
+    if not isinstance(scripts, dict):
+        raise ValueError("dry-run manifest: 'scripts' must be an object")
+    for rel, entry in scripts.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"dry-run manifest entry {rel!r} not an object")
+        unknown = set(entry) - {"argv", "skip"}
+        if unknown:
+            # A typo'd key (e.g. "arg") must not silently degrade to
+            # running the script with guessed/default argv.
+            raise ValueError(
+                f"dry-run manifest entry {rel!r}: unknown keys "
+                f"{sorted(unknown)}")
+        if "argv" in entry and "skip" in entry:
+            raise ValueError(
+                f"dry-run manifest entry {rel!r}: argv and skip are "
+                "mutually exclusive")
+        argv = entry.get("argv")
+        if argv is not None and not (
+                isinstance(argv, list) and argv
+                and all(isinstance(a, str) and a for a in argv)):
+            # Empty argv would execute the script bare -- exactly the
+            # destructive-capable invocation the manifest exists to
+            # prevent.
+            raise ValueError(
+                f"dry-run manifest entry {rel!r}: argv must be a "
+                "non-empty [str, ...]")
+        if "skip" in entry and not (isinstance(entry["skip"], str)
+                                    and entry["skip"]):
+            raise ValueError(
+                f"dry-run manifest entry {rel!r}: skip must be a "
+                "non-empty string")
+    return scripts
+
+
+def _run_kill_group(argv, **kw):
+    """subprocess.run that kills the whole process group on timeout:
+    killing only bash leaves backgrounded children running (and
+    writing) after the harness has reported TIMEOUT."""
+    timeout = kw.pop("timeout")
+    if kw.pop("capture_output", False):
+        kw.setdefault("stdout", subprocess.PIPE)
+        kw.setdefault("stderr", subprocess.PIPE)
+    proc = subprocess.Popen(argv, start_new_session=True, **kw)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        out, err = proc.communicate()
+        raise subprocess.TimeoutExpired(argv, timeout, output=out,
+                                        stderr=err)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 def run_dry_runs(repo: Path, timeout: int = 30) -> dict:
@@ -131,11 +207,23 @@ def run_dry_runs(repo: Path, timeout: int = 30) -> dict:
     proves it exits 0 when asked. Scripts without the flag and without a
     manifest entry are skipped, never executed.
     """
-    manifest = load_dry_run_manifest(repo)
+    if timeout <= 0:
+        return result("dry-run", "error",
+                      f"timeout must be > 0, got {timeout}",
+                      runs=[], skipped=[])
+    try:
+        manifest = load_dry_run_manifest(repo)
+    except ValueError as exc:
+        return result("dry-run", "error", str(exc), runs=[], skipped=[])
     scripts = discover_shell_scripts(repo)
     eligible, skipped, runs = [], [], []
     for p in scripts:
         rel = str(p.relative_to(repo))
+        if any(part in DRY_RUN_SKIP_DIRS
+               for part in p.relative_to(repo).parts[:-1]):
+            skipped.append({"script": rel,
+                            "reason": "fixture/sample: never executed"})
+            continue
         entry = manifest.get(rel, {})
         if entry.get("skip"):
             skipped.append({"script": rel, "reason": entry["skip"]})
@@ -163,7 +251,7 @@ def run_dry_runs(repo: Path, timeout: int = 30) -> dict:
                     for a in argv]
             started = time.monotonic()
             try:
-                proc = subprocess.run(
+                proc = _run_kill_group(
                     ["bash", str(p), *argv], cwd=tmp, env=env,
                     stdin=subprocess.DEVNULL, capture_output=True,
                     text=True, timeout=timeout)
@@ -198,7 +286,9 @@ def find_ovmf() -> tuple[Path | None, Path | None]:
     # VARS template must pair with the CODE size family when possible.
     vars_ = next((Path(p) for p in OVMF_VARS_CANDIDATES if Path(p).exists()),
                  None)
-    if code and "4M" in code.name and vars_ and "4M" not in vars_.name:
+    if code and vars_ and (("4M" in code.name) != ("4M" in vars_.name)):
+        # CODE/VARS size families must pair; a mismatched VARS template
+        # can make OVMF fail to boot or silently lose variables.
         vars_ = None
     return code, vars_
 
@@ -221,8 +311,14 @@ def analyse_ppm(path: Path) -> dict:
     idx += 1  # single whitespace after maxval
     if tokens[0] != "P6":
         raise ValueError(f"not a P6 PPM: {tokens[0]!r}")
-    width, height = int(tokens[1]), int(tokens[2])
+    width, height, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
+    if width <= 0 or height <= 0:
+        raise ValueError(f"bad PPM dimensions {width}x{height}")
+    if maxval != 255:
+        raise ValueError(f"unsupported PPM maxval {maxval} (want 255)")
     pixels = data[idx:idx + width * height * 3]
+    if len(pixels) < width * height * 3:
+        raise ValueError("truncated PPM pixel data")
     colours, nonblack = set(), 0
     step = 3 * 7  # sample every 7th pixel: plenty for a blank-screen check
     sampled = 0
@@ -260,6 +356,19 @@ def run_qemu_boot(iso: Path, timeout: int = 120, memory_mb: int = 2048,
     Without --expect/--require-display, PASS means only "firmware kept
     running the guest for the full window" — weak evidence, stated as such.
     """
+    # A non-positive timeout would "pass" instantly (guest still
+    # running at a deadline already past) without booting anything.
+    if timeout <= 0 or memory_mb <= 0:
+        return result("qemu-boot", "error",
+                      f"timeout/memory must be > 0, got "
+                      f"timeout={timeout} memory={memory_mb}")
+    for label, pattern in (("--expect", expect), ("--fail-on", fail_on)):
+        if pattern:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                return result("qemu-boot", "error",
+                              f"invalid {label} regex: {exc}")
     if shutil.which("qemu-system-x86_64") is None:
         return result("qemu-boot", "error", "qemu-system-x86_64 not in PATH")
     if not iso.is_file():
@@ -300,7 +409,12 @@ def run_qemu_boot(iso: Path, timeout: int = 120, memory_mb: int = 2048,
             "-nic", "none", "-no-reboot"]
 
     started = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+    # QEMU output to a file, not a pipe nobody drains during the boot
+    # window: >64 KiB of firmware/QEMU chatter would block QEMU on a
+    # full pipe and stall the guest.
+    qemu_log = workdir / "qemu.log"
+    qemu_fh = qemu_log.open("w+", encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(cmd, stdout=qemu_fh,
                             stderr=subprocess.STDOUT, text=True)
     screenshot_info, shot_error = None, None
     shot_at = max(1.0, timeout - 3.0)
@@ -333,25 +447,30 @@ def run_qemu_boot(iso: Path, timeout: int = 120, memory_mb: int = 2048,
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-    qemu_output = proc.stdout.read() if proc.stdout else ""
-    if proc.stdout:
-        proc.stdout.close()
+    qemu_fh.seek(0)
+    qemu_output = qemu_fh.read()
+    qemu_fh.close()
     serial_text = serial_log.read_text(errors="replace") \
         if serial_log.exists() else ""
     combined = serial_text + "\n" + qemu_output
     ran_seconds = round(time.monotonic() - started, 2)
 
     reasons, failures = [], []
+    expect_matched = bool(expect and re.search(expect, combined))
     if early_exit is not None:
-        if early_exit == 0:
-            reasons.append("guest exited cleanly before timeout "
-                           "(shutdown/reboot trap)")
+        if early_exit == 0 and expect_matched:
+            reasons.append("guest exited cleanly after --expect matched")
+        elif early_exit == 0:
+            failures.append(
+                "guest powered off before timeout without --expect "
+                "marker (clean shutdown and fail-closed poweroff are "
+                "indistinguishable; not a boot pass)")
         else:
             failures.append(f"QEMU exited early with code {early_exit}")
     else:
         reasons.append(f"guest still running at {timeout}s timeout")
     if expect:
-        if re.search(expect, combined):
+        if expect_matched:
             reasons.append(f"--expect /{expect}/ matched")
         else:
             failures.append(f"--expect /{expect}/ NOT found in output")
@@ -366,7 +485,7 @@ def run_qemu_boot(iso: Path, timeout: int = 120, memory_mb: int = 2048,
     elif screenshot_info:
         reasons.append(f"framebuffer captured: {screenshot_info}")
 
-    return result(
+    out = result(
         "qemu-boot", "fail" if failures else "pass",
         "; ".join(failures or reasons),
         iso=str(iso), iso_bytes=iso.stat().st_size, accel=accel,
@@ -378,6 +497,9 @@ def run_qemu_boot(iso: Path, timeout: int = 120, memory_mb: int = 2048,
         artifacts_dir=str(workdir) if keep_artifacts else None,
         command=cmd,
     )
+    if not keep_artifacts:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return out
 
 
 # ----------------------------------------------------------------------- CLI

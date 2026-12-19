@@ -31,12 +31,21 @@ environment error (missing tool or ISO).
   script honours dry-run internally. Scripts needing arguments are
   skipped *with the reason in the report* until their owner adds argv —
   the harness never guesses arguments for destructive-capable scripts.
+  Manifest entries are strict: unknown keys, empty `argv`, or `argv`
+  plus `skip` fail the whole dry-run closed (nothing executes) rather
+  than degrading to a bare/guessed invocation. A timeout kills the
+  script's whole process group. `qemu-boot` rejects non-positive
+  `--timeout`/`--memory` and invalid `--expect`/`--fail-on` regexes
+  before booting (a past deadline must never read as a boot pass).
 - **qemu-boot** — boots the ISO as a CD-ROM under OVMF (UEFI pflash,
   writable VARS copy), `-nic none` (no network, ever), TCG when `/dev/kvm`
   is absent, KVM when available. Captures serial output and a framebuffer
   screenshot (QEMU monitor `screendump`, analysed for blankness) shortly
   before the timeout, then quits the guest cleanly via the monitor.
-  PASS requires: no early QEMU error exit, `--expect` regex present and
+  PASS requires: guest still running at timeout (an early clean
+  poweroff without a matched `--expect` marker FAILS: clean shutdown
+  and fail-closed Secure poweroff are indistinguishable), `--expect`
+  regex present and
   `--fail-on` regex absent in serial+QEMU output (when given), and a
   non-blank framebuffer (only with `--require-display`). Without
   `--expect`/`--require-display`, PASS means only "the guest kept running
@@ -65,7 +74,10 @@ harness plumbing, **not** that any Marock ISO boots.
   and inspect the kept screenshot, or add a serial console entry to the
   boot menu for `--expect` markers.
 - Dry-run execution trusts scripts to honour `--dry-run`. Review new
-  scripts before adding them to the manifest.
+  scripts before adding them to the manifest. A malformed
+  `dry-run-manifest.json` fails closed (nothing runs), and scripts
+  under `.cache/`, `build/out/`, `fixtures/` or `samples/` are never
+  dry-run candidates.
 - Encrypted-volume, persistence and network-policy behaviour are not
   covered here; they belong to the owning agents' tests under `tests/`
   (boot-integrity, tor-leaks, red-team, hardware) and should be wired

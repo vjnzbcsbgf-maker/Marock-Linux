@@ -12,6 +12,7 @@ Owner: Agent 06 (Bootloader Engineer). Binding context: `docs/BASELINE.md`.
 | `check-grub-cfg.sh` | Structural validation; full parse if `grub-script-check` exists |
 | `esp-manifest.sh` | Offline ESP integrity manifest (generate/verify, fail-closed on modified/missing/extra files) |
 | `test-esp-manifest.sh` | Tamper-detection tests for `esp-manifest.sh` |
+| `test-grub-cfg.sh` | Generator/checker regression tests (decimal timeout, zero-UUID refusal, commented entries, ranges/duplicates) |
 
 ```sh
 ./generate-grub-cfg.sh --dry-run                                   # ISO profile, preview
@@ -24,7 +25,7 @@ Owner: Agent 06 (Bootloader Engineer). Binding context: `docs/BASELINE.md`.
 ## Menu and trust boundaries
 
 1. **Marock Secure Mode** (installed USB only) — chainloads the signed UKI
-   `/EFI/marock/marock.efi`. Kernel, initramfs and embedded command line are
+   `/EFI/marock/marock-secure.efi` (the name `make-stage0.sh` installs; a mismatch here made Secure fail closed on every boot). Kernel, initramfs and embedded command line are
    one signed PE binary, so under Secure Boot (shim → GRUB → UKI, Marock MOK
    enrolled) all three are authenticated. The initramfs then prompts for the
    passphrase, unlocks the LUKS2 system partition (Argon2id), verifies the
@@ -100,6 +101,9 @@ procedure: `docs/product/evil-maid.md`.
 
 ## Known limitations
 
+- `esp-manifest.sh` fails closed on an empty ESP, an empty/truncated
+  manifest, and non-regular entries (fifo/socket/device): a wiped ESP
+  must never verify as "ok (0 files)".
 - No `grub-script-check` in this workspace VM: syntax was validated
   structurally (see `check-grub-cfg.sh`), not with a full GRUB parse. Run
   `grub-script-check grub.cfg` on a Debian host and boot-test in QEMU/OVMF

@@ -23,6 +23,8 @@
 #   MAROCK_LOWER_MOUNT    where the verified squashfs is mounted ro
 # Optional: MAROCK_VERITY_FULL_VERIFY=1, MAROCK_PUBKEY_SHA256,
 #           MAROCK_STATE_DIR, MAROCK_LIB (path to marock-common.sh).
+# Manifest v2 is always required here: there is no environment switch
+# to downgrade to a v1 manifest (unsigned verity parameters).
 #
 # Fail-closed: any failure powers off via marock_fail (production
 # default). There is deliberately no flag to skip verification; a Secure
@@ -32,8 +34,26 @@ umask 077
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
+# Unknown kernel-cmdline parameters become environment variables for
+# init and are inherited by initramfs scripts. The contract above is
+# environment set by the integrator script, never cmdline: refuse to
+# run at all if any MAROCK_* token is on the cmdline, before trusting
+# MAROCK_LIB / MAROCK_CMD_* / MAROCK_FAIL_ACTION / MAROCK_PUBKEY_PATH
+# from the environment. (The shipped cmdline uses lowercase marock.*.)
+# shellcheck disable=SC2013 # deliberate word splitting of cmdline tokens
+for _tok in $(cat /proc/cmdline 2>/dev/null); do
+    case $_tok in
+        MAROCK_*=*)
+            printf 'marock: MAROCK_* on kernel cmdline refused (environment injection)\n' >&2
+            sleep 5 2>/dev/null || true
+            poweroff -f 2>/dev/null || true
+            exit 2
+            ;;
+    esac
+done
+
 MAROCK_LIB=${MAROCK_LIB:-/lib/marock/marock-common.sh}
-if [ ! -f "$MAROCK_LIB" ]; then
+if [ ! -f "$MAROCK_LIB" ] || [ -L "$MAROCK_LIB" ]; then
     printf 'marock: verity gate library missing: %s\n' "$MAROCK_LIB" >&2
     sleep 5 2>/dev/null || true
     poweroff -f 2>/dev/null || true
@@ -49,18 +69,18 @@ MAROCK_CMD_LOSETUP=${MAROCK_CMD_LOSETUP:-losetup}
 MAROCK_CMD_MOUNT=${MAROCK_CMD_MOUNT:-mount}
 MAROCK_CMD_UMOUNT=${MAROCK_CMD_UMOUNT:-umount}
 MAROCK_CMD_SHA256SUM=${MAROCK_CMD_SHA256SUM:-sha256sum}
-MAROCK_REQUIRE_MANIFEST_V2=${MAROCK_REQUIRE_MANIFEST_V2:-1}
 export MAROCK_CMD_CRYPTSETUP MAROCK_CMD_VERITYSETUP MAROCK_CMD_OPENSSL \
     MAROCK_CMD_LOSETUP MAROCK_CMD_MOUNT MAROCK_CMD_UMOUNT \
     MAROCK_CMD_SHA256SUM
 
 # Capture gate environment before sourcing: the library assigns its own
 # defaults to these names, which must not silently drop the integrator's
-# anti-rollback floor or key pin.
+# anti-rollback floor or key pin. Their values are validated inside
+# marock_verify_manifest (bounded canonical decimals / 0|1), so a
+# malformed floor fails closed instead of being skipped.
 _gate_min_security_version=${MAROCK_MIN_SECURITY_VERSION:-1}
 _gate_full_verify=${MAROCK_VERITY_FULL_VERIFY:-0}
 _gate_pubkey_sha256=${MAROCK_PUBKEY_SHA256:-}
-_gate_require_v2=$MAROCK_REQUIRE_MANIFEST_V2
 
 # shellcheck source=/dev/null
 . "$MAROCK_LIB"
@@ -68,7 +88,9 @@ _gate_require_v2=$MAROCK_REQUIRE_MANIFEST_V2
 MAROCK_MIN_SECURITY_VERSION=$_gate_min_security_version
 MAROCK_VERITY_FULL_VERIFY=$_gate_full_verify
 MAROCK_PUBKEY_SHA256=$_gate_pubkey_sha256
-MAROCK_REQUIRE_MANIFEST_V2=$_gate_require_v2
+# Forced, not inherited: no downgrade to v1 manifests through the gate.
+# shellcheck disable=SC2034 # consumed by marock_verify_manifest (sourced lib)
+MAROCK_REQUIRE_MANIFEST_V2=1
 
 marock_log "Marock Secure: verifying signed manifest + dm-verity root"
 marock_verify_manifest || exit $?

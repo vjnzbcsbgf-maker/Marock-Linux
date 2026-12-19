@@ -54,8 +54,22 @@ command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found"
 # format cannot represent them unambiguously; FAT names never need them).
 list_manifest() {
 	local root="$1" f rel
+	local -A seen_lower=()
 	if find "$root" -type l -print -quit | grep -q .; then
 		die "symlink found under $root; not a faithful ESP tree, refusing"
+	fi
+	# Anything that is neither a regular file nor a directory (fifo,
+	# socket, device) cannot exist on a FAT ESP; ignoring it would let
+	# an extracted tree verify while carrying entries the manifest
+	# never saw.
+	if find "$root" ! -type f ! -type d -print -quit | grep -q .; then
+		die "non-regular entry found under $root; not a faithful ESP tree, refusing"
+	fi
+	# An empty tree must never verify: a wiped ESP plus a truncated
+	# (empty) manifest would otherwise report "ok (0 files)" exactly
+	# when the user is deciding whether to type the boot passphrase.
+	if ! find "$root" -type f -print -quit | grep -q .; then
+		die "no regular files under $root; refusing to generate/verify an empty ESP manifest"
 	fi
 	(
 		cd -- "$root"
@@ -65,6 +79,13 @@ list_manifest() {
 			case "$rel" in
 				*$'\n'*|*\\*) die "unrepresentable filename: $rel" ;;
 			esac
+			# FAT is case-insensitive: A.txt and a.txt cannot both exist
+			# on the ESP, so a tree carrying both is not a faithful ESP
+			# copy and copying it would silently collapse one file.
+			if [[ -n "${seen_lower[${rel,,}]:-}" ]]; then
+				die "case-insensitive duplicate path (impossible on FAT ESP): $rel"
+			fi
+			seen_lower["${rel,,}"]=1
 			printf '%s  %s\n' "$(sha256sum -- "$f" | cut -d' ' -f1)" "$rel"
 		done
 	)
@@ -107,18 +128,26 @@ case "$cmd" in
 		[[ -d "$esp" ]] || die "not a directory: $esp"
 		[[ -f "$manifest" ]] || die "manifest not found: $manifest"
 		esp_abs="$(cd -- "$esp" && pwd -P)"
-		man_abs="$(abs_path "$manifest")"
+		# Resolve a symlinked manifest to its real target: a link outside
+		# the ESP pointing at a file inside it is still self-stored.
+		man_abs="$(readlink -f -- "$manifest" 2>/dev/null || abs_path "$manifest")"
 		case "$man_abs" in
 			"$esp_abs"/*) die "manifest is inside the ESP tree; a self-stored manifest proves nothing, refusing" ;;
 		esac
-		# Validate manifest shape strictly before trusting any line:
+		# Validate manifest shape strictly before trusting any line
+		# (path may itself start with a space, hence ".", not "[^ ]"):
 		# "<64 hex>  <path>", no absolute paths, no ".." components,
 		# no duplicates, sorted order (generate output contract).
-		if ! LC_ALL=C sort -c -k2 "$man_abs" 2>/dev/null; then
+		if [[ ! -s "$man_abs" ]]; then
+			die "manifest is empty; refusing (a truncated manifest proves nothing)"
+		fi
+		# Sort by the path field exactly as generate emits it (paths may
+		# contain spaces, so sort -k2 field splitting is not equivalent).
+		if ! awk '{ print substr($0,67) }' "$man_abs" | LC_ALL=C sort -c >/dev/null 2>&1; then
 			die "manifest is not sorted by path; not a generate output, refusing"
 		fi
 		awk '
-			!/^[0-9a-f]{64}  [^ ]/ { bad=1 }
+			!/^[0-9a-f]{64}  ./ { bad=1 }
 			{ path=substr($0,67)
 			  if (path ~ /^\// || path ~ /(^|\/)\.\.(\/|$)/) bad=1
 			  if (path in seen) bad=1

@@ -122,8 +122,9 @@ After formatting, the wizard appends the public KDF parameters of
 BOOT and SYSTEM (`luksDump` filtered to label/PBKDF/iterations/time/
 memory/threads/sector — no salts, no secrets) to
 `marock-wizard.log`, so a provisioning run carries evidence that the
-floors above are what actually landed on disk. Anyone can re-check
-any stick read-only:
+floors above are what actually landed on disk. PERSIST is not in
+that log; check it with the same read-only command. Anyone can
+re-check any stick read-only:
 
 ```sh
 cryptsetup luksDump /dev/sdXN | grep -E 'Label:|PBKDF:|Iterations:|Time cost:|Memory:|Threads:|sector:'
@@ -143,9 +144,18 @@ cryptsetup luksDump /dev/sdXN | grep -E 'Label:|PBKDF:|Iterations:|Time cost:|Me
   wizard's ≥14-char / denylist / class-or-phrase gate is part of
   this contract, not decoration.
 - **AES-XTS is confidentiality only** (malleable, no integrity).
-  Integrity is dm-verity + signed manifest's job; until those are
-  enforced in the Secure path (known NO-GO gate), a tampered
-  ciphertext is not authenticated by LUKS. `--integrity`
+  Integrity is dm-verity + signed manifest's job, now enforced
+  fail-closed in the Secure path in code (see `grietas.md` G-02):
+  the wizard builds the verity tree and signs manifest v2 with a
+  **per-install** Ed25519 key kept only inside encrypted BOOT, and
+  `marock-secure-unlock` verifies signature + full tree before
+  exposing the squashfs. That authenticates SYSTEM against someone
+  who writes it without unlocking BOOT; it does **not** prove
+  official Marock origin — whoever holds the boot passphrase can
+  extract the key and re-sign, and no offline release key exists
+  yet (G-03). Anti-rollback with an authenticated floor is still
+  pending, and physical Lenovo evidence is still missing, so this
+  is not a "stable" or externally-audited claim. `--integrity`
   (dm-integrity) was rejected for BOOT (GRUB cannot open it) and
   not adopted for SYSTEM (initramfs module + space overhead;
   verity is the designed layer).
@@ -153,6 +163,36 @@ cryptsetup luksDump /dev/sdXN | grep -E 'Label:|PBKDF:|Iterations:|Time cost:|Me
   re-provisioned or re-keyed slot by slot (`luksChangeKey` with the
   new floors; GUI rotation preserves each slot's existing KDF by
   design, so it does not silently upgrade — or downgrade — them).
+- **Remanence on a reused stick (G-32).** `luksFormat` alone does
+  not encrypt unwritten sectors, so the wizard now overwrites each
+  whole BOOT/SYSTEM/PERSIST partition with zeros before formatting
+  (identity-checked, `fsync` + cache flush, direct readback of
+  start/middle/end, post-check that no LUKS/fs signature remains;
+  regression test with a pattern seeded in the interior of a
+  64 MiB partition passes locally). This is a **logical**
+  overwrite: flash wear-leveling can retain old cells no host
+  write reaches, so it is not a physical secure-erase guarantee
+  for a previously used stick — for sensitive prior data use a
+  new stick or the vendor's secure-erase, and do not market the
+  wipe as forensic erasure. Space **outside** those partitions
+  (unassigned space on a large stick, e.g. ~50 GiB on a 64 GiB
+  Kingston) is not touched and may retain recoverable old data;
+  the wizard summary says so before `CREATE`. QEMU pattern test
+  and real wipe timing on the Kingston/Lenovo are still pending.
+  Two paths do **not** get this wipe and must not inherit its
+  claim: persistence created later from the GUI
+  (`persistence.py:create()` appends in free space, then
+  `luksFormat` + `mkfs.ext4` only — prior plaintext in unwritten
+  sectors of that extent can survive raw; the standalone
+  `persistence/marock-persistence-provision.sh` does overwrite
+  whole-partition), and GUI persistence erase
+  (`cryptsetup erase`, header crypto-erase only — ciphertext
+  remains and a pre-erase header backup + passphrase resurrects
+  it). See `docs/encryption.md` remanence section.
+- **Header backups resurrect old passphrases.** A LUKS header
+  backup plus any passphrase valid when it was taken opens the
+  volume; take a fresh backup after every slot change and treat
+  old backups as live credentials (see `docs/encryption.md`).
 - **Retest required before release:** QEMU wizard e2e + physical
   Lenovo Secure boot with the new fixed parameters, recording GRUB
   prompt delay and initramfs SYSTEM unlock time. Parameters were

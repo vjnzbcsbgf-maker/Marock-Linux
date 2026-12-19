@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Marock Linux contributors
 # Marock Linux — verify the effective kernel config of a booted system
-# against kernel/config/marock-hardening.config. Read-only: changes nothing,
+# against BOTH fragments beside this script (marock-hardening.config and
+# marock-kernel.config). Read-only: changes nothing,
 # so no --dry-run is needed. Exit: 0 pass, 1 check failed, 2 usage error.
 set -euo pipefail
 
@@ -38,67 +39,80 @@ else
 fi
 
 failures=0
-check_y() {
-    local opt="$1"
-    if grep -qx "${opt}=y" "$tmp_config"; then
-        echo "PASS ${opt}=y"
-    elif grep -qE "^${opt}=" "$tmp_config"; then
-        echo "FAIL ${opt} is '$(grep -E "^${opt}=" "$tmp_config")', want =y"
-        failures=$((failures + 1))
-    else
-        echo "UNKNOWN ${opt} absent from config dump (dependency/rename?)"
-        failures=$((failures + 1))
-    fi
+# Derive the expected state from both fragments instead of a hand-copied
+# subset: the old hard-coded list covered only marock-hardening.config, so
+# a kernel missing e.g. CONFIG_SECURITY_LOCKDOWN_LSM or with CONFIG_TUN=y
+# (both pinned in marock-kernel.config) still reported PASS. A duplicated
+# option with conflicting values in the effective config is also a FAIL:
+# grep -qx used to pass on the "=y" line even when a later "# ... is not
+# set" line contradicted it.
+script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+declare -A want=() eff=() eff_conflict=()
+parse_into() { # parse_into FILE want|eff
+    local file="$1" dest="$2" line opt val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^(CONFIG_[A-Z0-9_]+)=(.+)$ ]]; then
+            opt="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+        elif [[ "$line" =~ ^#\ (CONFIG_[A-Z0-9_]+)\ is\ not\ set$ ]]; then
+            opt="${BASH_REMATCH[1]}"; val="n"
+        elif [[ "$line" == CONFIG_* || "$line" == '# CONFIG_'* ]]; then
+            echo "FAIL malformed config line in $file: $line"
+            failures=$((failures + 1)); continue
+        else
+            continue
+        fi
+        if [[ "$dest" == want ]]; then
+            if [[ -n "${want[$opt]+x}" && "${want[$opt]}" != "$val" ]]; then
+                echo "FAIL fragments disagree on $opt: ${want[$opt]} vs $val"
+                failures=$((failures + 1))
+            else
+                want["$opt"]="$val"
+            fi
+        else
+            if [[ -n "${eff[$opt]+x}" && "${eff[$opt]}" != "$val" ]]; then
+                eff_conflict["$opt"]=1
+            else
+                eff["$opt"]="$val"
+            fi
+        fi
+    done < "$file"
 }
-check_off() {
-    local opt="$1"
-    if grep -qx "# ${opt} is not set" "$tmp_config"; then
-        echo "PASS ${opt} off"
-    elif grep -qE "^${opt}=" "$tmp_config"; then
-        echo "FAIL ${opt} is '$(grep -E "^${opt}=" "$tmp_config")', want off"
-        failures=$((failures + 1))
-    else
-        echo "UNKNOWN ${opt} absent from config dump (dependency/rename?)"
-        failures=$((failures + 1))
+for frag in marock-hardening.config marock-kernel.config; do
+    if [[ ! -r "$script_dir/$frag" ]]; then
+        echo "FAIL: fragment $script_dir/$frag unreadable; refusing partial check" >&2
+        exit 1
     fi
-}
-
-for opt in CONFIG_STACKPROTECTOR_STRONG CONFIG_FORTIFY_SOURCE \
-    CONFIG_HARDENED_USERCOPY CONFIG_INIT_STACK_ALL_ZERO \
-    CONFIG_INIT_ON_ALLOC_DEFAULT_ON CONFIG_INIT_ON_FREE_DEFAULT_ON \
-    CONFIG_SLAB_FREELIST_RANDOM CONFIG_SLAB_FREELIST_HARDENED \
-    CONFIG_SHUFFLE_PAGE_ALLOCATOR CONFIG_RANDOM_KMALLOC_CACHES \
-    CONFIG_LIST_HARDENED CONFIG_REFCOUNT_FULL \
-    CONFIG_BUG_ON_DATA_CORRUPTION CONFIG_SCHED_STACK_END_CHECK \
-    CONFIG_ZERO_CALL_USED_REGS CONFIG_RANDOM_KSTACK_OFFSET_DEFAULT \
-    CONFIG_STRICT_KERNEL_RWX CONFIG_STRICT_MODULE_RWX CONFIG_DEBUG_WX \
-    CONFIG_RANDOMIZE_BASE CONFIG_RANDOMIZE_MEMORY \
-    CONFIG_STRICT_DEVMEM CONFIG_IO_STRICT_DEVMEM \
-    CONFIG_PAGE_TABLE_ISOLATION CONFIG_RETPOLINE \
-    CONFIG_CALL_DEPTH_TRACKING CONFIG_X86_SMAP CONFIG_X86_UMIP \
-    CONFIG_LEGACY_VSYSCALL_NONE CONFIG_BPF_UNPRIV_DEFAULT_OFF \
-    CONFIG_BPF_JIT_ALWAYS_ON CONFIG_AMD_IOMMU CONFIG_INTEL_IOMMU \
-    CONFIG_IOMMU_DEFAULT_DMA_STRICT CONFIG_DM_CRYPT CONFIG_DM_VERITY \
-    CONFIG_CRYPTO_XTS CONFIG_CRYPTO_AES_NI_INTEL CONFIG_SQUASHFS \
-    CONFIG_SQUASHFS_ZSTD CONFIG_OVERLAY_FS CONFIG_TMPFS \
-    CONFIG_SECCOMP CONFIG_SECCOMP_FILTER CONFIG_SECURITY_APPARMOR \
-    CONFIG_SECURITY_YAMA CONFIG_SECURITY_LANDLOCK \
-    CONFIG_HW_RANDOM_AMD CONFIG_MICROCODE_AMD \
-    CONFIG_IKCONFIG CONFIG_IKCONFIG_PROC; do
-    check_y "$opt"
+    parse_into "$script_dir/$frag" want
 done
+parse_into "$tmp_config" eff
 
-for opt in CONFIG_SLAB_MERGE_DEFAULT CONFIG_KALLSYMS_ALL \
-    CONFIG_PROC_KCORE CONFIG_DEVKMEM CONFIG_X86_X32_ABI \
-    CONFIG_COMPAT_BRK CONFIG_KEXEC CONFIG_HIBERNATION \
-    CONFIG_LEGACY_PTYS CONFIG_ACPI_CUSTOM_METHOD; do
-    check_off "$opt"
-done
+while IFS= read -r opt; do
+    if [[ -n "${eff_conflict[$opt]+x}" ]]; then
+        echo "FAIL $opt duplicated with conflicting values in effective config"
+        failures=$((failures + 1))
+    elif [[ -z "${eff[$opt]+x}" ]]; then
+        echo "UNKNOWN $opt absent from config dump (dependency/rename?)"
+        failures=$((failures + 1))
+    elif [[ "${eff[$opt]}" != "${want[$opt]}" ]]; then
+        echo "FAIL $opt is '${eff[$opt]}', want '${want[$opt]}'"
+        failures=$((failures + 1))
+    elif [[ "${want[$opt]}" == n ]]; then
+        echo "PASS $opt off"
+    else
+        echo "PASS $opt=${want[$opt]}"
+    fi
+done < <(printf '%s\n' "${!want[@]}" | sort)
 
 # Runtime state (only meaningful on the booted Marock system; skipped when
 # checking a foreign config file with --config).
 if [[ -z "$config_path" ]]; then
-    if grep -qw 'mitigations=off' /proc/cmdline; then
+    # Token match: grep -w also matched e.g. "xmitigations=off" neighbours
+    # inconsistently and missed "mitigations=off,..." spellings.
+    mitigations_off=0
+    for tok in $(cat /proc/cmdline); do
+        case "$tok" in mitigations=off|mitigations=off,*) mitigations_off=1 ;; esac
+    done
+    if [[ "$mitigations_off" -eq 1 ]]; then
         echo "FAIL cmdline contains mitigations=off"
         failures=$((failures + 1))
     else

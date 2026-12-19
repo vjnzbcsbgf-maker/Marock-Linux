@@ -1,6 +1,6 @@
 # Tor integration — preservation contract (Agent 17)
 
-Base: Tails 7.19 (Tor client 0.4.9.18, Tor Browser 16.0.4, per
+Base: Tails 7.19.1 (Tor client 0.4.9.18, Tor Browser 16.0.4, per
 `docs/BASELINE.md`). Marock Linux does **not** re-implement, re-tune or
 "improve" Tor. Its anonymity value comes from being indistinguishable from,
 and exactly as leak-proof as, upstream Tails. Any Marock change that alters
@@ -18,16 +18,32 @@ all owned by upstream and frozen in Marock:
 | Network filter | `ferm` builds an iptables ruleset (`config/chroot_local-includes/etc/ferm/ferm.conf`): INPUT/OUTPUT policy DROP, allowlist only. Only the `debian-tor` user may open new outbound TCP to the Internet. Non-TCP (UDP/ICMP) to the Internet is dropped (Tor is TCP-only). | No edits. Anti-Chupón (Agent 16) may only *add* default-deny/accounting rules in its own table; it must never add an ACCEPT, REDIRECT or bypass. See §3. |
 | Stream isolation (Tor proposal 171) | Dedicated `SocksPort`s in `etc/tor/torrc`: 9050 system-wide (`IsolateDestAddr`+`IsolateDestPort`), 9062 Tails-specific apps (updates check, htpdate, security check, WhisperBack; same isolation), 9063 Upgrader (isolation off, deliberate), Tor Browser in its own netns/veth reaching 9050 with its own fine-grained isolation (per-site SOCKS auth). | Port numbers, isolation flags and per-app port assignment are frozen. A new Marock app must use 9050 (or get an upstream-style review for a new port); never share 9062/9063, never use Tor Browser's netns. |
 | Transparent proxy | `TransPort` 9040 + `AutomapHostsOnResolve` + virtual address space `127.192.0.0/10`: connections to mapped `.onion` addresses are REDIRECTed to 9040; only user `amnesia` may use it. Primarily for apps without SOCKS support (e.g. Flatpak). | Frozen. Do not widen to other users, do not REDIRECT general TCP to TransPort (that would silently torify apps that leak identifiers in payload, and break stream isolation). |
-| DNS | System resolver points at Tor's `DNSPort` on loopback (ferm allowlists UDP 53/5353 on 127.0.0.1); NetworkManager is configured not to manage `resolv.conf`. UDP to the Internet is blocked, so apps doing their own DNS fail closed. DNS to RFC1918/LAN resolvers is forbidden (it can reveal the LAN's public IP). | Frozen. No custom resolver, no DoH/DoT, no "fallback" DNS. Verify the exact DNSPort against the 7.19 `torrc` at build time — historical docs cite different values, so tests probe loopback listeners instead of hard-coding one port as truth. |
+| DNS | System resolver points at Tor's `DNSPort` on loopback (ferm allowlists UDP 53/5353 on 127.0.0.1); NetworkManager is configured not to manage `resolv.conf`. UDP to the Internet is blocked, so apps doing their own DNS fail closed. DNS to RFC1918/LAN resolvers is forbidden (it can reveal the LAN's public IP). | Frozen. No custom resolver, no DoH/DoT, no "fallback" DNS. Verify the exact DNSPort against the 7.19.1 `torrc` at build time — historical docs cite different values, so tests probe loopback listeners instead of hard-coding one port as truth. |
 | Control port | Tor control access is filtered (control-port filter, ferm allowlist per uid); apps do not get raw control access. | Frozen. No Marock tool may talk to the raw control port or read Tor's cookie; circuit display goes through upstream UI only. |
 | IPv6 | IPv6 egress is dropped/rejected in the filter (Tails does not yet connect to Tor over IPv6, upstream #20490); only loopback exceptions (e.g. accessibility daemon). | Frozen. Do not enable IPv6 "for compatibility": a dual-stack leak path is worse than no IPv6. |
 | Clearnet exceptions (narrow, upstream) | User `clearnet` / clearnet netns: Unsafe Browser (captive portals) and `tails-get-network-time`; full egress but **no loopback**, so it cannot reach Tor/SOCKS/control. LAN (RFC1918) traffic is allowed except DNS. | Frozen and never widened. No Marock feature may run in the clearnet netns or as `clearnet`. LAN openness is an upstream trade-off to document, not extend (no new LAN services). |
 | Time sync | htpdate over Tor (9062) + clearnet network-time bootstrap, because Tor needs roughly correct time. | Frozen. No NTP/NTS clearnet daemon (UDP, fingerprintable, bypass). |
 | Bridges / pluggable transports | User-configured in the Welcome Screen / Tor Connection assistant; clearnet DNS is saved only for Tor itself (e.g. meek) and Unsafe Browser. | Frozen defaults. Marock ships no default bridge, no bundled "anti-censorship" endpoint, no pre-seeded guard. |
 
+**Shipped divergences (0.3.0-experimental, read this before citing the
+contract above as current behaviour):** Marock does ship opt-in Tor
+controls the original contract forbade — a defaults-only torrc snippet
+(`99-marock.conf`, audited in `docs/product/anonimato-tor.md`), GUI
+pinning of exit/entry country or relay and random relay (top-300,
+uniform, `StrictNodes`), periodic NEWNYM rotation (off by default;
+only the «Ubicación cambiante» profile sets 3 min), and bridge mode
+selection. They run through root `marock-agentd`/`torctl.py` talking to
+the control port **127.0.0.1:9052** (Tails stock; not 9051), never baked
+into torrc, with warnings. They reduce the anonymity set when used and
+must never be sold as «more anonymous than Tails». Presence
+confirmation for pinning/bridges is G-04 in `docs/product/grietas.md`
+and is **reopened** (session-bus `BecomeMonitor` capture) until a
+real-bus test and Lenovo GNOME evidence exist. Secure/Lockdown
+firewall modes also diverge locally from stock LAN behaviour.
+
 Sources: Tails design pages "Network filter", "DNS", "Tor stream
 isolation" (tails.net/contribute/design) and upstream `ferm.conf`/`torrc`
-paths cited there. Exact 7.19 file contents must be re-verified against the
+paths cited there. Exact 7.19.1 file contents must be re-verified against the
 signed upstream source/ISO at build time (Agent 02); this document records
 the contract, not a substitute for that diff.
 
@@ -81,16 +97,19 @@ the contract, not a substitute for that diff.
   upstream citation, diff review by Agents 17+24, and a leak-test run.
   Default answer is no.
 
-Both boot profiles (Normal and Marock Secure) use the **identical** Tor
-stack; Secure Mode changes storage/boot integrity only. A "more private"
-network mode would split the anonymity set and is explicitly not offered.
+Both boot profiles use the same Tor binaries and stock torrc baseline;
+Secure/Lockdown additionally change the local firewall (LAN/DNS/IPv6
+denied), which is locally distinguishable from stock Tails even though
+remote Tor traffic is unchanged. Do not claim an identical network
+profile in Secure Mode.
 
 ## 4. Release gate (per build)
 
 1. Diff `torrc`, `ferm.conf`, `resolv.conf` handling, NetworkManager
    `dns.conf`, Tor Browser prefs and netns scripts against verified
-   upstream 7.19; expected diff: empty. Record hashes in the release
-   manifest (Agent 29).
+   upstream 7.19.1; expected diff: only the audited `99-marock.conf`
+   defaults snippet and documented Marock firewall tables. Any other
+   diff is a release blocker. Record hashes in the release manifest.
 2. Boot the image (QEMU, then hardware) and run
    `tests/tor-leaks/check-tor-enforcement.sh` (local, no egress) as user
    `amnesia`; all checks PASS, none SKIP unexplained.

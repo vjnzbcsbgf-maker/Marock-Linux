@@ -12,8 +12,152 @@ Etiquetas de evidencia: **[código]** verificado leyendo el árbol ·
 real · **[límite]** fuera de alcance declarado. Nada de esto autoriza
 claims de "stable", "auditado" ni "más anónimo que Tails": el NO-GO
 sigue vigente hasta cerrar P0 con evidencia.
-
 ---
+
+## Estado tras la pasada de 95 agentes (2026-12-18, sin push)
+
+Cerrado en código+tests (evidencia local/QEMU según cada punto; nada
+de esto es «stable» ni «10/10»):
+
+- **G-02 dm-verity impuesto en Secure**: el wizard genera árbol
+  dm-verity (sin superblock, salt aleatorio) + manifiesto v2 firmado
+  Ed25519 y `marock-secure-unlock` verifica firma+árbol completo
+  fail-closed (poweroff, sin fallback a Normal ni a MAROCKLIVE)
+  antes de exponer el squashfs verificado. La clave de firma es
+  **por instalación** y vive dentro del BOOT cifrado: autentica
+  SYSTEM contra quien lo escribe sin desbloquear BOOT, pero quien
+  tenga la contraseña de arranque puede extraerla y re-firmar, y no
+  prueba origen oficial. La clave offline de release de Mario sigue
+  siendo el gate. Anti-rollback real (suelo autenticado) pendiente.
+- **G-04 confirmación de presencia en agentd — REABIERTA por la
+  auditoría 300 (ver § siguiente)**: el código de un solo uso (90 s,
+  atado a acción+params+uid+pid) ya no basta como cierre si viaja por
+  el bus de sesión. La entrega por notificación con peer/owner
+  verificados **no** era un canal seguro (BecomeMonitor/eavesdrop del
+  mismo uid); el código actual ordena GUI Marock verificada → tty y
+  deja la notificación como aviso sin código, pero faltan test con
+  bus real, actualización de los tests que aún esperan el canal
+  viejo y evidencia en sesión GNOME real (Lenovo). No dar por cerrada.
+- **G-05 init-bottom fail-closed en Secure**: si la capa de apps/
+  blindaje no se instala completa, Secure apaga en bucle; Normal
+  arranca con marcador `ARMOR-DEGRADED` inconfundible.
+- **Backup**: cadena de symlinks cerrada (dir_fd+O_NOFOLLOW, preflight
+  completo), wiring daemon (6 acciones, RESTAURAR/PODAR + presencia)
+  y página GUI en Control Center; GNUPGHOME efímero para gpg root.
+- **Duress PIN mínimo 6** unificado daemon/GUI/módulo; **boot_slots**
+  en daemon y GUI (solo metadatos).
+- **MOK**: flujo guiado con evidencia (`mok.py`); `protected` es
+  siempre False hasta que exista cadena firmada por la MOK: enrolar
+  no autentica grub.cfg/cmdline/initrd/squashfs. Secure Boot activado
+  hoy autentica solo shim/GRUB/kernel de Tails. **G-01 sigue abierta.**
+- **Firma de releases**: ceremonia offline documentada y tooling
+  fail-closed con staging anti-TOCTOU (se valida y firma/verifica
+  exactamente los bytes en copia privada). **G-03 sigue abierta**:
+  no existe clave real; todo sigue sin firmar.
+- Guard init-top: entradas Setup/Secure de la ISO y `break=` fallan
+  cerradas (poweroff) en vez de arrancar Normal disfrazado.
+
+Sigue requiriendo hardware/clave/auditoría externa: prueba física
+Lenovo completa (wizard SETUP COMPLETE, Secure, Normal, BORRAR,
+negativos), enrolamiento MOK + cadena firmada, ceremonia de clave
+offline, auditoría externa y revisión legal. NO-GO stable/venta
+sigue vigente.
+
+## Corrección auditoría 300 (2026-12-18): tres hallazgos que reabren/añaden gates
+
+Verificado leyendo el árbol tras los arreglos en curso de esta misma
+pasada; donde el código ya cambió se dice, y donde falta evidencia
+también. Ninguno autoriza «stable», «10/10» ni venta como producto.
+
+### G-04 (reabierta, P0). El código de presencia viajaba en claro por el bus de sesión
+`_deliver_confirmation` enviaba el código en el body de
+`org.freedesktop.Notifications.Notify` sobre `/run/user/{uid}/bus` y
+un comentario afirmaba que otros clientes de la sesión no podían
+escucharlo. Falso: en el bus de sesión, `BecomeMonitor`/eavesdrop
+está permitido al propio uid (política por defecto de `session.conf`;
+`dbus-monitor --session` sin privilegios) y el rootfs no incluye
+policy que lo restrinja. Autenticar bus y destinatario
+(peer/owner) no detecta monitores. Ataque: un proceso uid 1000
+comprometido se hace monitor, pide p. ej. `camera_set` o
+`firewall_set normal`, captura el código y lo devuelve desde su
+propio pid dentro de los 90 s — la atadura uid+pid+params le
+favorece. Bypass completo sin presencia humana.
+**Estado:** el código en árbol ya no entrega el secreto por el bus
+(GUI Marock verificada primero, tty después, notificación solo como
+aviso sin código, con guarda de que el aviso no contenga el código).
+**Pendiente para cerrar:** (1) test con bus de sesión real que intente
+`BecomeMonitor` como uid 1000 y pruebe que el código no es
+capturable; (2) actualizar los tests que aún esperan el canal viejo
+— al 2026-12-18 `test_channel_order_and_gui_gate` **falla** porque
+espera `notification` con el código en el body, es decir, la suite
+todavía codifica el comportamiento inseguro; (3) evidencia en GNOME
+real en la Lenovo (tty de consola puede no ser visible desde la
+sesión gráfica: si ningún canal entrega, debe fallar cerrado, nunca
+volver a la notificación con código); (4) límite residual: un
+atacante que lance la GUI real obtiene ventana, no auto-confirmación,
+pero ptrace sobre su propio hijo GUI sigue siendo límite documentado.
+
+### G-31 (nueva, P0). Secure moría en el layout real: UUID FAT corto de MAROCKLIVE rechazado
+`block_installer_fallback` exigía `is_uuid` (8-4-4-4-12) sobre el
+UUID de MAROCKLIVE, pero MAROCKLIVE es FAT32
+(`mformat -F -v MAROCKLIVE -N 4d41524c`): blkid reporta el serial
+corto `4D41-524C`. Resultado: rechazo siempre → `die` tras la
+verificación completa → Secure nunca arrancaba en el layout real
+provisionado (ESP+MAROCKLIVE+BOOT+SYSTEM en la misma USB). El test
+enmascaraba el bug: su stub blkid devolvía un UUID largo
+(`11111111-2222-…`) que una FAT nunca produce.
+**Estado:** el código en árbol acepta el formato FAT `XXXX-XXXX`
+(`is_fat_uuid`, sin ensanchar `is_uuid` que guarda los UUID LUKS/ext)
+y lo escribe tal cual en `devices-already-tried-to-mount`, que es el
+valor que live-boot compara vía blkid; bloquea además **todas** las
+MAROCKLIVE presentes, no solo la primera.
+**Pendiente para cerrar:** el stub ya devuelve `4D41-524C` y exige
+éxito (suite instalador: 38 tests OK, 1 skipped, 2026-12-18); falta
+re-ejecutar QEMU y el arranque Secure físico en la Lenovo con el
+layout provisionado real. Sin eso es «arreglado en código+unit», no
+probado en hardware.
+
+### G-32 (nueva, P1). Remanencia en claro dentro de BOOT/SYSTEM/PERSIST en USB reutilizada
+El resumen del wizard prometía que el espacio de BOOT/SYSTEM/PERSIST
+«se sobrescribe», pero `wipe_partition_signatures` solo ponía a cero
+los primeros y últimos 16 MiB. `luksFormat` no cifra sectores no
+escritos: el interior conservaba plaintext anterior legible en crudo
+sin la clave — peor en PERSIST, que el wizard nunca abre ni formatea
+por dentro tras `luksFormat`. Distinto del espacio sin asignar fuera
+de las particiones: esto era **dentro** de las particiones cifradas y
+contradecía el texto mostrado antes de CREATE.
+**Estado:** el código en árbol sobrescribe la partición completa con
+ceros antes de `luksFormat` (con readback directo de
+inicio/medio/fin y post-check de firmas), el resumen avisa del coste
+en minutos en USB lenta y del límite honesto: sobrescritura lógica,
+el wear-leveling flash puede retener celdas viejas inalcanzables; no
+es garantía de borrado físico de una USB usada. Test de regresión
+con patrón sembrado en el interior de una partición de 64 MiB:
+**pasa** localmente (`test_wipe_overwrites_whole_partition_interior`).
+**Pendiente para cerrar:** test QEMU sembrando patrón en el hueco
+libre y verificando que no aparece en crudo tras provisionar (el
+test unitario de interior ya pasa; QEMU no), tiempo
+real de wipe en la Kingston/Lenovo, y decisión explícita sobre el
+espacio sin asignar (~50 GiB pueden retener datos recuperables):
+ofrecer borrado como opción o documentarlo antes de CREATE, nunca
+prometerlo por defecto.
+
+### G-33 (nueva, P1). Cobertura de BORRAR/validación: stubs sí, QEMU interrumpido no
+La auditoría 300 encontró que `offer_interrupted_cleanup`,
+`find_installer`, `validate_installer`, `revalidate_installer`,
+`provision_partitions` y `free_mib` solo tenían asserts de texto y
+que el único e2e era el camino feliz: la recuperación BORRAR —el
+fallo real de la Lenovo 2026-12-17— nunca corría automatizada.
+**Estado:** ya hay tests conductuales con stubs PATH
+(blkid/parted/mount/…) en `tests/installer/test_installer_image.py`:
+BORRAR feliz borra en orden, y marker presente, ESP ilegible,
+partlabel ajeno, identidad cambiada o respuesta ≠BORRAR no llaman a
+`parted rm`; etiquetas duplicadas rechazadas. Suite: 38 OK/1 skipped.
+**Pendiente para cerrar:** modo QEMU `wizard-interrupted`
+(provisionar a medias, reiniciar en Setup, teclear BORRAR y
+completar), ramas recovery/persistence del wizard con respuestas
+reales (hoy wizard-full teclea `n`/`n`), y la prueba física Lenovo.
+Un stub verde no prueba timing de kernel/udev en hardware.
 
 ## P0 — Bloqueantes (no vender / no claim de seguridad sin esto)
 
@@ -26,6 +170,7 @@ MOK probado en la Lenovo + UKI firmado verificado (`boot/uefi/`), o
 renuncia explícita y visible en cada superficie de venta.
 
 ### G-02. dm-verity + manifiesto firmado no impuestos en Secure Mode [código]
+> **Actualización 2026-12-18:** impuesto en código (ver «Estado tras la pasada de 95»); sigue sin evidencia física Lenovo ni clave offline de release. El texto siguiente es el hallazgo original.
 Diseñados y unit-testeados (`encryption/authenticated-boot/`), pero el
 camino Secure real (GRUB cryptodisk → initramfs keyfile → squashfs) no
 verifica verity/manifiesto antes de montar. Cifrado ≠ autenticación:
@@ -43,6 +188,7 @@ ceremonia offline de Mario (`docs/product/updates.md`), huella
 publicada por canal independiente, firma de sums/manifiesto por release.
 
 ### G-04. Cualquier proceso uid 1000 puede desarmar Marock vía agentd [código] — NUEVA
+> **Actualización 2026-12-18:** confirmación implementada pero **reabierta** por el canal de notificación capturable vía BecomeMonitor (ver «Corrección auditoría 300»). El texto siguiente es el hallazgo original.
 `marock-agentd` acepta uid 0 y 1000 sin confirmación por acción. Una
 app/documento malicioso corriendo como `amnesia` (actor T8) puede, sin
 que el usuario toque nada: `firewall_set normal`, `camera_set/mic_set/
@@ -61,6 +207,7 @@ amnesia = puede desarmar las tools", igual que puede leer ~/Persistent
 desbloqueado.
 
 ### G-05. Instalación de apps fail-soft también en Secure Mode [código] — NUEVA
+> **Actualización 2026-12-18:** init-bottom fail-closed en Secure en código; falta evidencia física. El texto siguiente es el hallazgo original.
 `0060-marock-apps` (init-bottom) registra el error y sigue booteando si
 la copia de `/marock-rootfs` falla total o parcialmente. En Normal Mode
 es la decisión correcta; en Secure Mode significa sesión sin firewall

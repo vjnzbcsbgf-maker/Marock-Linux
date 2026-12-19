@@ -109,6 +109,10 @@ reset_state
 run_enroll --recovery-key-file "$recovery" --pcrs 0,99 >/dev/null 2>&1; check "PCR fuera de rango rechaza" 1 $?
 run_enroll --recovery-key-file "$recovery" --pcrs 0,0,7 >/dev/null 2>&1; check "PCR duplicado rechaza" 1 $?
 run_enroll --recovery-key-file "$recovery" --pcrs "0;rm" >/dev/null 2>&1; check "PCR inyeccion rechaza" 1 $?
+run_enroll --recovery-key-file "$recovery" --pcrs 0,08 >/dev/null 2>&1; check "PCR con cero inicial rechaza" 1 $?
+run_enroll --recovery-key-file "$recovery" --pcrs 07,7 >/dev/null 2>&1; check "PCR duplicado tras canonizar rechaza" 1 $?
+ln -s "$recovery" "$work/recovery-link"
+run_enroll --recovery-key-file "$work/recovery-link" >/dev/null 2>&1; check "recovery symlink rechaza" 1 $?
 
 # 4. Dry-run validates but enrolls nothing.
 reset_state

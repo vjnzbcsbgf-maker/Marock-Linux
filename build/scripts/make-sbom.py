@@ -80,18 +80,31 @@ def scan_tree(root, rel):
         return out
     for dirpath, dirnames, filenames in os.walk(base):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        # A symlinked directory is shipped as a symlink (cp -Rd /
+        # cpio store the link), but os.walk lists it only in dirnames
+        # and never descends: list it explicitly or the SBOM silently
+        # omits a shipped entry.
+        for name in dirnames:
+            ap = os.path.join(dirpath, name)
+            if os.path.islink(ap):
+                out.append((os.path.relpath(ap, root), ap))
         for name in sorted(filenames):
             if name.endswith(SKIP_SUFFIXES):
                 continue
             ap = os.path.join(dirpath, name)
-            if os.path.islink(ap) or not os.path.isfile(ap):
+            if not os.path.islink(ap) and not os.path.isfile(ap):
                 continue
             out.append((os.path.relpath(ap, root), ap))
     return sorted(out)
 
 
 def spdx_id(prefix, name):
-    return "SPDXRef-" + prefix + "-" + re.sub(r"[^A-Za-z0-9.-]", "-", name)
+    base = re.sub(r"[^A-Za-z0-9.-]", "-", name)
+    if prefix == "File":
+        # Sanitizing alone collides (a/b-c vs a/b/c); suffix a short
+        # deterministic hash of the exact path so IDs stay unique.
+        base += "-" + hashlib.sha256(name.encode()).hexdigest()[:8]
+    return "SPDXRef-" + prefix + "-" + base
 
 
 def build_sbom(root, strict=False):
@@ -135,6 +148,14 @@ def build_sbom(root, strict=False):
         ("build/installer/initramfs-overlay", "marock-initramfs-overlay"),
         ("build/scripts", "marock-build-scripts"),
     ]
+    # Catch-all so EVERY shipped apps/rootfs file is listed exactly
+    # once (icons, backgrounds, lib/systemd units and .wants links
+    # were previously omitted while the docstring claimed apps/rootfs/**).
+    covered = set()
+    for rel, _name in groups:
+        covered.update(r for r, _ap in scan_tree(root, rel))
+    rest = [(r, ap) for r, ap in scan_tree(root, "apps/rootfs")
+            if r not in covered]
     for rel, pkg_name in groups:
         entries = scan_tree(root, rel)
         if not entries:
@@ -147,16 +168,23 @@ def build_sbom(root, strict=False):
         for relpath, ap in entries:
             fid = spdx_id("File", relpath)
             file_ids.append(fid)
-            files.append({
+            entry = {
                 "SPDXID": fid,
                 "fileName": "./" + relpath,
                 "checksums": [{
                     "algorithm": "SHA256",
-                    "checksumValue": sha256_file(ap),
+                    # Symlink: checksum the link target string itself,
+                    # never follow it (target may be absolute/runtime).
+                    "checksumValue": (
+                        hashlib.sha256(os.readlink(ap).encode()).hexdigest()
+                        if os.path.islink(ap) else sha256_file(ap)),
                 }],
                 "licenseConcluded": "NOASSERTION",
                 "copyrightText": "NOASSERTION",
-            })
+            }
+            if os.path.islink(ap):
+                entry["comment"] = "symlink -> " + os.readlink(ap)
+            files.append(entry)
         packages.append({
             "SPDXID": pkg_id,
             "name": pkg_name,
@@ -174,6 +202,48 @@ def build_sbom(root, strict=False):
                 "relatedSpdxElement": fid,
                 "relationshipType": "CONTAINS",
             })
+
+    if rest:
+        pkg_id = spdx_id("Package", "marock-apps-other")
+        file_ids = []
+        for relpath, ap in rest:
+            fid = spdx_id("File", relpath)
+            file_ids.append(fid)
+            entry = {
+                "SPDXID": fid,
+                "fileName": "./" + relpath,
+                "checksums": [{
+                    "algorithm": "SHA256",
+                    "checksumValue": (
+                        hashlib.sha256(os.readlink(ap).encode()).hexdigest()
+                        if os.path.islink(ap) else sha256_file(ap)),
+                }],
+                "licenseConcluded": "NOASSERTION",
+                "copyrightText": "NOASSERTION",
+            }
+            if os.path.islink(ap):
+                entry["comment"] = "symlink -> " + os.readlink(ap)
+            files.append(entry)
+        packages.append({
+            "SPDXID": pkg_id,
+            "name": "marock-apps-other",
+            "versionInfo": marock_version,
+            "supplier": "Organization: Marock Linux project",
+            "downloadLocation": "NOASSERTION",
+            "filesAnalyzed": True,
+            "licenseConcluded": "NOASSERTION",
+            "copyrightText": "NOASSERTION",
+            "comment": "Remaining apps/rootfs files (icons, systemd "
+                       "units/links, backgrounds, misc config).",
+        })
+        for fid in file_ids:
+            relationships.append({
+                "spdxElementId": pkg_id,
+                "relatedSpdxElement": fid,
+                "relationshipType": "CONTAINS",
+            })
+    elif strict and not scan_tree(root, "apps/rootfs"):
+        raise ValueError("SBOM apps/rootfs is missing or empty")
 
     # --- Pinned upstream base -----------------------------------------
     kernel_m = re.search(r"kernel (\d+\.\d+\.\d+)", comments)
@@ -226,7 +296,10 @@ def build_sbom(root, strict=False):
     namespace_seed = json.dumps(
         {"marock": marock_version, "tails": tails_version,
          "iso": pins.get("TAILS_ISO_SHA256", ""),
-         "files": [f["checksums"][0]["checksumValue"] for f in files]},
+         # fileName included: renaming a file (same content) is a
+        # different document and must not reuse the namespace.
+        "files": [[f["fileName"], f["checksums"][0]["checksumValue"]]
+                  for f in files]},
         sort_keys=True).encode()
     namespace = ("https://marock-linux.example/spdx/"
                  + hashlib.sha256(namespace_seed).hexdigest()[:32])

@@ -1,6 +1,9 @@
 # Reproducibility — Marock Linux
 
-Owner: productization audit 28/30 (2026-12-17). Companion docs:
+Owner: productization audit 28/30 (2026-12-17); status refreshed
+2026-12-18 after the 95-agent pass and audit-300 corrections
+(see `docs/product/grietas.md`). Version remains
+0.3.0-experimental: nothing here authorizes a "stable" claim. Companion docs:
 `build/README.md` (build mechanics), `rootfs/config/reproducibility.md`
 (package-level contract), `docs/product/release-engineering.md`
 (release gates — cross-host hash match is a **Beta** gate).
@@ -20,6 +23,54 @@ build has run), and "reproducible" must never appear unqualified in
 store/release copy until the cross-host gate passes. This matches
 the Agent 30 auditor's prohibited-claims list.
 
+**Build artifacts vs. provisioned sticks.** Reproducibility applies
+to the downloadable ISO/`.img` only. A provisioned USB is
+*intentionally* non-reproducible: LUKS2 salts/master keys, the
+64-byte SYSTEM keyfile, the per-install Ed25519 dm-verity signing
+key and the verity salt are generated on-device at first boot
+(`marock-wizard`). Two provisioned sticks from the same image must
+differ; if they ever matched, that would be a critical entropy bug,
+not a reproducibility win. Never publish a provisioned-stick hash
+as a release hash.
+
+## What a matching hash does — and does not — prove
+
+- **Does prove** (once the cross-host gate passes): the artifact you
+  downloaded is bit-identical to what the pinned inputs + pinned
+  toolchain produce, so a mirror/CDN cannot silently swap bytes
+  *relative to an independently obtained expected hash*.
+- **Does not prove official origin today.** There is no Marock
+  release signing key yet (grietas G-03): `SHA256SUMS` is unsigned,
+  so whoever replaces the download can replace the hashes beside it.
+  Comparing a download against a hash served from the same page is
+  circular. Until the offline-key ceremony exists, an expected hash
+  only counts if it arrived by an independent channel (e.g. the
+  GitHub repo commit/tag page vs. the download host), and even then
+  it proves consistency, not that Mario authorized that build.
+- **Does not prove the source is safe.** Reproducibility binds
+  binary ↔ source; it says nothing about whether the source, the
+  pinned Tails ISO, or the toolchain is free of vulnerabilities or
+  backdoors. That is what code review, the (not yet done) external
+  audit, and upstream Tails' own OpenPGP verification are for.
+- **Does not cover a provisioned stick** (see above) or anything
+  generated at first boot: LUKS headers, keyfile, verity key/salt.
+- **User verification today, honestly:** download, compute
+  `sha256sum`, compare against the hash in the repo/release notes
+  fetched separately; verify the embedded Tails pin in
+  `build/config.env` matches the artifact's manifest. If they
+  differ, do not boot it and report it — a mismatch is a stop
+  condition, not a warning to click through.
+
+Release-input hygiene that reproducibility depends on: the
+`--skip-pgp` fetch escape hatch now requires a dual gate
+(`--skip-pgp` **and** `MAROCK_ALLOW_SKIP_PGP=1`, grietas G-19) and
+records the skip in the verification manifest — a release build
+whose manifest says `pgp_status: skipped` must never ship. CI
+actions are still pinned by tag, not SHA, and the container by
+moving tag (G-20), and the SBOM still lacks a complete dpkg
+inventory of the squashfs with some `NOASSERTION` licences (G-28):
+both weaken "same inputs" and are Beta gates, not footnotes.
+
 ## What is pinned today
 
 | Input | Pin | Where |
@@ -29,7 +80,7 @@ the Agent 30 auditor's prohibited-claims list.
 | GPT layout | Fixed disk/partition GUIDs, fixed sizes | `make-installer-image.sh`, `build/installer/make-gpt.py` |
 | FAT volumes | Fixed labels + volume serials (`-N 4d41524f/4d41524c`) | `make-installer-image.sh` |
 | Overlay cpio (ISO) | Sorted paths, uid/gid 0, mtime = epoch, gzip mtime = epoch, no gzip filename | `build/scripts/make-overlay-cpio.py` |
-| Overlay cpio (installer) | `find \| LC_ALL=C sort`, `--owner 0:0 --reproducible`, `gzip -9 -n`, staging touched to epoch | `make-installer-image.sh` |
+| Overlay cpio (installer) | Same `make-overlay-cpio.py` builder as the ISO (canonical modes, sorted paths, epoch mtimes); GNU cpio `--reproducible` was dropped because it depended on checkout umask/build time | `make-installer-image.sh` |
 | ISO metadata | Volume create/modify dates + `/marock` file dates = epoch; manifest/SBOM JSON sorted keys, epoch-derived times | `build/scripts/remaster.sh`, `make-sbom.py` |
 | Wallpaper | Host-independent pure-stdlib renderer (see below) | `apps/tools/make-wallpaper.py` |
 
@@ -76,55 +127,55 @@ so it does not affect artifacts; delete or regenerate it locally
 to avoid confusion. The SBOM does not scan that directory, so its
 presence/absence does not change `sbom.json`.
 
-## Remaining cross-host variables (ranked)
+## Cross-host variables: fixed and remaining (2026-12-18)
 
-These are audit findings; fixes belong to the build owner (this
-audit only changed `make-wallpaper.py`). Until 1–3 are fixed,
-cross-host hashes should be *expected* to differ.
+Fixed in code since the 2026-12-17 audit (verified by reading the
+tree; cross-host bit-identity itself is still **unproven**):
 
-1. **Overlay file/dir modes are preserved, not normalized.**
-   `make-overlay-cpio.py` stores staging modes verbatim (verified:
-   chmod 664 on one file changes the cpio hash); the installer
-   cpio does the same. Builds only normalize bin-dir files to 755
-   (and, in `remaster.sh`, overlay dirs to 755). A checkout under
-   umask 022 vs. this workspace (dirs 2770, files 664) therefore
-   yields different archives. Fix: normalize every staging entry
-   (dirs 755, files 644, known executables 755) in both scripts
-   before archiving, or force modes inside `make-overlay-cpio.py`.
-2. **Build-host binaries are bundled into the initrd.**
+- **Modes normalized.** `make-overlay-cpio.py` now maps staging
+  modes to canonical git-style modes (dirs 0755, symlinks 0777,
+  files 0644, or 0755 if any exec bit is set) instead of preserving
+  them verbatim, so umask 022 vs. 2770/664 checkouts archive
+  identically. The installer overlay uses the same builder.
+- **Locale-pinned sort.** The `remaster.sh` payload manifest uses
+  `find … -print0 | LC_ALL=C sort -z`.
+- **FAT entry order.** `make-installer-image.sh` copies trees with
+  `copy_tree_sorted` (`LC_ALL=C sort` order) instead of `mcopy -s`
+  readdir order. Fixed serials: MAROCKLIVE is FAT32, so its blkid
+  UUID is the short form `4D41-524C` — the value Secure unlock must
+  accept and write verbatim when blocking the installer fallback
+  (audit-300 G-31; a long 8-4-4-4-12 UUID there was the bug).
+
+Remaining, ranked. Until 1–2 are fixed, cross-host hashes should
+be *expected* to differ over time:
+
+1. **Build-host binaries are bundled into the initrd.**
    The installer embeds the host's `cryptsetup` + `libcryptsetup`/
    `libjson-c` (and `libargon2` where linked). Different Debian
    releases ⇒ different bytes. The CI container is the reference
    toolchain; a local build on another release will not match CI.
    Fix: document CI container as canonical; for release builds,
    pin it by digest (next item).
-3. **Toolchain is floating.** Workflow uses `debian:trixie`
-   (moving tag) + `apt-get update` with unpinned packages:
-   xorriso, mtools, cpio, gzip, squashfs-tools, cryptsetup-bin,
-   python3/zlib versions drift over time, so the *same commit*
-   built months apart may differ. Fix for releases: pin container
-   by digest and/or use a Debian snapshot (`snapshot.debian.org`)
-   apt source; record `xorriso --version`, `mformat --version`,
-   `cpio --version`, `python3 --version`, zlib version in the
-   build manifest.
-4. **`SOURCE_DATE_EPOCH` is overridable.** `config.env` uses
+2. **Toolchain is floating.** Workflow uses `debian:trixie`
+   (moving tag, no digest) + `apt-get update` with unpinned
+   packages: xorriso, mtools, gzip, squashfs-tools,
+   cryptsetup-bin, python3/zlib versions drift over time, so the
+   *same commit* built months apart may differ. Fix for releases:
+   pin container by digest and/or use a Debian snapshot
+   (`snapshot.debian.org`) apt source; record `xorriso --version`,
+   `mformat --version`, `python3 --version`, zlib version in the
+   build manifest. (Workflow edits are Mario's to paste; this doc
+   cannot pin it.)
+3. **`SOURCE_DATE_EPOCH` is overridable.** `config.env` uses
    `${SOURCE_DATE_EPOCH:-1797465600}`; the workflow unsets it
    before loading pins (correct), but a local shell export silently
    changes every timestamp (mtools honors it too — verified:
    `mformat` output is identical across time with the epoch set,
    different without). Release procedure must `unset
    SOURCE_DATE_EPOCH` and check the manifest epoch equals the pin.
-5. **Locale-dependent sort** in `remaster.sh` payload manifest
-   (`find marock -type f | sort` without `LC_ALL=C`; the installer
-   cpio already forces `LC_ALL=C`). Same file set, potentially
-   different manifest order under other locales. One-line fix.
-6. **FAT directory-entry order** from `mcopy -s` recursion follows
-   host readdir order; not observed to differ, not guaranteed.
-   Mitigation if it ever bites: copy files in `LC_ALL=C sort`
-   order explicitly.
-7. **zlib DEFLATE** (wallpaper IDAT, gzip'd cpios): output is
+4. **zlib DEFLATE** (wallpaper IDAT, gzip'd cpios): output is
    stable in practice across zlib 1.2/1.3, but it is a toolchain
-   input — covered by pinning the container (item 3).
+   input — covered by pinning the container (item 2).
 
 Already-safe details worth keeping: no build time/hostname/username
 or random IDs are embedded by the build scripts (audited: no
@@ -143,7 +194,7 @@ Trixie container on different hardware). Both builders:
    the release pin. Set `TZ=UTC LC_ALL=C umask 022`.
 3. Use the pinned container: `docker run --rm -v "$PWD:/src" -w /src
    debian:trixie@sha256:<digest>` (digest recorded in the release
-   notes once item 3 above is done; until then record the image
+   notes once remaining item 2 above is done; until then record the image
    ID and tool versions from step 6).
 4. Install the workflow's apt list verbatim; fetch + verify the
    pinned Tails ISO (`build/fetch-tails.sh`, `build/verify-tails.sh`)
@@ -171,9 +222,16 @@ does not carry over toolchain or upstream-ISO bumps.
 
 ## Claim checklist before selling
 
-- [ ] Mode normalization (finding 1) merged
-- [ ] Container digest pinned for release builds (finding 3)
+- [x] Mode normalization merged (canonical modes, both cpios)
+- [x] Locale-pinned manifest sort + sorted FAT copy merged
+- [ ] Container digest pinned for release builds (remaining item 2)
 - [ ] Cross-host procedure passed for the exact release commit,
       hashes published in release notes + `SHA256SUMS`
 - [ ] Store/release copy uses the honest-claim wording above,
       no unqualified "reproducible"
+- [ ] Release manifest shows OpenPGP verified (never
+      `pgp_status: skipped`); CI actions pinned by SHA (G-20)
+- [ ] SBOM carries the full dpkg inventory, no `NOASSERTION`
+      licences left unexplained (G-28)
+- [ ] Expected hashes published via a channel independent of the
+      download host, and signed once the offline key exists (G-03)

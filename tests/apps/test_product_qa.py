@@ -196,12 +196,18 @@ class DesktopEntryTests(unittest.TestCase):
                 self.assertIn("Security", e["Categories"])
                 self.assertNotIn("/", e["Icon"], "icon must be theme name")
                 self.assertNotIn("NoDisplay", e)
-                # Exec: binary shipped in rootfs bin, no shell metachars,
-                # --page value is a real marock-control page.
+                # Exec: python3 -I (isolated: no PYTHONPATH/user-site
+                # code injection into a GUI that can confirm daemon
+                # actions) + binary shipped in rootfs bin, no shell
+                # metachars, --page value is a real marock-control page.
                 exec_line = e["Exec"]
                 self.assertNotRegex(exec_line, r"[;&|`$><]")
                 parts = exec_line.split()
-                binary = parts[0]
+                self.assertEqual(parts[:2],
+                                 ["/usr/bin/python3", "-I"], fname)
+                self.assertTrue(parts[2].startswith(
+                    "/usr/local/bin/marock-"), fname)
+                binary = os.path.basename(parts[2])
                 self.assertTrue(
                     os.path.isfile(os.path.join(BIN, binary)),
                     f"{fname}: Exec binary {binary} not shipped")
@@ -237,8 +243,17 @@ class GuiBinaryTests(unittest.TestCase):
     def test_all_compile_and_have_shebang(self):
         for path in self.binaries():
             with self.subTest(path=os.path.basename(path)):
-                self.assertTrue(read(path).startswith("#!/usr/bin/env python3")
-                                or read(path).startswith("#!/bin/sh"), path)
+                first = read(path).splitlines()[0]
+                if os.path.dirname(path) == BIN and \
+                        os.path.basename(path) != "marock-run":
+                    # GUI binaries: isolated mode, matching Exec and
+                    # the daemon's _is_marock_gui -I requirement.
+                    self.assertEqual(first, "#!/usr/bin/python3 -I",
+                                     path)
+                else:
+                    self.assertTrue(
+                        first.startswith("#!/usr/bin/env python3")
+                        or first.startswith("#!/bin/sh"), path)
                 if "python3" in read(path).splitlines()[0]:
                     py_compile.compile(path, doraise=True)
 
@@ -286,7 +301,8 @@ class GuiBinaryTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 SYSTEM_BINARIES = {"/bin/true", "/bin/sh", "/bin/systemctl",
-                   "/usr/sbin/nft", "/usr/sbin/rfkill"}
+                   "/usr/sbin/nft", "/usr/sbin/rfkill",
+                   "/usr/bin/amixer"}
 
 
 def parse_unit(path):
@@ -363,6 +379,13 @@ class SystemdUnitTests(unittest.TestCase):
             self.assertIn("network-pre.target", before)
         bt = self.units["marock-bluetooth-off.service"]["Unit"]
         self.assertIn("bluetooth.service", " ".join(bt.get("Before", [])))
+        mic = self.units["marock-mic-mute.service"]
+        self.assertIn("display-manager.service",
+                      " ".join(mic["Unit"].get("Before", [])))
+        self.assertIn("amixer", " ".join(
+            mic["Service"].get("ExecStart", [])))
+        self.assertIn("nocap", " ".join(
+            mic["Service"].get("ExecStart", [])))
         tor = self.units["marock-tor-hardening.service"]["Unit"]
         self.assertIn("tor@default.service", " ".join(tor.get("Before", [])))
         timer = self.units["marock-tor-rotate.timer"]["Timer"]

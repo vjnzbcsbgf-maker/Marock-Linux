@@ -66,8 +66,8 @@ LUKS_ARGS = ["--type", "luks2", "--cipher", "aes-xts-plain64",
              "--sector-size", "4096"]
 
 
-_DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._/-]+$")
-_PKNAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._/-]+\Z")
+_PKNAME_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
 # Serialize destructive/unlock operations in the daemon: parallel
 # create/erase/unlock calls racing on the same partition/mapper
 # are how a verified device becomes a different one mid-operation.
@@ -242,6 +242,14 @@ def _verify_persist_device(runner, device, require_luks=True,
                 "refusing: %s already carries LABEL=%r TYPE=%r; "
                 "not formatting over it"
                 % (device, fields.get("LABEL"), fields.get("TYPE")))
+    if not fields.get("PARTUUID"):
+        # A GPT partition always has a PARTUUID; its absence means
+        # blkid could not identify the device, so continuity with
+        # any earlier check is unprovable (None == None must never
+        # count as "same device").
+        raise ValueError(
+            "refusing: %s has no PARTUUID; identity unprovable"
+            % device)
     if expect_partuuid is not None \
             and fields.get("PARTUUID") != expect_partuuid:
         raise ValueError(
@@ -313,6 +321,44 @@ def _mounts(mounts_path):
                                    parts[1].replace("\\040", " ")))
     except OSError:
         pass
+    return result
+
+
+def _unescape_mountinfo(field):
+    # mountinfo octal-escapes space/tab/newline/backslash in the
+    # root, mountpoint and source fields (\040 etc.).
+    return re.sub(r"\\([0-7]{3})",
+                  lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _mountinfo(mountinfo_path):
+    """Parse /proc/self/mountinfo: [(root, mountpoint, source)].
+
+    /proc/mounts cannot identify a bind mount: its source field is
+    the underlying device, never the bound directory, so the old
+    "~/Persistent source == <mountpoint>/Persistent" check never
+    matched a real bind and lock() left it mounted. mountinfo's
+    root field is the path inside the filesystem ("/Persistent"
+    for our bind, "/" for the main mount), which together with
+    the mapper source identifies our mounts exactly.
+
+    Format: id parent major:minor root mountpoint options
+    [optional fields...] - fstype source super-options.
+    Raises OSError if unreadable: callers that must prove a mount
+    is gone fail closed instead of guessing.
+    """
+    result = []
+    with open(mountinfo_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 10 or "-" not in parts:
+                continue
+            sep = parts.index("-")
+            if sep < 6 or len(parts) < sep + 3:
+                continue
+            result.append((_unescape_mountinfo(parts[3]),
+                           _unescape_mountinfo(parts[4]),
+                           _unescape_mountinfo(parts[sep + 2])))
     return result
 
 
@@ -660,20 +706,43 @@ def unlock(passphrase, runner=None, mountpoint=DEFAULT_MOUNTPOINT,
 @_serialized
 def lock(runner=None, mountpoint=DEFAULT_MOUNTPOINT,
          mapper=DEFAULT_MAPPER, home=DEFAULT_HOME,
-         mounts_path="/proc/mounts"):
+         mounts_path="/proc/mounts",
+         mountinfo_path="/proc/self/mountinfo"):
     runner = runner or _default_runner
-    mounts = _mounts(mounts_path)
+    # mounts_path is kept for API compatibility; mount identity
+    # (especially the ~/Persistent bind) is only provable from
+    # mountinfo, see _mountinfo(). Unreadable mountinfo fails
+    # closed: reporting "locked" while a bind may still expose
+    # plaintext would be a lie.
+    try:
+        entries = _mountinfo(mountinfo_path)
+    except OSError as exc:
+        raise RuntimeError(
+            "cannot read %s (%s); refusing to claim locked"
+            % (mountinfo_path, exc))
     _run(runner, ["sync"], check=False)
     target = os.path.join(home, "Persistent")
-    for src, mp in mounts:
-        # Exact bind source only: a prefix match would also match
-        # /live/persistence/marock-evil/Persistent.
-        if mp == target and src == os.path.join(mountpoint,
-                                                "Persistent"):
-            _run(runner, ["umount", target])
-    for src, mp in mounts:
-        if mp == mountpoint and _same_device(src, mapper):
-            _run(runner, ["umount", mountpoint])
+
+    def unmount_ours(mp, root):
+        # Only while the TOPMOST mount at mp is provably ours
+        # (same mapper device AND same in-filesystem root:
+        # "/Persistent" for the bind, "/" for the main mount).
+        # A foreign mount stacked on top, another mapper, or a
+        # bind of a different subtree is never unmounted by us;
+        # if it keeps our filesystem busy, the checked umount /
+        # cryptsetup close below fails and lock() reports it.
+        while True:
+            stacked = [e for e in entries if e[1] == mp]
+            if not stacked:
+                return
+            top_root, _, top_src = stacked[-1]
+            if top_root != root or not _same_device(top_src, mapper):
+                return
+            _run(runner, ["umount", mp])
+            entries.remove(stacked[-1])
+
+    unmount_ours(target, "/Persistent")
+    unmount_ours(mountpoint, "/")
     backing = _mapper_device(runner, mapper)
     if backing is not None:
         persist = _find_persist(runner)
@@ -792,7 +861,8 @@ def change_passphrase(old, new, runner=None):
 @_serialized
 def erase(confirm, runner=None, mountpoint=DEFAULT_MOUNTPOINT,
           mapper=DEFAULT_MAPPER, home=DEFAULT_HOME,
-          mounts_path="/proc/mounts"):
+          mounts_path="/proc/mounts",
+          mountinfo_path="/proc/self/mountinfo"):
     """Crypto-erase the LUKS header. Partition remains, data is gone."""
     runner = runner or _default_runner
     if confirm != "BORRAR":
@@ -803,7 +873,7 @@ def erase(confirm, runner=None, mountpoint=DEFAULT_MOUNTPOINT,
     device = persist["path"]
     fields = _verify_persist_device(runner, device)
     lock(runner=runner, mountpoint=mountpoint, mapper=mapper, home=home,
-         mounts_path=mounts_path)
+         mounts_path=mounts_path, mountinfo_path=mountinfo_path)
     # Re-verify right before, incl. PARTUUID continuity across lock.
     _verify_persist_device(runner, device,
                            expect_partuuid=fields.get("PARTUUID"))

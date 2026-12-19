@@ -79,7 +79,7 @@ while [[ $# -gt 0 ]]; do
         --dry-run) DRY_RUN=1; shift ;;
         --yes)     ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
-        *) die "unknown argument: $1 (see --help)" ;;
+        *) die "unknown argument (see --help)" ;;
     esac
 done
 
@@ -100,6 +100,23 @@ ACTUAL_FP=$(printf '%s\n' "$cert_info" \
     | sed -n 's/.*Fingerprint=//p' | tr -d ':[:space:]' | tr 'a-f' 'A-F')
 [[ $ACTUAL_FP =~ ^[0-9A-F]{64}$ ]] \
     || die "could not extract a SHA-256 fingerprint from $CER"
+# mokutil lists fingerprints as SHA1 (older) or SHA-256; capture both so
+# queue/enrollment evidence can be checked against --list-* output.
+ACTUAL_FP_SHA1=$(openssl x509 -inform DER -in "$CER" -noout -fingerprint -sha1 2>/dev/null \
+    | sed -n 's/.*Fingerprint=//p' | tr -d ':[:space:]' | tr 'a-f' 'A-F')
+[[ $ACTUAL_FP_SHA1 =~ ^[0-9A-F]{40}$ ]] \
+    || die "could not extract a SHA-1 fingerprint from $CER"
+
+# list_contains_cert TEXT: true iff a Fingerprint: line in mokutil
+# --list-enrolled/--list-new/--list-delete output carries this cert's
+# SHA-256 or SHA-1 fingerprint. Only fingerprint lines are examined, so
+# hex elsewhere in the certificate dump cannot fake a match.
+list_contains_cert() {
+    local lines
+    lines=$(printf '%s\n' "$1" | grep -i 'fingerprint' \
+        | tr -d ':[:space:]-' | tr 'a-f' 'A-F' || true)
+    [[ $lines == *"$ACTUAL_FP"* || $lines == *"$ACTUAL_FP_SHA1"* ]]
+}
 
 echo "Certificate: $CER"
 printf '%s\n' "$cert_info"
@@ -107,7 +124,15 @@ echo "SHA-256 fingerprint (grouped for visual comparison):"
 printf '%s' "$ACTUAL_FP" | sed 's/\(....\)/\1:/g; s/:$//'; echo
 
 if ! openssl x509 -inform DER -in "$CER" -noout -checkend 0 >/dev/null 2>&1; then
-    die "certificate is expired (or not yet valid); do not enroll it"
+    die "certificate is expired; do not enroll it"
+fi
+# -checkend does not catch a not-yet-valid cert; parse notBefore too
+# (1 h skew tolerance for offline-machine clocks).
+cert_start=$(openssl x509 -inform DER -in "$CER" -noout -startdate 2>/dev/null | cut -d= -f2-)
+cert_start_epoch=$(date -d "$cert_start" +%s 2>/dev/null) \
+    || die "cannot parse certificate start date; do not enroll it"
+if (( cert_start_epoch > $(date +%s) + 3600 )); then
+    die "certificate is not yet valid (starts $cert_start); do not enroll it"
 fi
 if ! openssl x509 -inform DER -in "$CER" -noout -checkend 31536000 >/dev/null 2>&1; then
     warn "certificate expires within 12 months; plan re-enrollment before then"
@@ -202,20 +227,43 @@ EOF
     fi
 }
 
+if [[ $ACTION == "status" && $DRY_RUN -eq 1 ]]; then
+    die "--dry-run does not apply to --status (status already queues nothing)"
+fi
 if [[ $ACTION == "status" ]]; then
     verify_fingerprint
     echo "Secure Boot state:"
     mokutil --sb-state || die "cannot read Secure Boot state; run on the target booted via UEFI (EFI variables unavailable here)"
     echo "Enrolled MOKs:"
-    mokutil --list-enrolled || true
+    enrolled_rc=0
+    enrolled_list=$(mokutil --list-enrolled 2>&1) || enrolled_rc=$?
+    printf '%s\n' "$enrolled_list"
+    if [[ $enrolled_rc -ne 0 ]]; then
+        echo "Enrollment evidence: INCONCLUSIVE (--list-enrolled failed;"
+        echo "nothing is proven enrolled or not enrolled)."
+    elif list_contains_cert "$enrolled_list"; then
+        echo "Enrollment evidence: this cert's fingerprint IS present in"
+        echo "--list-enrolled (enrollment evidenced; the boot chain is"
+        echo "still NOT protected until the signed GRUB/UKI path is the"
+        echo "real boot path and proven on hardware)."
+    else
+        echo "Enrollment evidence: this cert's fingerprint is NOT present"
+        echo "in --list-enrolled; enrollment is not evidenced (a positive"
+        echo "--test-key alone does not prove it)."
+    fi
     echo "Queued for enrollment (--list-new):"
     mokutil --list-new || true
     echo "Queued for deletion (--list-delete):"
     mokutil --list-delete || true
+    # --test-key alone is inconclusive (see docs/product/mok-secure-boot.md):
+    # enrollment is only proven by the fingerprint appearing in
+    # --list-enrolled above. Never round this up to "enrolled/protected".
     if mokutil --test-key "$CER" >/dev/null 2>&1; then
-        echo "This certificate IS enrolled."
+        echo "mokutil --test-key: positive (inconclusive alone; confirm the"
+        echo "fingerprint in the --list-enrolled output above, and note that"
+        echo "enrollment alone does not make the boot chain protected)."
     else
-        echo "This certificate is NOT enrolled (or state unreadable)."
+        echo "mokutil --test-key: negative (not enrolled, or state unreadable)."
     fi
     exit 0
 fi
@@ -235,9 +283,17 @@ fi
 
 if sb_state=$(mokutil --sb-state 2>&1); then
     echo "Secure Boot state: $sb_state"
-    case "$sb_state" in
+    # Setup Mode means firmware accepts unauthenticated key changes:
+    # queueing then proves nothing. "enabled" as a substring also
+    # matches phrasings like "not enabled", so reject negatives first.
+    sb_lower=${sb_state,,}
+    case "$sb_lower" in
+        *"setup mode"*|*setupmode*)
+            die "firmware is in Setup Mode; restore factory Secure Boot keys and leave Setup Mode before queueing a MOK" ;;
+        *disabled*|*"not enabled"*)
+            die "Secure Boot is not enabled on this machine; enable it in firmware setup first (BitLocker warning applies), then re-run" ;;
         *enabled*) : ;;
-        *) die "Secure Boot is not enabled on this machine; enable it in firmware setup first (BitLocker warning applies), then re-run" ;;
+        *) die "cannot confirm Secure Boot is enabled from mokutil output; refusing to queue" ;;
     esac
 else
     die "cannot read Secure Boot state ($sb_state); run this on the target machine booted via UEFI, not in a VM without EFI variables"
@@ -250,7 +306,7 @@ if [[ $ACTION == "import" && $enrolled -eq 1 ]]; then
     exit 0
 fi
 if [[ $ACTION == "delete" && $enrolled -eq 0 ]]; then
-    die "this certificate is not enrolled; nothing to roll back (check --status; a queued-but-not-completed enrollment is cancelled with: mokutil --revoke-import)"
+    die "this certificate is not enrolled (or enrollment state is unreadable); nothing to roll back (check --status; a queued-but-not-completed enrollment is cancelled with: mokutil --revoke-import)"
 fi
 
 print_preflight_warnings
@@ -271,5 +327,16 @@ fi
 echo "Queueing $ACTION; mokutil will ask for a one-time password"
 echo "(used once in MokManager; do NOT reuse the LUKS/boot passphrase)."
 mokutil "--$ACTION" "$CER"
+
+# mokutil exiting 0 is not evidence the request was queued (same rule
+# mok.py applies): re-read the queue and require this cert's fingerprint
+# in it before printing MokManager steps as if all were well.
+if [[ $ACTION == "import" ]]; then queue_flag="--list-new"; else queue_flag="--list-delete"; fi
+queue_rc=0
+queue_list=$(mokutil "$queue_flag" 2>&1) || queue_rc=$?
+if [[ $queue_rc -ne 0 ]] || ! list_contains_cert "$queue_list"; then
+    die "mokutil exited 0 but this cert's fingerprint is NOT evidenced in $queue_flag; do not assume the $ACTION is queued and do not reboot on that assumption -- check 'mokutil $queue_flag' manually (queueing may have failed silently)"
+fi
+echo "Queue evidence: fingerprint present in $queue_flag (queued, NOT yet enrolled/removed)."
 
 mokmanager_steps "$ACTION"

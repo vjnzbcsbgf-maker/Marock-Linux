@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Marock Linux contributors
 """Marock Killswitch — corte de red opcional si Tor cae (GUI Gtk3).
@@ -23,6 +23,7 @@ Toda llamada al daemon va en un hilo (threading + GLib.idle_add)
 para que la ventana nunca se congele; PANIC muestra «Cortando red…»
 al instante, antes de que el daemon responda.
 """
+import os
 import argparse
 import json
 import socket
@@ -43,48 +44,29 @@ COLOR_DANGER = "#ff5252"
 COLOR_MUTED = "#9e9e9e"
 
 
-class AgentError(Exception):
-    pass
+# Cliente del daemon compartido (marock.confirm): una sola
+# implementación del protocolo y del reto de presencia. Si el
+# daemon exige confirmación, agent_call pide el código a la persona
+# (prompt registrado al crear la ventana) y reintenta una vez desde
+# este mismo proceso; sin código tecleado no se ejecuta la acción.
+for _p in ("/usr/local/lib",
+           os.path.join(os.getcwd(), "apps", "rootfs", "usr",
+                        "local", "lib"),
+           os.path.join(os.path.dirname(os.path.abspath(
+                        globals().get("__file__",
+                                      "/usr/local/bin/marock"))),
+                        "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "marock")) and _p not in sys.path:
+        sys.path.insert(0, os.path.normpath(_p))
+from marock import confirm as _confirm  # noqa: E402
+
+AgentError = _confirm.AgentError
 
 
 def agent_call(action, params=None, timeout=60):
-    req = json.dumps({"action": action, "params": params or {}}) + "\n"
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect(SOCKET_PATH)
-            sock.sendall(req.encode("utf-8"))
-            buf = b""
-            while not buf.endswith(b"\n"):
-                chunk = sock.recv(262144)
-                if not chunk:
-                    break
-                buf += chunk
-    except socket.timeout:
-        raise AgentError(
-            "El agente de Marock no respondió en %d s. Puede estar "
-            "ocupado; espera unos segundos y pulsa «Actualizar»."
-            % timeout)
-    except (FileNotFoundError, ConnectionRefusedError):
-        raise AgentError(
-            "El agente de Marock no está corriendo (no existe %s). "
-            "Sin marock-agentd no se puede armar ni cortar la red; "
-            "reinicia el servicio o el equipo." % SOCKET_PATH)
-    except OSError as exc:
-        raise AgentError(
-            "No se pudo contactar al agente de Marock (%s): %s. "
-            "¿Está corriendo marock-agentd?" % (SOCKET_PATH, exc))
-    try:
-        resp = json.loads(buf.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise AgentError(
-            "Respuesta inválida del agente (%s). No se aplicó "
-            "ningún cambio; pulsa «Actualizar» para ver el estado "
-            "real." % exc)
-    if not resp.get("ok"):
-        raise AgentError(resp.get("error") or
-                         "El agente rechazó la acción sin dar motivo.")
-    return resp.get("data") or {}
+    """Send one JSON-line request to marock-agentd; return data dict."""
+    return _confirm.agent_call(action, params, timeout=timeout,
+                               socket_path=SOCKET_PATH)
 
 
 def state_text(st):
@@ -148,6 +130,8 @@ def run_gui():
         Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     win = Gtk.Window(title="ML · Marock Killswitch")
+    _confirm.set_confirmation_prompt(
+        _confirm.gtk_confirmation_prompt(win))
     win.set_default_size(560, 640)
     win.connect("destroy", Gtk.main_quit)
 

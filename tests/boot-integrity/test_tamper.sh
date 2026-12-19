@@ -114,7 +114,94 @@ mv "$WORK/vmlinuz.bak" "$ROOT/boot/vmlinuz"
 expect "verity root mismatch rejected" 1 \
     run_verify --expected-verity-root "$(printf 'other' | sha256sum | cut -d' ' -f1)"
 
-# 12. Restored layout passes again (tests are not order-dependent).
+# 12. Broken symlink planted on the ESP -> rejected. (Regression: the old
+#     rglob+is_file() scan skipped broken symlinks, symlink-to-dirs and
+#     FIFOs, so an evil-maid plant of those types passed verification.)
+ln -s /nonexistent/evil.efi "$ROOT/EFI/BOOT/broken.efi"
+expect "broken symlink on ESP rejected" 1 run_verify
+rm "$ROOT/EFI/BOOT/broken.efi"
+ln -s "$WORK" "$ROOT/EFI/BOOT/linkdir"
+expect "symlink-to-directory on ESP rejected" 1 run_verify
+rm "$ROOT/EFI/BOOT/linkdir"
+mkfifo "$ROOT/EFI/BOOT/pipe"
+expect "FIFO on ESP rejected" 1 run_verify
+rm "$ROOT/EFI/BOOT/pipe"
+
+# 13. Listed artifact replaced by a symlink to byte-identical content ->
+#     rejected (content matches today; the link can be repointed tomorrow).
+cp "$ROOT/boot/vmlinuz" "$WORK/vmlinuz.copy"
+rm "$ROOT/boot/vmlinuz"
+ln -s "$WORK/vmlinuz.copy" "$ROOT/boot/vmlinuz"
+expect "listed kernel as symlink rejected" 1 run_verify
+rm "$ROOT/boot/vmlinuz"
+cp "$WORK/vmlinuz.copy" "$ROOT/boot/vmlinuz"
+
+# 14-17. Correctly signed but ambiguous/hostile manifests -> rejected.
+#     Signature validity must not rescue a manifest another parser could
+#     read differently, or one that points outside the verified root.
+signed_variant() { # $1=label $2=python-mutation-of-manifest-dict
+    python3 - "$WORK/manifest.json" "$WORK/variant.json" "$2" <<'PYEOF'
+import json, sys
+m = json.load(open(sys.argv[1]))
+exec(sys.argv[3])
+open(sys.argv[2], "w").write(
+    json.dumps(m, sort_keys=True, separators=(",", ":")))
+PYEOF
+    sign "$WORK/variant.json" "$WORK/sign.key" "$WORK/variant.sig"
+    expect "$1" 1 "${VERIFY[@]}" --root "$ROOT" \
+        --manifest "$WORK/variant.json" --signature "$WORK/variant.sig" \
+        --pubkey "$WORK/sign.pub"
+}
+signed_variant "signed manifest with unknown field rejected" \
+    'm["skip_checks"] = True'
+signed_variant "signed manifest with boolean counter rejected" \
+    'm["counter"] = True'
+signed_variant "signed manifest with traversal path rejected" \
+    'm["files"]["../outside"] = "0" * 64'
+signed_variant "signed manifest with absolute path rejected" \
+    'm["files"]["/etc/passwd"] = "0" * 64'
+
+# 18. Duplicate JSON keys, validly signed -> rejected (parser differential:
+#     first-wins and last-wins parsers would disagree on the counter).
+python3 - "$WORK/manifest.json" "$WORK/dup.json" <<'PYEOF'
+import sys
+data = open(sys.argv[1]).read()
+open(sys.argv[2], "w").write(
+    data.replace('"counter":2', '"counter":999,"counter":2', 1))
+PYEOF
+sign "$WORK/dup.json" "$WORK/sign.key" "$WORK/dup.sig"
+expect "signed manifest with duplicate keys rejected" 1 \
+    "${VERIFY[@]}" --root "$ROOT" --manifest "$WORK/dup.json" \
+        --signature "$WORK/dup.sig" --pubkey "$WORK/sign.pub" --min-counter 2
+
+# 19. Non-canonical (pretty-printed) manifest, validly signed -> rejected.
+python3 - "$WORK/manifest.json" "$WORK/pretty.json" <<'PYEOF'
+import json, sys
+m = json.load(open(sys.argv[1]))
+open(sys.argv[2], "w").write(json.dumps(m, sort_keys=True, indent=2))
+PYEOF
+sign "$WORK/pretty.json" "$WORK/sign.key" "$WORK/pretty.sig"
+expect "signed non-canonical manifest rejected" 1 \
+    "${VERIFY[@]}" --root "$ROOT" --manifest "$WORK/pretty.json" \
+        --signature "$WORK/pretty.sig" --pubkey "$WORK/sign.pub"
+
+# 19b. Unlisted empty directory on the ESP -> rejected (spec: no unlisted
+#      entry of any type; an empty dir passed the old walk).
+mkdir -p "$ROOT/EFI/BOOT/planted"
+expect "unlisted empty ESP directory rejected" 1 run_verify
+rmdir "$ROOT/EFI/BOOT/planted"
+# Case-variant of a listed file: same name on the FAT ESP, different here.
+printf 'planted' > "$ROOT/EFI/BOOT/bootx64.efi"
+expect "case-variant ESP file rejected" 1 run_verify
+rm "$ROOT/EFI/BOOT/bootx64.efi"
+# FIFO as manifest -> refused promptly, never blocks the verifier.
+mkfifo "$WORK/manifest.fifo"
+expect "FIFO manifest refused without hanging" 1 \
+    timeout 10 "${VERIFY[@]}" --root "$ROOT" --manifest "$WORK/manifest.fifo" \
+        --signature "$WORK/manifest.sig" --pubkey "$WORK/sign.pub"
+rm "$WORK/manifest.fifo"
+
+# 20. Restored layout passes again (tests are not order-dependent).
 expect "restored layout accepted" 0 run_verify --min-counter 2
 
 echo "----"

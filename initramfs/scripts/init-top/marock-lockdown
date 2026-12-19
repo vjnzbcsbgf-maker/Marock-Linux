@@ -11,6 +11,16 @@
 # controls are: (1) mountroot() never returns failure (it powers off),
 # (2) the signed UKI cmdline contains no break=, (3) Secure Boot + enrolled
 # MOK so the cmdline/initramfs cannot be edited by an attacker.
+#
+# Second job, independent of panic(): marock.secure=1 is only meaningful
+# together with boot=marock, which selects scripts/marock as the boot
+# script. initramfs-tools takes BOOT from the cmdline (last boot= wins),
+# so "marock.secure=1 boot=live" would silently run live-boot and never
+# reach marock_mountroot() at all -- an unverified Normal boot wearing a
+# Secure cmdline. Fail closed here, in init-top, before any boot script
+# runs: exactly one boot= token, and it must be boot=marock. The shipped
+# installer Secure path (boot=live marock.mode=secure, no
+# marock.secure=1) is a different contract and is not touched.
 
 case $1 in
 prereqs)
@@ -19,8 +29,21 @@ prereqs)
     ;;
 esac
 
-case " $(cat /proc/cmdline 2>/dev/null) " in
-*" marock.secure=1 "*)
+_marock_secure=0
+_marock_boot_count=0
+_marock_boot_value=
+# shellcheck disable=SC2013 # deliberate word splitting of cmdline tokens
+for _marock_tok in $(cat /proc/cmdline 2>/dev/null); do
+    case $_marock_tok in
+        marock.secure=1) _marock_secure=1 ;;
+        boot=*)
+            _marock_boot_count=$((_marock_boot_count + 1))
+            _marock_boot_value=${_marock_tok#boot=}
+            ;;
+    esac
+done
+
+if [ "$_marock_secure" = 1 ]; then
     panic() {
         echo "marock: fatal early-boot error in Secure Mode; powering off (no rescue shell)." >&2
         sync 2>/dev/null || true
@@ -28,5 +51,13 @@ case " $(cat /proc/cmdline 2>/dev/null) " in
         poweroff -f 2>/dev/null || true
         while :; do sleep 3600; done
     }
-    ;;
-esac
+    if [ "$_marock_boot_count" -ne 1 ] ||
+        [ "$_marock_boot_value" != marock ]; then
+        echo "marock: marock.secure=1 without exactly one boot=marock; refusing unverified fallback boot, powering off." >&2
+        sync 2>/dev/null || true
+        sleep 5 2>/dev/null || true
+        poweroff -f 2>/dev/null || true
+        while :; do sleep 3600; done
+    fi
+fi
+unset _marock_secure _marock_boot_count _marock_boot_value _marock_tok

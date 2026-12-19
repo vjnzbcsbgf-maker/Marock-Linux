@@ -6,6 +6,106 @@ versioning is pre-1.0 and experimental until the release gates in
 `audits/final-audit.md` pass (see `docs/product/release-engineering.md`).
 **No release so far is stable, audited, or Secure-Boot-claimed.**
 
+## [Unreleased]
+
+### Added
+- dm-verity enforced in Secure Mode: wizard builds the hash tree and
+  a signed manifest v2 (per-install Ed25519 key inside encrypted
+  BOOT — integrity against a SYSTEM-only writer, not release
+  authenticity; Mario's offline key remains the gate), and
+  secure-unlock verifies signature + full tree fail-closed before
+  exposing the verified squashfs. Authenticated anti-rollback and
+  physical Lenovo evidence remain pending; this is Unreleased-tree
+  behavior, not present in the shipped 0.3.0-experimental image.
+  ISO Setup/Secure marker entries and `break=` now fail closed via an
+  init-top guard.
+- Daemon presence confirmation: destructive/deprotecting actions
+  require a single-use code (90 s, bound to action+params+uid+pid)
+  shown only in a verified Marock GUI or on the console tty; uid 1000
+  alone no longer suffices. All GUIs share the `marock.confirm` client.
+  Correction (audit 300, G-04 reopened — not closed): an earlier version
+  delivered the code in a session-bus notification body and claimed other
+  session clients could not eavesdrop. That was false — any same-uid
+  process can `BecomeMonitor`/eavesdrop on the session bus and capture
+  the code, then answer from its own bound pid. The code now never
+  travels over the session bus; notifications are code-less alerts only.
+  Still pending: real session-bus monitor test, updating the one test
+  that still expects the old channel (`test_channel_order_and_gui_gate`
+  currently fails, suite 21/22 — it encodes the insecure behavior), and
+  real-GNOME/Lenovo evidence. G-04 stays reopened until all three land.
+- init-bottom fail-closed in Secure Mode (poweroff loop if the
+  armor layer is incomplete); Normal Mode boots with an
+  unmistakable ARMOR-DEGRADED marker.
+- Backup daemon+GUI wiring (6 actions, typed RESTAURAR/PODAR plus
+  presence code), symlink-chain closure, ephemeral GNUPGHOME.
+- MOK guided enrollment/verification with evidence (`mok.py`);
+  `protected` stays false until a MOK-signed boot chain exists.
+- Duress PIN minimum unified to 6; BOOT key-slot inventory in GUI.
+- Release signing tooling, fail-closed (no key exists yet, nothing is
+  signed): one offline Ed25519/OpenSSL scheme for `SHA256SUMS`,
+  `release-metadata.json` and the update manifest, superseding the
+  GPG/minisign proposals. `sign-release.sh` refuses in-repo or
+  open-permission keys and publishes nothing on failure;
+  `verify-release.sh` requires signatures pinned by out-of-band
+  fingerprint (`--allow-unsigned` is explicit and labeled UNSIGNED);
+  `updates.py` pins `key_id` and fails before any network fetch
+  without the ceremony pin. Mario's air-gapped key ceremony
+  (generation, backups, rotation, revocation) documented in
+  `docs/product/release-signing-ceremony.md`.
+
+### Fixed
+- G-31 (P0, fix in tree, proof pending): `block_installer_fallback` in
+  `marock-secure-unlock` demanded a long 8-4-4-4-12 UUID for MAROCKLIVE,
+  but MAROCKLIVE is FAT32 and blkid reports the short volume serial
+  (`XXXX-XXXX`, e.g. `4D41-524C`), so the guard always failed and Secure
+  Mode died after verification in the real provisioned layout
+  (ESP+MAROCKLIVE+BOOT+SYSTEM on one stick). The tree now accepts the FAT
+  serial format (without widening the LUKS/ext `is_uuid` check), writes it
+  verbatim to `devices-already-tried-to-mount`, and blocks every
+  MAROCKLIVE present. The test stub now returns the realistic short
+  serial `4D41-524C` and requires success (installer suite: 38 tests OK,
+  1 skipped, 2026-12-18). Still pending: QEMU and physical Lenovo Secure
+  re-runs in the real provisioned layout — unit-green is not hardware
+  proof, so G-31 is not yet closed.
+- G-32 (P1, fix in tree, proof pending): the wizard summary claimed the
+  BOOT/SYSTEM/PERSIST space was overwritten, but only the first/last
+  16 MiB were zeroed, so old plaintext from a reused stick could remain
+  readable in raw form inside the encrypted partitions (worst in PERSIST,
+  never opened after `luksFormat`). The wizard now overwrites each whole
+  partition with zeros before `luksFormat`, with readback checks, and the
+  summary states the honest limits: logical overwrite only (flash
+  wear-leveling may retain unreachable cells), unassigned space untouched.
+  A seeded-pattern unit test over a partition interior passes
+  (`test_wipe_overwrites_whole_partition_interior`). Still pending: QEMU
+  seeded-pattern provisioning test, real wipe timing on the
+  Kingston/Lenovo, and an explicit decision on unassigned-space erasure
+  (offer it explicitly or document it before CREATE; never promise it
+  by default).
+- G-33 (P1, coverage added, proof pending): `offer_interrupted_cleanup`
+  (`BORRAR`), `find_installer`, `validate_installer`,
+  `revalidate_installer`, `provision_partitions` and `free_mib` had only
+  text asserts; the recovery path from the real Lenovo failure of
+  2026-12-17 never ran automated. They now have behavioral tests with
+  PATH stubs (blkid/parted/mount/…): `BORRAR` happy path deletes in
+  order, and marker present, unreadable ESP, foreign partlabel, changed
+  identity, or a non-`BORRAR` answer never call `parted rm`; duplicate
+  MAROCKLIVE/MAROCKESP labels are rejected. Still pending: QEMU
+  `wizard-interrupted` mode, wizard recovery/persistence branches with
+  real answers (QEMU happy path answers `n`/`n`), and the physical
+  Lenovo run — stub-green does not prove kernel/udev timing.
+
+### Known limits (Unreleased)
+- Internal final audit remains **NO-GO** for stable/release/sale claims:
+  no stable label, no external audit, no release signing key (G-03), ESP
+  unauthenticated until a MOK-signed chain is proven (G-01, `protected`
+  stays false), G-04 reopened above, G-31/G-32/G-33 fixed-or-covered in
+  tree but awaiting QEMU/physical proof, and full physical Lenovo
+  evidence (wizard, Secure, Normal, BORRAR, negatives) still missing.
+  No paid/premium offer exists while this verdict stands, and no
+  valuation is claimed; the GPL permits charging for hardware, support
+  or verification, never for closing the source. Open gaps:
+  `docs/product/grietas.md`.
+
 ## [0.3.0-experimental] — Apps & armor (2026-12-17)
 
 ### Added

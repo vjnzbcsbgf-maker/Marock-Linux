@@ -43,6 +43,10 @@ from pathlib import Path
 
 
 def newc_entry(name: str, mode: int, data: bytes, mtime: int, ino: int) -> bytes:
+    # newc fields are 8 hex digits: a >4 GiB file (or huge ino) would
+    # silently widen a field and corrupt every following entry.
+    if len(data) > 0xFFFFFFFF or ino > 0xFFFFFFFF:
+        sys.exit(f"error: entry too large for newc format: {name}")
     name_b = name.encode("utf-8") + b"\0"
     fields = [ino, mode, 0, 0, 1, mtime, len(data), 0, 0, 0, 0,
               len(name_b), 0]
@@ -68,8 +72,13 @@ def canonical_mode(st_mode: int) -> int:
 def build_archive(src_dir: Path, prefix: str, epoch: int) -> bytes:
     if not 0 <= epoch <= 0xFFFFFFFF:
         sys.exit(f"error: epoch out of newc range: {epoch}")
-    prefix = prefix.strip("/")
-    if prefix and (".." in prefix.split("/") or "\\" in prefix):
+    # Strict, no strip("/") masking: "/etc", "etc/" and "/" must not
+    # silently become "etc"/"etc"/"" (archive at the initrd root).
+    # Callers pass "" or a plain relative path like "marock".
+    if prefix and (prefix.startswith("/") or prefix.endswith("/")
+                   or "\\" in prefix
+                   or any(part in ("", ".", "..")
+                          for part in prefix.split("/"))):
         sys.exit(f"error: unsafe prefix: {prefix!r}")
 
     def arcname(p: Path) -> str:
@@ -117,10 +126,14 @@ def build_archive(src_dir: Path, prefix: str, epoch: int) -> bytes:
 
 # Entries that must ship executable or boot silently loses Marock.
 EXEC_REQUIRED = {
+    "scripts/init-top/0050-marock-guard",
     "scripts/init-bottom/0060-marock-apps",
     "scripts/init-premount/0050-marock",
     "usr/bin/marock-wizard",
     "usr/bin/marock-secure-unlock",
+    "usr/sbin/cryptsetup",
+    "usr/sbin/veritysetup",
+    "usr/bin/openssl",
 }
 
 
@@ -139,6 +152,8 @@ def verify_archive(archive: bytes) -> None:
             sys.exit(f"error: bad newc magic at offset {off}")
         fields = [int(header[6 + i * 8:14 + i * 8], 16) for i in range(13)]
         mode, filesize, namesize = fields[1], fields[6], fields[11]
+        if namesize < 1 or off + 110 + namesize > len(archive):
+            sys.exit(f"error: bad newc namesize at offset {off}")
         name_start = off + 110
         name = archive[name_start:name_start + namesize - 1].decode(
             "utf-8", "surrogateescape")
@@ -146,6 +161,8 @@ def verify_archive(archive: bytes) -> None:
         data_start += -data_start % 4
         if name == "TRAILER!!!":
             break
+        if name in entries:
+            sys.exit(f"error: duplicate newc entry: {name}")
         entries[name] = mode
         off = data_start + filesize
         off += -off % 4
@@ -155,9 +172,15 @@ def verify_archive(archive: bytes) -> None:
         if required in entries and entries[required] != 0o100755:
             sys.exit(f"error: {required} ships mode "
                      f"{oct(entries[required])}, expected 0o100755")
-    if "scripts/init-bottom/0060-marock-apps" in entries \
-            and "scripts/init-bottom/ORDER" not in entries:
-        sys.exit("error: init-bottom hook without ORDER entry")
+    for hook, order in (
+            ("scripts/init-top/0050-marock-guard",
+             "scripts/init-top/ORDER"),
+            ("scripts/init-premount/0050-marock",
+             "scripts/init-premount/ORDER"),
+            ("scripts/init-bottom/0060-marock-apps",
+             "scripts/init-bottom/ORDER")):
+        if hook in entries and order not in entries:
+            sys.exit(f"error: {hook} without ORDER entry")
 
 
 def main() -> int:
@@ -168,12 +191,23 @@ def main() -> int:
                     help="path prefix inside the archive (default: empty, "
                          "archives at the initrd root; a forgotten prefix "
                          "must never bury hooks under /marock/)")
-    ap.add_argument("--epoch", type=int,
-                    default=int(os.environ.get("SOURCE_DATE_EPOCH", "0")))
+    try:
+        env_epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
+    except ValueError:
+        sys.exit("error: SOURCE_DATE_EPOCH is not an integer: "
+                 f"{os.environ.get('SOURCE_DATE_EPOCH')!r}")
+    ap.add_argument("--epoch", type=int, default=env_epoch)
     args = ap.parse_args()
 
     if not args.src_dir.is_dir():
         sys.exit(f"error: {args.src_dir} is not a directory")
+    # Output inside the source tree would archive (and then truncate)
+    # a source file: nondeterministic and destructive. Refuse.
+    src_resolved = args.src_dir.resolve()
+    out_resolved = args.output.resolve()
+    if out_resolved == src_resolved or src_resolved in out_resolved.parents:
+        sys.exit(f"error: output {args.output} is inside source tree "
+                 f"{args.src_dir}; refusing")
 
     archive = build_archive(args.src_dir, args.prefix, args.epoch)
     verify_archive(archive)

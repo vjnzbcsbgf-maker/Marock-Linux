@@ -181,7 +181,8 @@ LUKS_COMMON=(--type luks2 --cipher aes-xts-plain64 --key-size 512 --hash sha512 
 
 printf '%s' "${boot_pass}" >"${WORK}/boot.key"
 chmod 600 "${WORK}/boot.key"
-head -c 1 /dev/random >/dev/null 2>&1 || true  # CRNG-ready gate
+head -c 1 /dev/random >/dev/null 2>&1 \
+    || die "kernel entropy unavailable (/dev/random); refusing to mint keyfile"
 head -c 64 /dev/urandom >"${WORK}/system.keyfile"
 chmod 600 "${WORK}/system.keyfile"
 [ "$(wc -c <"${WORK}/system.keyfile")" -eq 64 ] || die "keyfile generation failed"
@@ -249,7 +250,7 @@ set default=0
 menuentry "Marock Linux — Secure Mode" --unrestricted --class marock {
     echo "Marock Secure Mode: initramfs will verify signed manifest + dm-verity,"
     echo "then unlock SYSTEM with the keyfile from this encrypted BOOT partition."
-    linux /vmlinuz boot=live config nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace lockdown=integrity iommu=force pti=on debugfs=off marock.mode=secure marock.system_uuid=${system_uuid} marock.require_verity=1 marock.require_manifest=1 quiet
+    linux /vmlinuz boot=live config nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace lockdown=integrity iommu=force pti=on debugfs=off panic=0 marock.mode=secure marock.system_uuid=${system_uuid} marock.require_verity=1 marock.require_manifest=1 quiet
     initrd /initrd.img
 }
 menuentry "Marock Linux — Normal Mode (upstream Tails behavior)" --unrestricted --class marock {

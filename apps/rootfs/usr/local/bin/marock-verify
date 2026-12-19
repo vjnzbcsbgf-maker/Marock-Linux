@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Marock Linux contributors
 """Marock Verify — verifica una imagen descargada antes de flashear (GUI Gtk3).
@@ -16,7 +16,8 @@ un canal independiente.
 
 Modo CLI sin ventana: marock-verify --check IMAGEN [--sha256 HEX]
 [--sums SHA256SUMS] [--sbom sbom.json] [--manifest manifest.json]
-[--sig SHA256SUMS.sig --pubkey release-key.pub]
+[--sig SHA256SUMS.sig --pubkey release-key.pub
+--fingerprint HEX64]
 (código de salida 0 solo si el veredicto es ok-*).
 """
 import argparse
@@ -25,7 +26,11 @@ import sys
 import threading
 
 for _p in ("/usr/local/lib",
-           os.path.join(os.path.dirname(os.path.abspath(__file__)),
+           os.path.join(os.getcwd(), "apps", "rootfs", "usr",
+                        "local", "lib"),
+           os.path.join(os.path.dirname(os.path.abspath(
+                        globals().get("__file__",
+                                      "/usr/local/bin/marock"))),
                         "..", "lib")):
     if os.path.isdir(os.path.join(_p, "marock")) and _p not in sys.path:
         sys.path.insert(0, os.path.normpath(_p))
@@ -48,7 +53,8 @@ def run_cli(args):
             args.check, expected_sha256=args.sha256,
             sums_path=args.sums, sbom_path=args.sbom,
             manifest_path=args.manifest, sig_path=args.sig,
-            pubkey_path=args.pubkey)
+            pubkey_path=args.pubkey,
+            expected_fingerprint=args.fingerprint)
     except verify.VerifyError as exc:
         print("✗ %s" % exc)
         return 1
@@ -163,6 +169,22 @@ def run_gui():
     hash_row.pack_start(hash_entry, True, True, 0)
     box.pack_start(hash_row, False, False, 0)
 
+    fp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    fp_lbl = Gtk.Label(xalign=0)
+    fp_lbl.set_text_with_mnemonic("_Huella de la clave (pegar)")
+    fp_lbl.set_size_request(190, -1)
+    fp_row.pack_start(fp_lbl, False, False, 0)
+    fp_entry = Gtk.Entry()
+    fp_entry.set_placeholder_text(
+        "SHA-256 de la clave pública, de un canal independiente")
+    fp_lbl.set_mnemonic_widget(fp_entry)
+    fp_entry.get_accessible().set_name(
+        "Huella esperada de la clave pública de release, 64 "
+        "caracteres hexadecimales, confirmada por un canal "
+        "independiente")
+    fp_row.pack_start(fp_entry, True, True, 0)
+    box.pack_start(fp_row, False, False, 0)
+
     progress = Gtk.ProgressBar(show_text=True)
     progress.set_text("Listo")
     progress.get_accessible().set_name("Progreso de la verificación")
@@ -238,6 +260,7 @@ def run_gui():
             manifest_path=choosers["manifest"].get_filename(),
             sig_path=choosers["sig"].get_filename(),
             pubkey_path=choosers["pubkey"].get_filename(),
+            expected_fingerprint=fp_entry.get_text().strip() or None,
             progress=lambda f: GLib.idle_add(
                 _set_progress, progress, f),
             cancel=lambda: state["cancel"])
@@ -291,6 +314,10 @@ def main(argv=None):
     parser.add_argument("--manifest", metavar="manifest.json")
     parser.add_argument("--sig", metavar="SHA256SUMS.sig")
     parser.add_argument("--pubkey", metavar="release-key.pub")
+    parser.add_argument("--fingerprint", metavar="HEX64",
+                        help="huella esperada de la clave pública "
+                             "(confirmada por un canal independiente); "
+                             "sin ella nunca hay veredicto ok-signed")
     args = parser.parse_args(argv)
     if args.check:
         return run_cli(args)

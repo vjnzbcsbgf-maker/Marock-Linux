@@ -94,16 +94,21 @@ def header_lines(style, newline):
 
 
 def insert_header(text, style):
-    newline = "\r\n" if text.startswith("#!") and "\r\n" in text[:200] \
-        else "\n"
+    newline = "\r\n" if "\r\n" in text[:200] else "\n"
     header = header_lines(style, newline)
     lines = text.splitlines(keepends=True)
     index = 0
     if lines and lines[0].startswith("#!"):
         index = 1
-    elif style == "xml" and lines and lines[0].startswith("<?xml"):
+    elif style == "xml" and lines and \
+            lines[0].lstrip("\ufeff").startswith("<?xml"):
+        # Header before the XML declaration (or its BOM) would make
+        # the SVG not well-formed.
         index = 1
-    # Keep a Python encoding cookie in the first two lines.
+    # Keep a Python encoding cookie within the first two lines: it may
+    # be line 1 (no shebang) or line 2 (after shebang). Inserting the
+    # two header lines before a line-1 cookie would push it to line 3,
+    # where CPython no longer honours it.
     if index < len(lines) and "coding" in lines[index][:40] \
             and lines[index].lstrip().startswith("#"):
         index += 1
@@ -111,8 +116,13 @@ def insert_header(text, style):
     return "".join(lines)
 
 
-def iter_candidates(root):
-    for dirpath, dirnames, filenames in os.walk(root):
+def iter_candidates(root, errors=None):
+    def onerror(exc):
+        # An unreadable directory must not make --check pass by
+        # silently skipping every file under it.
+        if errors is not None:
+            errors.append(str(exc))
+    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
         dirnames[:] = sorted(
             d for d in dirnames if d not in EXCLUDE_DIRS)
         for name in sorted(filenames):
@@ -141,9 +151,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = os.path.abspath(args.root)
 
+    if not os.path.isdir(root):
+        print("error: --root is not a directory: %s" % root,
+              file=sys.stderr)
+        return 2
     changed, present, missing, conflicts, skipped = [], 0, [], [], []
-    for rel, path, style, head in iter_candidates(root):
-        first = head.decode("utf-8", errors="replace")
+    walk_errors = []
+    for rel, path, style, head in iter_candidates(root, walk_errors):
+        # A header lives in the first lines; an SPDX mention deep in a
+        # docstring/string is not a header and must not pass --check.
+        first = "\n".join(
+            head.decode("utf-8", errors="replace").splitlines()[:10])
         if "SPDX-License-Identifier:" in first:
             if "SPDX-License-Identifier: %s" % SPDX_ID in first:
                 present += 1
@@ -154,6 +172,14 @@ def main(argv=None):
             missing.append(rel)
             continue
         if args.dry_run:
+            # Validate decodability so "would add" matches what a
+            # real run would do (non-UTF-8 files are skipped there).
+            try:
+                with open(path, "r", encoding="utf-8", newline="") as fh:
+                    fh.read()
+            except (OSError, UnicodeDecodeError) as exc:
+                skipped.append("%s (%s)" % (rel, exc))
+                continue
             changed.append(rel)
             continue
         try:
@@ -162,15 +188,27 @@ def main(argv=None):
         except (OSError, UnicodeDecodeError) as exc:
             skipped.append("%s (%s)" % (rel, exc))
             continue
-        # Re-check on the full text: another agent may have edited the
-        # file between the walk and now.
-        if "SPDX-License-Identifier:" in text[:4096]:
+        # Re-check the head: another agent may have edited the file
+        # between the walk and now.
+        if "SPDX-License-Identifier:" in "\n".join(
+                text.splitlines()[:10]):
             present += 1
             continue
-        with open(path, "w", encoding="utf-8", newline="") as fh:
+        # O_NOFOLLOW: never write through a symlink swapped in after
+        # the walk. Same inode, so mode/ownership are preserved.
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+        except OSError as exc:
+            skipped.append("%s (%s)" % (rel, exc))
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.seek(0)
+            fh.truncate()
             fh.write(insert_header(text, style))
         changed.append(rel)
 
+    for err in walk_errors:
+        print("unreadable (not checked): %s" % err)
     for rel in conflicts:
         print("conflict (different SPDX id, untouched): %s" % rel)
     for rel in skipped:
@@ -180,14 +218,14 @@ def main(argv=None):
             print("missing SPDX header: %s" % rel)
         print("spdx check: %d present, %d missing, %d conflicts"
               % (present, len(missing), len(conflicts)))
-        return 1 if (missing or conflicts) else 0
+        return 1 if (missing or conflicts or walk_errors) else 0
     verb = "would add" if args.dry_run else "added"
     for rel in changed:
         print("%s: %s" % (verb, rel))
     print("spdx: %s header to %d files, %d already present, "
           "%d conflicts, %d skipped"
           % (verb, len(changed), present, len(conflicts), len(skipped)))
-    return 1 if conflicts else 0
+    return 1 if (conflicts or walk_errors) else 0
 
 
 if __name__ == "__main__":

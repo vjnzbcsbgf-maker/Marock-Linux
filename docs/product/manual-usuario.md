@@ -1,7 +1,7 @@
 # Manual de usuario — Marock Linux
 
 > **Estado: experimental.** Marock Linux está derivado de Tails 7.19.1 y
-> todavía no es un producto auditado ni «stable». Este manual describe lo
+> todavía no es un producto auditado externamente ni «stable». Este manual describe lo
 > que el sistema hace hoy, con sus límites honestos. Léelo completo antes
 > de confiar datos importantes a Marock.
 
@@ -10,8 +10,7 @@
 ## 1. Qué es Marock Linux
 
 Marock Linux es un sistema operativo *live* (arranca desde USB, sin
-instalarse en el disco de la computadora) derivado de Tails, pensado para
-enfocado en privacidad:
+instalarse en el disco de la computadora) derivado de Tails, enfocado en privacidad:
 
 - **Amnésico por defecto**: al apagar, la sesión desaparece. Nada se
   guarda salvo que tú crees y desbloquees la persistencia cifrada.
@@ -40,8 +39,9 @@ arranque cifrado y las herramientas de control descritas aquí.
 - No tiene contraseña maestra ni de recuperación por defecto. Si
   olvidas tu contraseña y no creaste slot de recuperación, los datos
   cifrados se pierden. Por diseño.
-- No afirma Secure Boot hasta que enrolas la llave MOK de Marock
-  (ver §11).
+- No afirma Secure Boot: enrolar una MOK con el flujo guiado **no**
+  basta hoy para autenticar `grub.cfg`, la línea de comandos, el
+  initrd ni el squashfs (ver §11).
 - Anti-Chupón es contabilidad y denegación transparente sobre la
   imposición de Tor de Tails: nunca salta Tor ni evade cobros o
   controles de telecomunicaciones.
@@ -73,8 +73,10 @@ cerrados hasta que tú pidas abrirlos desde las apps.
   L340-15API, Ryzen 7 3700U / Vega 10; otras x86_64 compatibles pueden
   funcionar, sin probar).
 - USB de **16 GB o más** para la imagen instaladora (el wizard usa el
-  espacio libre para las particiones cifradas). **Todo lo que haya en
-  la USB se borra.**
+  espacio libre para las particiones cifradas). **Flashear destruye el
+  acceso a lo que hubiera en la USB**, pero no sobrescribe físicamente
+  todo el medio: el espacio que quede sin asignar puede conservar datos
+  viejos recuperables (ver paso 4 de §3.3).
 - Una computadora de confianza para verificar la descarga.
 
 ### 3.1 Descarga y verifica
@@ -118,14 +120,36 @@ En Linux/macOS: `sha256sum <archivo>` y compara contra `SHA256SUMS`.
    - **Persistencia cifrada opcional**, con su propia contraseña,
      apagada por defecto.
    - Escribe `CREATE` para confirmar.
-4. El wizard provisiona BOOT + SYSTEM cifrados (LUKS2) en el espacio
-   libre y copia el sistema (~1.8 GB, unos minutos). **No desconectes
-   la USB ni apagues.**
+4. El wizard sobrescribe enteras con ceros BOOT, SYSTEM y PERSIST
+   (si la pediste) antes de cifrarlas con LUKS2 y copia el sistema
+   (~1.8 GB). En una USB lenta la sobrescritura añade varios minutos:
+   conecta la corriente. **No desconectes la USB ni apagues.**
+   Es una sobrescritura *lógica*: el wear-leveling de la memoria
+   flash puede retener celdas viejas inalcanzables, así que no es
+   una garantía de borrado físico de una USB reutilizada. El espacio
+   libre fuera de esas particiones no se toca y puede conservar
+   datos anteriores recuperables; si la USB guardó algo sensible,
+   usa una nueva o hazle un borrado seguro verificable antes.
 5. Al terminar verás «SETUP COMPLETE»; Enter y el equipo se apaga.
 
 Si el wizard falla, deja un archivo `marock-wizard.log` en la
-partición MAROCKESP. **No reintentes el wizard si ya provisionó** sin
-revisar antes ese log.
+partición MAROCKESP; guarda una foto de la pantalla exacta y ese log.
+
+**Instalación interrumpida (corte de luz, apagado a mitad):** al volver
+a entrar en **First-Boot Setup**, si el wizard detecta particiones
+Marock a medias y la ESP **no** tiene el marcador de «ya
+provisionada», te ofrecerá escribir `BORRAR` para borrar **solo** esas
+particiones interrumpidas (BOOT/SYSTEM/PERSIST parciales; no toca ESP
+ni MAROCKLIVE) y reintentar sin reflashear. Verifica antes la
+identidad del disco que muestra en pantalla — si no se reporta como
+extraíble, confirma que es tu USB y no un disco interno. Borrar una
+persistencia interrumpida destruye su contenido, y cancelar después de
+`BORRAR` no la restaura. Si en cambio dice que la USB **ya está
+provisionada** (marcador presente), no uses Setup: arranca en Secure
+Mode. Si no puede leer la ESP o la identidad cambia, se niega a borrar
+(fail-closed): no fuerces nada, reflashea desde una imagen verificada.
+Este flujo de recuperación aún no tiene evidencia completa en la
+Lenovo física; trátalo como experimental.
 
 ### 3.4 Arranques siguientes
 
@@ -145,7 +169,32 @@ revisar antes ese log.
 2. Conéctate a Wi-Fi como en Tails. Todo saldrá por Tor.
 3. Abre **Actividades → carpeta Marock** para ver las apps.
 4. **Bluetooth arranca apagado** por defecto; se revive solo para la
-   sesión desde la página de privacidad.
+   sesión desde la página de privacidad. Cámara, micrófono y
+   ubicación **no** nacen apagados por defecto: apágalos en la página
+   de privacidad si no los vas a usar (y tapa la cámara para máxima
+   certeza).
+
+### Confirmación de presencia
+
+Las acciones destructivas o que *desprotegen* (borrar persistencia,
+bajar el firewall, encender cámara/micrófono/GPS/Bluetooth, restaurar
+red o killswitch, configurar el Duress, fijar relays/países Tor,
+restaurar o podar backups…) exigen un **código de un solo uso** que
+caduca en 90 segundos, admite 3 intentos y está atado a la acción y
+sus parámetros. El código se muestra solo en la GUI Marock verificada
+o en la consola (tty); **nunca viaja en una notificación** (cualquier
+proceso de tu sesión podría monitorizar el bus de sesión y leerla:
+la notificación, si aparece, es solo un aviso sin código). Escribir
+palabras como `BORRAR`, `RESTAURAR` o `PODAR` es solo un seguro
+contra errores de tecleo, no la autorización. Antes de teclear el
+código, comprueba que la acción descrita es exactamente la que tú
+iniciaste; si te piden un código que no provocaste tú, ignóralo:
+nada se ejecutará. Sin canal seguro de entrega, la acción se rechaza
+(fail-closed); nunca «cae» a enviar el código por notificación. Este
+canal fue rediseñado tras detectarse que la notificación era
+capturable por otros procesos de la sesión, y aún faltan la prueba
+con bus de sesión real y la evidencia en una sesión GNOME real en la
+Lenovo: no lo des por probado.
 
 > Si el daemon de Marock no está corriendo, las apps muestran el error
 > y **no simulan éxito**. Esa es la conducta correcta.
@@ -242,7 +291,8 @@ los presets de Tails (bookmarks, impresoras, etc. automáticos).
 
 ### 5.7 Marock Duress PIN
 
-PIN de emergencia. Al configurarlo puedes activar opcionalmente el
+PIN de emergencia de **6 a 12 dígitos**. Al configurarlo puedes
+activar opcionalmente el
 **borrado de la persistencia** al dispararse. Al disparar: corta
 radios (`rfkill`), bloquea la sesión, limpia el portapapeles, borra la
 persistencia si lo activaste y **apaga el equipo**.
@@ -313,6 +363,10 @@ Multiperfil GUI. Perfiles incluidos:
 | **Anti-ISP** | Firewall Secure, rastreo apagado, bridges Snowflake, rotación 10 min. Requiere bridges configurados en la bienvenida. |
 | **Ubicación cambiante** | Firewall Secure, rastreo apagado, rotación 3 min con salida aleatoria. |
 
+Ojo: aplicar el perfil **Normal** enciende cámara, micrófono y
+Bluetooth aunque Bluetooth arranque apagado al encender; es una acción
+tuya explícita, y al reiniciar Bluetooth vuelve a nacer apagado.
+
 Puedes crear **perfiles personalizados** (firewall, bridges, toggles de
 cámara/mic/GPS/Bluetooth, rotación, país de salida, salida aleatoria),
 guardar el estado actual como perfil, aplicar viendo antes qué
@@ -369,6 +423,18 @@ que ni un byte salga fuera de Tor.
 El killswitch corta la red, **no borra datos**: para eso está el
 Duress PIN.
 
+### 5.12 Respaldo cifrado (pestaña Backup)
+
+En **Marock Control Center → Backup** puedes crear respaldos cifrados
+de tu persistencia en **otro** USB, restaurarlos y podar (borrar)
+respaldos viejos. Restaurar y podar son destructivos: exigen el
+código de confirmación de presencia (§4); teclear `RESTAURAR` o
+`PODAR` por sí solo no autoriza nada. Un respaldo que nunca probaste
+restaurar no es un respaldo: haz una restauración de prueba antes de
+depender de él, y nunca guardes la única copia en la misma USB que
+respaldas. Es imprescindible antes de reflashear (§9), porque
+reflashear destruye el acceso a la persistencia.
+
 ---
 
 ## 6. Tor en Marock: qué esperar
@@ -408,10 +474,18 @@ Duress PIN.
 ## 9. Actualizaciones
 
 Marock sigue a Tails: cuando Tails publica una versión de seguridad,
-Marock se reconstruye sobre ella y se verifica por checksum/firma.
+Marock se reconstruye sobre ella. Hoy **no existe clave de firma de
+release de Marock**: `SHA256SUMS` va sin firmar, así que el checksum
+solo prueba que el archivo coincide con ese archivo de hashes, no
+quién lo publicó. Confirma la versión por un canal independiente
+cuando exista uno publicado, y no aceptes imágenes de terceros.
 Actualiza descargando la imagen nueva, verificándola (§3.1) y
-reflasheando; tu persistencia cifrada vive en su partición separada,
-pero **haz respaldo antes** de cualquier reflasheo. No hay
+reflasheando. ⚠ Reflashear el mismo USB **destruye el acceso** a
+BOOT/SYSTEM/persistencia (la imagen reescribe la GPT y el wizard
+recrea las particiones cifradas): la persistencia NO se conserva.
+Antes de reflashear haz una copia cifrada verificada en otro USB
+(pestaña Backup de Marock Control Center) y comprueba que restaura.
+No hay
 actualización automática silenciosa: tú decides cuándo.
 
 ---
@@ -435,6 +509,16 @@ diseño no existe contraseña maestra.
 El portal cautivo necesita DNS/LAN, denegados en Secure/Lockdown.
 Cambia el firewall a Normal, inicia sesión en el portal y vuelve a
 Secure.
+
+**Secure Mode se apaga solo una y otra vez.**
+Es el comportamiento fail-closed: contraseña rechazada tras los
+reintentos, verificación dm-verity/manifiesto que no cuadra, o la capa
+de apps que no se instaló completa. No insistas tecleando la
+contraseña si la pantalla de arranque se ve distinta de lo habitual
+(posible manipulación de la ESP, §11): fotografía la pantalla exacta
+y reprovisiona desde una imagen verificada, restaurando tu respaldo
+cifrado. Normal Mode sigue disponible sin tocar las particiones
+cifradas.
 
 **¿La app dice que el daemon no responde?**
 Las apps no simulan éxito. Reinicia la sesión; si persiste, anota el
@@ -461,14 +545,29 @@ solo para la sesión.
 
 ## 11. Límites honestos y estado del proyecto
 
-- **Experimental, no auditado.** La auditoría interna mantiene
-  NO-GO para llamarlo «stable» hasta completar pruebas físicas de
-  arranque Secure, pruebas negativas/de manipulación, MOK + Secure
-  Boot probado, dm-verity + manifiesto firmado en la ruta Secure,
-  TPM2 y segunda auditoría.
-- **Secure Boot no se afirma** sin enrolar la llave MOK de Marock; la
-  ESP es FAT32 sin cifrar (UEFI lo exige) y su integridad depende de
-  Secure Boot, no del cifrado.
+- **Experimental, no auditado externamente.** La auditoría interna
+  mantiene NO-GO para llamarlo «stable» o venderlo como producto
+  terminado hasta completar, con evidencia: prueba física completa
+  en la Lenovo (wizard, Secure, Normal, negativos), cadena Secure
+  Boot firmada y probada, ceremonia de clave de release offline,
+  auditoría externa y revisión legal.
+- **Secure Boot no se afirma.** El flujo guiado de MOK puede enrolar
+  una llave, pero hoy eso no autentica `grub.cfg`, la línea de
+  comandos, el initrd ni el squashfs: el estado sigue siendo
+  `protected=false`. La ESP es FAT32 sin cifrar (UEFI lo exige); sin
+  cadena firmada, quien tenga la USB un rato puede sustituir el
+  prompt de contraseña (evil-maid). Si el arranque se ve distinto,
+  no escribas tu contraseña.
+- **dm-verity en Secure**: el wizard genera el árbol dm-verity y un
+  manifiesto firmado (Ed25519) y Secure verifica firma y árbol
+  completo antes de exponer el sistema, apagando si algo no cuadra.
+  Pero la clave es **por instalación** y vive dentro del BOOT
+  cifrado: detecta a quien escriba SYSTEM sin tu contraseña, no
+  prueba origen oficial, y quien tenga la contraseña puede extraerla
+  y re-firmar. El anti-rollback autenticado sigue pendiente.
+- **Sin denegabilidad plausible**: las etiquetas de partición y los
+  metadatos LUKS revelan que la USB lleva Marock cifrado aunque
+  nunca lo abras en Normal Mode.
 - Las GUIs están probadas por compilación, `--help` y tests de
   protocolo (156 tests de apps); falta evidencia visual completa en
   sesión GNOME real en la Lenovo.
@@ -483,3 +582,18 @@ Si algo falla, guarda foto de la pantalla exacta, la entrada de
 arranque elegida y cualquier log que el sistema deje
 (`marock-wizard.log` en MAROCKESP si fue el wizard). Eso es lo que
 permite corregirlo sin adivinar.
+
+---
+
+## Licencias y atribución
+
+El código de Marock Linux es GPL-3.0-or-later: puedes usarlo,
+estudiarlo, modificarlo y redistribuirlo —también cobrando por el
+soporte, el hardware o la distribución— siempre que entregues el
+código fuente correspondiente bajo la misma licencia; la GPL no
+permite cerrar el código derivado. Marock deriva de Tails
+(GPL-3.0-or-later, © los desarrolladores de Tails) e incluye paquetes
+Debian bajo sus propias licencias; ver `LICENSES/` en el árbol fuente.
+Marock Linux es un proyecto independiente, sin afiliación ni respaldo
+del proyecto Tails ni de The Tor Project; «Tails» y «Tor» son marcas
+de The Tor Project, Inc., citadas solo para describir el origen.

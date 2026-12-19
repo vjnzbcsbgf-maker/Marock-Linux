@@ -61,7 +61,7 @@ while [[ $# -gt 0 ]]; do
         --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
         --dry-run)        DRY_RUN=1; shift ;;
         -h|--help)        usage; exit 0 ;;
-        *) die "unknown argument: $1 (see --help)" ;;
+        *) die "unknown argument (see --help)" ;;
     esac
 done
 
@@ -69,7 +69,14 @@ done
     || { usage >&2; die "missing required arguments"; }
 for f in "$SHIM" "$MM" "$GRUB" "$UKI" "$CERT"; do
     [[ -f $f ]] || die "input not found: $f"
+    [[ -s $f ]] || die "input is empty: $f"
 done
+OUT=${OUT%/}
+[[ -n $OUT ]] || die "--out must not be the filesystem root"
+[[ ! -L $OUT ]] || die "--out is a symlink: $OUT (refusing to assemble through it)"
+if [[ -e $OUT && ! -d $OUT ]]; then
+    die "--out exists and is not a directory: $OUT"
+fi
 [[ -z $CER || -f $CER ]] || die "input not found: $CER"
 command -v sbverify >/dev/null 2>&1 || die "sbverify not installed (package: sbsigntool)"
 command -v openssl >/dev/null 2>&1 || die "openssl not installed"
@@ -91,7 +98,13 @@ if [[ -n $CER ]]; then
     echo "  ok      --cer matches --cert fingerprint"
 fi
 if openssl x509 -in "$CERT" -noout -checkend 0 >/dev/null 2>&1; then :; else
-    die "signing certificate is expired (or not yet valid); re-sign with a current cert"
+    die "signing certificate is expired; re-sign with a current cert"
+fi
+cert_start=$(openssl x509 -in "$CERT" -noout -startdate 2>/dev/null | cut -d= -f2-)
+cert_start_epoch=$(date -d "$cert_start" +%s 2>/dev/null) \
+    || die "cannot parse signing certificate start date"
+if (( cert_start_epoch > $(date +%s) + 3600 )); then
+    die "signing certificate is not yet valid (starts $cert_start); re-sign with a current cert"
 fi
 
 fail=0
@@ -129,6 +142,20 @@ done
 echo "  note    shim+mmx64.efi must come from the same vendor package"
 check_signed "grub" "$GRUB" "$CERT"
 check_signed "uki" "$UKI" "$CERT"
+
+if [[ $fail -eq 0 ]]; then
+    # A correctly signed UKI can still be the wrong UKI (no Secure
+    # contract, zero/duplicate system_uuid, secret or debug override in
+    # .cmdline): sbverify cannot see that. Gate on verify-uki too; a
+    # contract failure is a hard refusal, not covered by --allow-unsigned
+    # (which only excuses signature failure on test trees).
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    if ! "$script_dir/verify-uki.sh" --uki "$UKI" --cert "$CERT" \
+            --require-signature; then
+        die "UKI verifies against the cert but fails the Secure cmdline/section contract (see verify-uki output above); refusing to assemble stage-0"
+    fi
+    echo "  ok      uki Secure cmdline contract (verify-uki)"
+fi
 
 if [[ $fail -eq 1 ]]; then
     if [[ $ALLOW_UNSIGNED -eq 1 ]]; then
@@ -180,7 +207,11 @@ One or more binaries failed signature verification. It provides NO
 Secure Boot protection and must not be shipped as signed stage-0.
 EOF
 fi
-( cd "$STAGE_TMP" && find EFI -type f -print0 | sort -z | xargs -0 sha256sum ) \
+# Hash every shipped file except the hash list itself, including the
+# fingerprint card and any UNSIGNED-WARNING: removing the warning must
+# be as detectable as swapping a binary.
+( cd "$STAGE_TMP" && find . -type f ! -name stage0-sha256.txt -print0 \
+    | sort -z | xargs -0 sha256sum | sed 's|  \./|  |' ) \
     > "$STAGE_TMP/stage0-sha256.txt"
 # $OUT was verified absent-or-empty above; remove the empty shell, rename.
 rmdir "$OUT" 2>/dev/null || true

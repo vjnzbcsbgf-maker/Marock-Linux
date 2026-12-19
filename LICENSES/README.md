@@ -51,12 +51,24 @@ closed-source firmware is included, and "Tails" is a Tor Project trademark.
 
 Selling Marock as a product: see `docs/product/licensing.md`
 (compliance checklist, firmware commercial-redistribution risk,
-trademark rules, draft source offer).
+trademark rules, draft source offer). The GPL permits charging any
+price for a copy; a premium tier may charge only for hardware,
+preparation/verification, support, warranty of service and a
+disclosed contribution to future audit work — never for exclusive
+software rights, stronger anonymity than the free download, or an
+audit/stable status that does not exist (licensing.md §8.1–§8.2).
+Until the §9 gates pass (per-blob firmware clearance, SPDX gate
+green, completed source offer with zero placeholders, physical
+Secure evidence), distribution stays free and experimental.
 
 ## Files here
 
 - `MAROCK-LICENSE.md` — license grant for Marock's own code.
 - `ATTRIBUTION.md` — required credits and trademark rules.
-- `THIRD-PARTY.md` — inventory of inherited components and where their
-  notices live; to be completed from the extracted 7.19.1 image manifest.
+- `THIRD-PARTY.md` — inventory completed 2026-12-17 from the extracted
+  7.19.1 image (1,868 packages; 25 firmware/microcode packages with
+  license flags). Per-blob firmware clearance (`WHENCE` matching) and
+  lawyer review remain open gates before any sale; until then Marock
+  is 0.3.0-experimental, free distribution only, NO-GO for stable or
+  audited claims (see `docs/product/licensing.md` §8.1/§9).
 - `SOURCE-OFFER.md` — template written offer shipped with binaries.

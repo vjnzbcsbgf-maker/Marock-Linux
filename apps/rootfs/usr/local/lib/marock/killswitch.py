@@ -839,7 +839,17 @@ def log_unlock(passphrase, log_path=None, key_path=LOG_KEY_PATH,
     if _log_key is not None:
         # Already unlocked in this process (setup or unlock): the
         # log now carries this session's pending (unclean) marker,
-        # so recomputing would false-auto-activate.
+        # so recomputing would false-auto-activate. The passphrase
+        # is STILL verified against the on-disk envelope first:
+        # "already unlocked" must not become a no-password oracle
+        # for events/decision to any uid-1000 caller.
+        path, _persistent = _resolve_log_path(log_path)
+        if not os.path.lexists(path):
+            raise ValueError("log cifrado no encontrado")
+        envelope = _read_json_file(path, max_bytes=_MAX_LOG_BYTES)
+        if not isinstance(envelope, dict):
+            raise ValueError("log cifrado corrupto")
+        decrypt_log(envelope, passphrase)  # raises on wrong passphrase
         decision = _boot_decision_cache or dict(
             boot_decision(_log_cache or {}, now),
             should_auto_activate=False)
@@ -881,12 +891,12 @@ def log_unlock(passphrase, log_path=None, key_path=LOG_KEY_PATH,
 
 def log_status(log_path=None):
     path, persistent = _resolve_log_path(log_path)
+    # Status is unauthenticated: configured/unlocked only. Events
+    # and the boot-decision summary require log_unlock with the
+    # passphrase, even when the key is already in daemon memory.
     result = {"ok": True, "configured": os.path.exists(path),
               "path": path, "persistent": persistent,
               "unlocked": _log_key is not None}
-    if _log_cache is not None:
-        result["summary"] = boot_decision(_log_cache)
-        result["events"] = (_log_cache.get("events") or [])[-50:]
     if not persistent:
         result["warning"] = ("sin persistencia desbloqueada el log "
                              "no sobrevive al apagado")

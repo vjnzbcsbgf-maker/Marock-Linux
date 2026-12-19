@@ -243,7 +243,7 @@ class TestGuiEntryPoints(unittest.TestCase):
         with open(DESKTOP, encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn("Name=Marock Perfiles", text)
-        self.assertIn("Exec=marock-profiles", text)
+        self.assertIn("Exec=/usr/bin/python3 -I /usr/local/bin/marock-profiles", text)
         self.assertIn("Categories=System;Security;", text)
 
     def test_gui_compiles_and_help_without_display(self):

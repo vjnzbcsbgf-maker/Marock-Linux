@@ -20,6 +20,25 @@ Security model:
     and outcomes only, printed to stdout for the journal.
   * duress_trigger is rate-limited in the daemon (the duress module may
     enforce its own stricter policy on top).
+  * Destructive / de-protecting actions (persistence_erase, firewall
+    downgrade, enabling camera/mic/gps/bluetooth, restoring network or
+    killswitch, duress_setup, pinning Tor relays/countries, ...) need
+    interactive presence confirmation, polkit-style: uid 1000 plus a
+    public string such as confirm="BORRAR" is NOT enough. The daemon
+    issues a single-use challenge code (90 s expiry, 3 attempts,
+    creation rate-limited, bound to action+params+uid) and shows it
+    only over a channel a same-uid monitor cannot read: first, when
+    the peer process is verified as a root-owned Marock GUI binary,
+    in the socket reply for that GUI to display; else the console
+    tty. The code NEVER travels over the session bus: any uid-1000
+    process can BecomeMonitor/eavesdrop there (default session.conf
+    allows it), so a desktop notification is only a code-less alert
+    that a tty challenge was issued, never a delivery channel.
+    The user types the code back (params challenge_id + confirm_code)
+    in a second request. No delivery channel = fail closed. Benign /
+    protecting-direction actions and actions already authenticated by
+    a current secret (password change, unlock, duress PIN) and root
+    callers need no challenge.
 
 Feature logic lives in sibling modules written by other Marock agents and
 imported defensively from /usr/local/lib/marock/:
@@ -74,6 +93,7 @@ from __future__ import annotations
 import argparse
 import grp
 import hashlib
+import hmac
 import importlib
 import importlib.machinery
 import inspect
@@ -118,10 +138,10 @@ FIREWALL_MODES = ("normal", "secure", "lockdown")
 # Deliberately no "direct"/clearnet mode: it would deanonymize the user
 # (appnet.py refuses it too; keep both layers in agreement).
 APPNET_MODES = ("tor", "nonet")
-APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-PIN_RE = re.compile(r"^[0-9]{4,12}$")
-CC_RE = re.compile(r"^[A-Z]{2}$")
-FP_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
+APP_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+PIN_RE = re.compile(r"[0-9]{6,12}\Z")
+CC_RE = re.compile(r"[A-Z]{2}\Z")
+FP_RE = re.compile(r"[0-9A-Fa-f]{40}\Z")
 RELAY_ROLES = ("exit", "entry", "both")
 BRIDGE_MODES = ("off", "obfs4", "snowflake", "meek")
 # Absolute paths + a fixed minimal environment for every subprocess:
@@ -133,7 +153,7 @@ SUBPROCESS_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
                   "LC_ALL": "C", "LANG": "C"}
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 UPDATE_CHANNELS = ("stable", "experimental")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 # update_verify_artifact hashes as root: without a prefix allowlist a
 # uid-1000 caller could get the SHA-256 of any root-readable file
 # (e.g. /etc/shadow) for offline cracking. Only user download areas.
@@ -156,7 +176,7 @@ DEFINE_NAMES = ("MODE_DNS", "MODE_IPV6", "MODE_LAN", "MODE_ICMP", "MODE_FINAL")
 
 SECRET_KEYS = frozenset(
     {"pin", "current_pin", "passphrase", "old", "new", "current",
-     "recovery"})
+     "recovery", "confirm_code", "identity_path"})
 _SECRET_KEY_HINTS = ("pin", "passphrase", "password", "secret",
                      "token", "credential")
 
@@ -173,18 +193,47 @@ def _clean_text(text, limit: int = 512) -> str:
     return cleaned[:limit]
 
 
+def _collect_secrets(params, depth: int = 0) -> list:
+    """Every secret-looking string in params, nested dicts included."""
+    found = []
+    if depth > 8 or not isinstance(params, dict):
+        return found
+    for key, value in params.items():
+        key_l = str(key).lower()
+        secret_key = key in SECRET_KEYS \
+            or any(h in key_l for h in _SECRET_KEY_HINTS)
+        if secret_key and isinstance(value, str) and len(value) >= 4:
+            found.append(value)
+        elif isinstance(value, dict):
+            found.extend(_collect_secrets(value, depth + 1))
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, dict):
+                    found.extend(_collect_secrets(item, depth + 1))
+                elif secret_key and isinstance(item, str) \
+                        and len(item) >= 4:
+                    found.append(item)
+    return found
+
+
 def _redact(text, params, limit: int = 512) -> str:
     """Strip secret parameter values out of a message before it is
-    logged or returned (a module error must never echo a passphrase)."""
-    out = _clean_text(text, limit)
-    if isinstance(params, dict):
-        for key, value in params.items():
-            key_l = str(key).lower()
-            if (key in SECRET_KEYS
-                    or any(h in key_l for h in _SECRET_KEY_HINTS)) \
-                    and isinstance(value, str) and len(value) >= 4:
-                out = out.replace(value, "[redacted]")
-    return out
+    logged or returned (a module error must never echo a passphrase).
+
+    Redaction runs on the RAW text before cleaning/truncation: a
+    secret crossing the length boundary, or containing tab/newline
+    (which cleaning rewrites), must not leak its visible prefix.
+    The cleaned form of each secret is redacted too."""
+    out = str(text)
+    for value in sorted(set(_collect_secrets(params)),
+                        key=len, reverse=True):
+        out = out.replace(value, "[redacted]")
+        cleaned_secret = "".join(
+            ch if (ch >= " " and ch != "\x7f") else "?"
+            for ch in value)
+        if cleaned_secret != value:
+            out = out.replace(cleaned_secret, "[redacted]")
+    return _clean_text(out, limit)
 
 
 def log(msg: str) -> None:
@@ -250,9 +299,9 @@ def v_app_id(params: dict) -> str:
 
 
 def v_pin(params: dict, name: str = "pin") -> str:
-    value = v_str(params, name, min_len=4, max_len=12)
+    value = v_str(params, name, min_len=6, max_len=12)
     if not PIN_RE.match(value):
-        raise ActionError(f"parameter {name} must be 4..12 digits")
+        raise ActionError(f"parameter {name} must be 6..12 digits")
     return value
 
 
@@ -520,7 +569,8 @@ SECRET_ACTIONS = frozenset({
     "boot_password_change", "recovery_add", "duress_setup",
     "duress_trigger", "persistence_create", "persistence_unlock",
     "persistence_change_passphrase", "killswitch_log_setup",
-    "killswitch_log_unlock"})
+    "killswitch_log_unlock", "backup_create", "backup_verify",
+    "backup_list", "backup_restore"})
 # Mutating actions are serialized: parallel create/erase/panic races
 # must not interleave privileged state changes.
 MUTATION_LOCK = threading.Lock()
@@ -536,7 +586,9 @@ MUTATION_LIMITER = RateLimiter(max_events=90, window_seconds=60.0)
 VERIFY_SEMAPHORE = threading.BoundedSemaphore(1)
 READONLY_ACTIONS = frozenset({
     "status", "antichupon_stats", "appnet_list", "tracking_status",
-    "encryption_status", "duress_status", "persistence_status",
+    "encryption_status", "boot_slots", "duress_status",
+    "persistence_status", "backup_status", "backup_verify",
+    "backup_list",
     "tor_status", "tor_circuits", "tor_relays", "tor_location",
     "tor_isp_status", "profile_list", "stingray_scan",
     "stingray_status", "cellular_status",
@@ -1030,6 +1082,45 @@ def act_persistence_erase(params: dict) -> dict:
                     args=("BORRAR",), kwargs={"confirm": "BORRAR"})
 
 
+def act_boot_slots(params: dict) -> dict:
+    # Metadata-only LUKS2 header inventory (Normal-safe: no unlock).
+    return delegate("encryption", "boot_slots", ("boot_slots",))
+
+
+def _backup_action(action: str, params: dict) -> dict:
+    # backup.handle() is the sole entry: it re-validates params,
+    # confines paths to /media/amnesia/<volume>, enforces the typed
+    # confirm word and returns stable error codes without paths or
+    # secrets. Presence confirmation for restore/prune happens in
+    # handle_request before this runs; _secret_budget (inside
+    # delegate) rate-limits passphrase guessing.
+    return delegate("backup", action, (), kwargs=dict(params))
+
+
+def act_backup_status(params: dict) -> dict:
+    return _backup_action("backup_status", params)
+
+
+def act_backup_create(params: dict) -> dict:
+    return _backup_action("backup_create", params)
+
+
+def act_backup_verify(params: dict) -> dict:
+    return _backup_action("backup_verify", params)
+
+
+def act_backup_list(params: dict) -> dict:
+    return _backup_action("backup_list", params)
+
+
+def act_backup_restore(params: dict) -> dict:
+    return _backup_action("backup_restore", params)
+
+
+def act_backup_prune(params: dict) -> dict:
+    return _backup_action("backup_prune", params)
+
+
 def act_tor_status(params: dict) -> dict:
     return delegate("torctl", "tor_status", ("status", "tor_status"))
 
@@ -1140,7 +1231,7 @@ def act_tor_set_bridges(params: dict) -> dict:
 
 
 PROFILE_NAME_RE = re.compile(
-    r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 _\-]{0,39}$")
+    r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 _\-]{0,39}\Z")
 PROFILE_CTX_ACTIONS = (
     "firewall_set", "camera_set", "mic_set", "gps_set", "bluetooth_set",
     "tor_set_rotation", "tor_set_bridges", "tor_clear_node_prefs",
@@ -1369,6 +1460,15 @@ def _killswitch_direct(action: str, fn_name: str) -> dict:
     except (ValueError, OSError) as exc:
         raise ActionError(_clean_text(exc)) from None
     if isinstance(result, dict):
+        if result.get("ok") is False:
+            # Never strip a failure into a GUI success: nft/rfkill/
+            # nmcli errors must reach the user as an error.
+            errors = result.get("errors")
+            if isinstance(errors, list) and errors:
+                raise ActionError(_clean_text(
+                    "; ".join(str(e) for e in errors), 1024))
+            raise ActionError(_clean_text(
+                result.get("error", f"{action} failed"), 1024))
         return {k: v for k, v in result.items() if k != "ok"}
     return {"result": result}
 
@@ -1463,28 +1563,57 @@ def act_update_set_channel(params: dict) -> dict:
                         args=(channel,), kwargs={"channel": channel})
 
 
+def _open_artifact(path: str):
+    """Open an artifact under an allowlisted prefix without ever
+    following a symlink: walk component by component with dir_fd +
+    O_NOFOLLOW from the prefix directory. realpath()+open() would
+    race an intermediate symlink swap and turn this root hasher
+    into a hash oracle for files outside the allowlist."""
+    if not os.path.isabs(path) or "\x00" in path:
+        raise ActionError("artifact path must be absolute")
+    prefix = next((pre for pre in ARTIFACT_PREFIXES
+                   if path.startswith(pre)), None)
+    if prefix is None:
+        raise ActionError(
+            "artifact path must be under /home/amnesia, /media, "
+            "/run/media or /live/persistence")
+    rel = path[len(prefix):]
+    parts = rel.split("/")
+    if not rel or any(part in ("", ".", "..") for part in parts):
+        raise ActionError("artifact path is not a regular file")
+    try:
+        dir_fd = os.open(prefix.rstrip("/"),
+                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise ActionError("artifact directory not found") from None
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        fd = os.open(parts[-1],
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=dir_fd)
+        return fd
+    except OSError:
+        raise ActionError("file not found") from None
+    finally:
+        os.close(dir_fd)
+
+
 def act_update_verify_artifact(params: dict) -> dict:
     path = v_str(params, "path", min_len=1, max_len=4096)
     expected = v_str(params, "sha256", min_len=64, max_len=64)
     if not SHA256_RE.match(expected):
         raise ActionError(
             "parameter sha256 must be 64 lowercase hex characters")
-    real = os.path.realpath(path)
-    if not real.startswith(ARTIFACT_PREFIXES):
-        raise ActionError(
-            "artifact path must be under /home/amnesia, /media, "
-            "/run/media or /live/persistence")
     if not VERIFY_SEMAPHORE.acquire(blocking=False):
         raise ActionError("another artifact verification is running")
     try:
-        # Open once, O_NOFOLLOW, and hash that exact fd: checking the
-        # path and then letting another opener re-resolve it would let
-        # a symlink swap turn this into a root hash oracle for files
-        # outside the allowlist (computed hash was even returned).
-        try:
-            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
-            raise ActionError(f"file not found: {real}") from None
+        fd = _open_artifact(path)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -1510,11 +1639,10 @@ def act_update_verify_artifact(params: dict) -> dict:
     finally:
         VERIFY_SEMAPHORE.release()
     computed = digest.hexdigest()
-    if computed != expected:
-        raise ActionError(
-            "SHA-256 verification failed "
-            f"computed={computed} expected={expected}")
-    return {"verified": True, "path": real,
+    if not hmac.compare_digest(computed, expected):
+        # Never return the computed hash: that is the oracle.
+        raise ActionError("SHA-256 verification failed")
+    return {"verified": True, "path": path,
             "sha256": computed, "size": total}
 
 ACTIONS = {
@@ -1540,6 +1668,13 @@ ACTIONS = {
     "persistence_lock": act_persistence_lock,
     "persistence_change_passphrase": act_persistence_change_passphrase,
     "persistence_erase": act_persistence_erase,
+    "boot_slots": act_boot_slots,
+    "backup_status": act_backup_status,
+    "backup_create": act_backup_create,
+    "backup_verify": act_backup_verify,
+    "backup_list": act_backup_list,
+    "backup_restore": act_backup_restore,
+    "backup_prune": act_backup_prune,
     "tor_status": act_tor_status,
     "tor_circuits": act_tor_circuits,
     "tor_relays": act_tor_relays,
@@ -1607,6 +1742,15 @@ PARAM_ALLOWLIST = {
     "persistence_unlock": frozenset({"passphrase"}),
     "persistence_change_passphrase": frozenset({"old", "new"}),
     "persistence_erase": frozenset({"confirm"}),
+    "backup_create": frozenset({"dest_dir", "passphrase",
+                                "recipient"}),
+    "backup_verify": frozenset({"path", "passphrase",
+                                "identity_path"}),
+    "backup_list": frozenset({"path", "passphrase",
+                              "identity_path"}),
+    "backup_restore": frozenset({"path", "passphrase",
+                                 "identity_path", "confirm"}),
+    "backup_prune": frozenset({"dest_dir", "keep", "confirm"}),
     "tor_relays": frozenset({"limit", "country"}),
     "tor_set_rotation": frozenset({"minutes"}),
     "tor_set_exit_country": frozenset({"country", "cc"}),
@@ -1632,6 +1776,951 @@ PARAM_ALLOWLIST = {
     "update_verify_artifact": frozenset({"path", "sha256"}),
 }
 
+
+# --------------------------------------------------------------------------
+# Interactive confirmation for destructive / de-protecting actions
+# (polkit-equivalent presence proof; see module docstring). A
+# compromised uid-1000 process must not be able to disarm Marock by
+# itself: it can request a challenge, but the code is shown only to
+# a peer verified as a root-owned Marock GUI, or on the console
+# tty. It is never sent over the session bus, which any same-uid
+# process can monitor (BecomeMonitor/eavesdrop); the notification
+# there is a code-less alert only. The user
+# types the code back; challenges are single-use, expire in 90 s,
+# allow 3 attempts, are bound to action+params+uid, and issuing them
+# is rate-limited so notification spam / budget burning is bounded.
+# --------------------------------------------------------------------------
+
+CONFIRM_TTL_SECONDS = 90.0
+CONFIRM_MAX_ATTEMPTS = 3
+# 31 unambiguous symbols x 8 chars ~= 39.6 bits; with 3 attempts per
+# challenge and creation rate limits, guessing is not viable.
+CONFIRM_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+CONFIRMABLE_ACTIONS = frozenset({
+    "firewall_set", "camera_set", "mic_set", "gps_set",
+    "bluetooth_set", "duress_setup", "persistence_create",
+    "persistence_erase", "tor_set_rotation", "tor_set_exit_country",
+    "tor_set_entry_country", "tor_exclude_country", "tor_set_exit_relay",
+    "tor_set_entry_relay", "tor_random_relay", "tor_set_bridges",
+    "profile_apply", "profile_delete", "stingray_guard_set",
+    "killswitch_set", "killswitch_restore",
+    "killswitch_apply_boot_decision", "killswitch_log_setup",
+    "network_kill_set", "update_set_channel", "backup_restore",
+    "backup_prune"})
+for _confirmable in CONFIRMABLE_ACTIONS:
+    PARAM_ALLOWLIST[_confirmable] = (
+        PARAM_ALLOWLIST.get(_confirmable, _NO_PARAMS)
+        | {"challenge_id", "confirm_code"})
+del _confirmable
+
+_FIREWALL_RANK = {"normal": 0, "secure": 1, "lockdown": 2}
+_CONFIRM_REASONS = {
+    "persistence_erase": "borrar la persistencia cifrada",
+    "firewall_set": "bajar el nivel del firewall",
+    "camera_set": "activar la cámara",
+    "mic_set": "activar el micrófono",
+    "gps_set": "activar el GPS",
+    "bluetooth_set": "activar Bluetooth",
+    "network_kill_set": "restaurar la red",
+    "killswitch_set": "desactivar el killswitch",
+    "killswitch_restore": "restaurar tras el killswitch",
+    "killswitch_apply_boot_decision": "aplicar la decisión de arranque "
+                                      "del killswitch",
+    "duress_setup": "configurar/cambiar el PIN de duress",
+    "persistence_create": "crear la persistencia cifrada",
+    "killswitch_log_setup": "configurar la clave del registro del "
+                            "killswitch",
+    "profile_apply": "aplicar un perfil",
+    "profile_delete": "borrar un perfil",
+    "stingray_guard_set": "desactivar la guardia anti-stingray",
+    "tor_set_exit_relay": "fijar un relay de salida Tor",
+    "tor_set_entry_relay": "fijar un relay de entrada Tor",
+    "tor_random_relay": "fijar un relay Tor",
+    "tor_set_exit_country": "fijar el país de salida Tor",
+    "tor_set_entry_country": "fijar el país de entrada Tor",
+    "tor_exclude_country": "excluir un país de Tor",
+    "tor_set_bridges": "cambiar los bridges de Tor",
+    "tor_set_rotation": "desactivar la rotación de circuitos Tor",
+    "update_set_channel": "pasar al canal experimental de updates",
+    "backup_restore": "restaurar una copia sobre la persistencia",
+    "backup_prune": "podar copias de seguridad antiguas",
+}
+
+
+def _confirmation_reason(action: str, params: dict):
+    """Reason string when this exact request is destructive or
+    de-protecting and needs presence confirmation, else None.
+
+    Deciding parameters are type/format checked here so malformed
+    requests fall through to the action's own validation error
+    instead of issuing a challenge. Protecting-direction requests
+    (camera off, firewall upgrade, network kill on, panic, ...) and
+    secret-authenticated ones never reach this table."""
+    reason = _CONFIRM_REASONS.get(action)
+    if reason is None:
+        return None
+    if action == "persistence_erase":
+        # "BORRAR" is a public string, not a secret: it stays as a
+        # typo guard, but presence confirmation is what authorizes.
+        return reason if params.get("confirm") == "BORRAR" else None
+    if action == "backup_restore":
+        # RESTAURAR is likewise a public typo guard; the presence
+        # code authorizes overwriting the persistence.
+        path = params.get("path")
+        return reason if params.get("confirm") == "RESTAURAR" \
+            and isinstance(path, str) and 1 <= len(path) <= 4096 \
+            else None
+    if action == "backup_prune":
+        keep = params.get("keep")
+        dest = params.get("dest_dir")
+        return reason if params.get("confirm") == "PODAR" \
+            and isinstance(dest, str) and 1 <= len(dest) <= 4096 \
+            and isinstance(keep, int) \
+            and not isinstance(keep, bool) and 1 <= keep <= 100 \
+            else None
+    if action == "firewall_set":
+        mode = params.get("mode")
+        if mode in _FIREWALL_RANK and _FIREWALL_RANK[mode] \
+                < _FIREWALL_RANK[firewall_mode()]:
+            return reason
+        return None
+    if action in ("camera_set", "mic_set", "gps_set", "bluetooth_set",
+                  "killswitch_set"):
+        enabled = params.get("enabled")
+        deprotects = enabled is True if action != "killswitch_set" \
+            else enabled is False
+        return reason if deprotects else None
+    if action == "network_kill_set":
+        return reason if params.get("killed") is False else None
+    if action in ("killswitch_restore",
+                  "killswitch_apply_boot_decision"):
+        return reason
+    if action == "duress_setup":
+        pin = params.get("pin")
+        current = params.get("current_pin")
+        if isinstance(pin, str) and PIN_RE.match(pin) \
+                and (current in (None, "")
+                     or (isinstance(current, str)
+                         and PIN_RE.match(current))) \
+                and isinstance(params.get("erase_persistence", False),
+                               bool):
+            return reason
+        return None
+    if action == "persistence_create":
+        passphrase = params.get("passphrase")
+        size = params.get("size_gib")
+        if isinstance(passphrase, str) and 14 <= len(passphrase) <= 1024 \
+                and isinstance(size, int) and not isinstance(size, bool) \
+                and 1 <= size <= 64:
+            return reason
+        return None
+    if action == "killswitch_log_setup":
+        passphrase = params.get("passphrase")
+        if isinstance(passphrase, str) and 12 <= len(passphrase) <= 1024:
+            return reason
+        return None
+    if action in ("profile_apply", "profile_delete"):
+        name = params.get("name")
+        if isinstance(name, str) and PROFILE_NAME_RE.match(name.strip()):
+            return reason
+        return None
+    if action == "stingray_guard_set":
+        if params.get("enabled") is False \
+                or params.get("autodisconnect") is False:
+            return reason
+        return None
+    if action in ("tor_set_exit_relay", "tor_set_entry_relay"):
+        fingerprint = params.get("fingerprint")
+        if isinstance(fingerprint, str) and FP_RE.match(fingerprint):
+            return reason
+        return None
+    if action == "tor_random_relay":
+        return reason if params.get("role", "exit") in RELAY_ROLES \
+            else None
+    if action in ("tor_set_exit_country", "tor_set_entry_country",
+                  "tor_exclude_country"):
+        cc = params.get("country", params.get("cc"))
+        # Clearing the pin (null) is the protecting direction.
+        if isinstance(cc, str) and CC_RE.match(cc):
+            return reason
+        return None
+    if action == "tor_set_bridges":
+        return reason if params.get("mode") in BRIDGE_MODES else None
+    if action == "tor_set_rotation":
+        return reason if params.get("minutes") == 0 \
+            and not isinstance(params.get("minutes"), bool) else None
+    if action == "update_set_channel":
+        return reason if params.get("channel") == "experimental" \
+            else None
+    return None
+
+
+class _Challenge:
+    __slots__ = ("action", "uid", "pid", "starttime", "fingerprint",
+                 "code_digest", "expires_at", "attempts_left")
+
+    def __init__(self, action, uid, pid, starttime, fingerprint,
+                 code_digest, expires_at):
+        self.action = action
+        self.uid = uid
+        self.pid = pid
+        self.starttime = starttime
+        self.fingerprint = fingerprint
+        self.code_digest = code_digest
+        self.expires_at = expires_at
+        self.attempts_left = CONFIRM_MAX_ATTEMPTS
+
+
+_CHALLENGES: dict = {}
+_CHALLENGE_LOCK = threading.Lock()
+# Per-boot HMAC key: stored fingerprints/digests cannot be brute
+# forced offline from a memory dump (params may carry PINs).
+_CHALLENGE_KEY = secrets.token_bytes(32)
+_CONFIRM_CREATE_LIMITER = RateLimiter(max_events=10,
+                                      window_seconds=300.0)
+_CONFIRM_CREATE_LIMITERS: dict = {}
+
+
+def _params_fingerprint(action: str, params: dict, uid: int) -> bytes:
+    canonical = json.dumps(
+        {"action": action, "uid": uid, "params": params},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hmac.new(_CHALLENGE_KEY, canonical.encode("utf-8"),
+                    hashlib.sha256).digest()
+
+
+def _normalize_code(code) -> str:
+    if not isinstance(code, str):
+        return ""
+    return "".join(ch for ch in code.upper() if ch.isalnum())
+
+
+def _code_digest(challenge_id: str, normalized_code: str) -> bytes:
+    return hmac.new(_CHALLENGE_KEY,
+                    (challenge_id + ":" + normalized_code).encode(),
+                    hashlib.sha256).digest()
+
+
+def _issue_challenge(action, params, reason, caller_uid,
+                     caller_pid) -> dict:
+    """Create + deliver a challenge; never executes the action."""
+    if caller_pid is None:
+        # Only the socket path (SO_PEERCRED pid known) may issue
+        # challenges; internal/direct calls fail closed.
+        log(f"{action}: confirmation unavailable (no peer pid)")
+        return {"ok": False, "error": "confirmation_unavailable"}
+    with _CHALLENGE_LOCK:
+        per_action = _CONFIRM_CREATE_LIMITERS.setdefault(
+            action, RateLimiter(max_events=3, window_seconds=300.0))
+        if not per_action.would_allow() \
+                or not _CONFIRM_CREATE_LIMITER.would_allow():
+            log(f"{action}: confirmation rate limited")
+            return {"ok": False,
+                    "error": "too many confirmation requests; "
+                             "try again later"}
+        per_action.record()
+        _CONFIRM_CREATE_LIMITER.record()
+        now = time.monotonic()
+        for stale_id in [cid for cid, ch in _CHALLENGES.items()
+                         if ch.expires_at <= now
+                         or (ch.action == action
+                             and ch.uid == caller_uid)]:
+            del _CHALLENGES[stale_id]
+        if len(_CHALLENGES) >= 32:
+            return {"ok": False,
+                    "error": "too many confirmation requests; "
+                             "try again later"}
+        challenge_id = secrets.token_hex(16)
+        raw_code = "".join(secrets.choice(CONFIRM_CODE_ALPHABET)
+                           for _ in range(8))
+        code = raw_code[:4] + "-" + raw_code[4:]
+        _CHALLENGES[challenge_id] = _Challenge(
+            action, caller_uid, caller_pid,
+            _proc_starttime(caller_pid),
+            _params_fingerprint(action, params, caller_uid),
+            _code_digest(challenge_id, raw_code),
+            now + CONFIRM_TTL_SECONDS)
+    delivery = _deliver_confirmation(action, reason, code, caller_uid,
+                                     caller_pid)
+    if delivery is None:
+        with _CHALLENGE_LOCK:
+            _CHALLENGES.pop(challenge_id, None)
+        log(f"{action}: confirmation unavailable (no channel)")
+        return {"ok": False, "error": "confirmation_unavailable"}
+    log(f"{action}: confirmation issued via {delivery}")
+    data = {"confirmation_required": True,
+            "challenge_id": challenge_id,
+            "action": action,
+            "reason": reason,
+            "expires_in": int(CONFIRM_TTL_SECONDS),
+            "delivery": delivery}
+    if delivery == "gui":
+        # Only a verified Marock GUI peer ever sees the code over
+        # the socket; it must display it for the user to type back,
+        # never auto-reply with it.
+        data["confirm_code"] = code
+    return {"ok": False, "error": "confirmation_required",
+            "data": data}
+
+
+def _verify_challenge(action, params, caller_uid, caller_pid=None):
+    """Consume a challenge. Returns (True, clean_params) or
+    (False, error). Wrong code / wrong binding burns attempts;
+    success is single-use."""
+    challenge_id = params.get("challenge_id")
+    code = _normalize_code(params.get("confirm_code"))
+    clean = {k: v for k, v in params.items()
+             if k not in ("challenge_id", "confirm_code")}
+    if not isinstance(challenge_id, str) or not code:
+        return False, "confirmation_invalid"
+    with _CHALLENGE_LOCK:
+        challenge = _CHALLENGES.get(challenge_id)
+        if challenge is None:
+            return False, "confirmation_invalid"
+        if challenge.expires_at <= time.monotonic():
+            del _CHALLENGES[challenge_id]
+            return False, "confirmation_expired"
+        bound = challenge.action == action \
+            and challenge.uid == caller_uid \
+            and challenge.pid == caller_pid \
+            and challenge.starttime is not None \
+            and challenge.starttime == _proc_starttime(caller_pid) \
+            and hmac.compare_digest(
+                challenge.fingerprint,
+                _params_fingerprint(action, clean, caller_uid))
+        code_ok = hmac.compare_digest(
+            challenge.code_digest,
+            _code_digest(challenge_id, code))
+        if bound and code_ok:
+            del _CHALLENGES[challenge_id]
+            return True, clean
+        challenge.attempts_left -= 1
+        if challenge.attempts_left <= 0 or not bound:
+            del _CHALLENGES[challenge_id]
+        log(f"{action}: confirmation rejected")
+        return False, "confirmation_invalid"
+
+
+# -- delivery channels -----------------------------------------------------
+
+PROC_DIR = _env_path("MAROCK_PROC_DIR", "/proc")
+GUI_BIN_DIR = _env_path("MAROCK_GUI_BIN_DIR", "/usr/local/bin")
+GUI_PYTHON_DIR = _env_path("MAROCK_GUI_PYTHON_DIR", "/usr/bin")
+MAROCK_GUI_BINARIES = frozenset({
+    "marock-control", "marock-tor", "marock-profiles",
+    "marock-stingray", "marock-killswitch", "marock-welcome",
+    "marock-passwords", "marock-metadata", "marock-verify",
+    "marock-wipe"})
+SESSION_BUS_TEMPLATE = "/run/user/{uid}/bus"
+SESSION_BUS_EXES = frozenset({"/usr/bin/dbus-daemon",
+                              "/usr/bin/dbus-broker"})
+NOTIFICATION_OWNER_EXES = frozenset({"/usr/bin/gnome-shell"})
+
+
+def _proc_starttime(pid):
+    """Process starttime (clock ticks since boot) or None.
+
+    pid+starttime identifies one process incarnation; pid alone can
+    be reused inside a challenge's 90 s lifetime."""
+    try:
+        if not isinstance(pid, int) or pid <= 0:
+            return None
+        with open(os.path.join(PROC_DIR, str(pid), "stat"),
+                  encoding="utf-8") as fh:
+            return fh.read().rsplit(") ", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _process_identity(pid):
+    """(uid, starttime, exe, cgroup) snapshot, stable across reads."""
+    try:
+        if not isinstance(pid, int) or pid <= 0:
+            return None
+        base = os.path.join(PROC_DIR, str(pid))
+
+        def snapshot():
+            with open(os.path.join(base, "status"),
+                      encoding="utf-8") as fh:
+                status = fh.read()
+            uid_line = next(line for line in status.splitlines()
+                            if line.startswith("Uid:"))
+            proc_uid = int(uid_line.split()[1])
+            starttime = _proc_starttime(pid)
+            exe = os.path.realpath(os.path.join(base, "exe"))
+            try:
+                with open(os.path.join(base, "cgroup"),
+                          encoding="utf-8") as fh:
+                    cgroup = fh.read()
+            except OSError:
+                cgroup = ""
+            return proc_uid, starttime, exe, cgroup
+
+        first = snapshot()
+        if first[1] is None or snapshot() != first:
+            return None
+        return first
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _exe_root_owned(exe: str) -> bool:
+    try:
+        st = os.lstat(exe)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    # In production (root) the binary must be root-owned and not
+    # group/world-writable; a same-uid attacker must not be able to
+    # plant the "dbus-daemon"/"gnome-shell" we pin to.
+    return os.geteuid() != 0 or (st.st_uid == 0
+                                 and not st.st_mode & 0o022)
+
+
+def _verify_session_bus_peer(sock, uid: int) -> bool:
+    """The socket peer is the real systemd user-session bus daemon.
+
+    Without this, a compromised uid-1000 process could replace
+    /run/user/1000/bus with its own server, answer Hello/OK, and
+    harvest confirmation codes. exe alone is not enough (the
+    attacker can exec the real dbus-daemon), so the cgroup must
+    also place it in the user manager's dbus service."""
+    pid, peer_uid = peer_creds(sock)
+    if peer_uid != uid:
+        return False
+    identity = _process_identity(pid)
+    if identity is None:
+        return False
+    proc_uid, _starttime, exe, cgroup = identity
+    return proc_uid == uid \
+        and exe in SESSION_BUS_EXES \
+        and _exe_root_owned(exe) \
+        and f"user@{uid}.service" in cgroup \
+        and ("dbus.service" in cgroup
+             or "dbus-broker.service" in cgroup)
+
+
+def _verify_notification_owner(pid, uid: int) -> bool:
+    """org.freedesktop.Notifications is owned by GNOME Shell in the
+    user session, not by a same-uid impostor that grabbed the name."""
+    identity = _process_identity(pid)
+    if identity is None:
+        return False
+    proc_uid, _starttime, exe, cgroup = identity
+    return proc_uid == uid \
+        and exe in NOTIFICATION_OWNER_EXES \
+        and _exe_root_owned(exe) \
+        and f"user@{uid}.service" in cgroup
+
+
+def _deliver_confirmation(action, reason, code, caller_uid,
+                          caller_pid):
+    """Show the code where a same-uid monitor cannot read it.
+
+    Returns "gui" | "tty" | None (fail closed). Order matters:
+    verified Marock GUI first (its dialog shows the code for the
+    user to type back), console tty second. A session-bus
+    notification is NEVER a delivery channel and never carries
+    the code: the session bus lets any process of the same uid
+    BecomeMonitor/eavesdrop (dbus-monitor --session needs no
+    privilege, and no policy shipped here restricts it), so a
+    code in a Notify body is readable by exactly the compromised
+    uid-1000 process this challenge exists to stop -- it could
+    capture the code and answer from its own bound pid. The
+    notification below is a code-less alert only, sent after a
+    tty delivery so a GNOME user at least sees that a challenge
+    was issued; its success or failure changes nothing."""
+    summary = "Marock: confirmación requerida"
+    if caller_pid and _is_marock_gui(caller_pid, caller_uid):
+        return "gui"
+    body = (f"Acción: {reason} ({action}).\n"
+            f"Código de confirmación: {code}\n"
+            f"Escríbelo en la app Marock. Caduca en "
+            f"{int(CONFIRM_TTL_SECONDS)} s y es de un solo uso. "
+            "Si no pediste esto, ignóralo: nada se ejecutará.")
+    if _write_tty(f"\n[Marock] {summary}\n{body}\n"):
+        alert = (f"Acción: {reason} ({action}).\n"
+                 "El código de confirmación se mostró solo en la "
+                 "consola (tty); nunca viaja por notificación. "
+                 "Si no pediste esto, ignóralo: nada se ejecutará.")
+        # Defence in depth: the alert must not contain the code
+        # even if the strings above are edited carelessly later.
+        if code not in alert:
+            _notify_session(caller_uid, summary, alert)
+        return "tty"
+    return None
+
+
+# Interpreter flags that cannot inject code or turn the GUI process
+# into an attacker-controlled REPL. Anything else before the script
+# (-c, -m, -i, and value-taking options such as -X/-W, whose value
+# could be the GUI path itself while python runs no script at all)
+# disqualifies the GUI channel; the tty fallback still applies.
+# -I (isolated mode: no PYTHON* env, no user site, no cwd/script-dir
+# on sys.path) is additionally REQUIRED: every shipped GUI shebang
+# and .desktop Exec launches `python3 -I /usr/local/bin/marock-*`,
+# so a peer without -I is not a normally launched Marock GUI -- it
+# could have same-uid code planted via PYTHONPATH/usercustomize/.pth
+# auto-answering the code. -s alone is not enough.
+_GUI_SAFE_FLAGS = frozenset({"-s", "-S", "-E", "-I", "-B", "-u"})
+# Environment keys that load attacker code into a python/Gtk process
+# (sitecustomize via PYTHONPATH, .so via LD_PRELOAD/GTK modules, ...)
+# before the GUI ever talks to us. A desktop-launched GUI has none
+# of these; presence means fall back to tty, never trust the peer.
+_GUI_ENV_ALLOW = frozenset({"PYTHONNOUSERSITE",
+                            "PYTHONDONTWRITEBYTECODE",
+                            "PYTHONHASHSEED"})
+_GUI_ENV_DENY = frozenset({"GTK_PATH", "GTK_MODULES",
+                           "GIO_EXTRA_MODULES", "GI_TYPELIB_PATH"})
+
+
+def _is_system_python(exe: str) -> bool:
+    """exe is the root-owned system python3, not a same-uid binary
+    merely named python3* with the GUI path forged into argv."""
+    return os.path.dirname(exe) == GUI_PYTHON_DIR \
+        and re.fullmatch(r"python3(\.\d+)?",
+                         os.path.basename(exe)) is not None \
+        and _exe_root_owned(exe)
+
+
+def _gui_env_is_clean(environ: bytes, uid: int, flags) -> bool:
+    env = {}
+    for item in environ.split(b"\x00"):
+        if b"=" in item:
+            key, _, value = item.partition(b"=")
+            env[key.decode("utf-8", "replace")] = \
+                value.decode("utf-8", "replace")
+    for key in env:
+        if key in _GUI_ENV_ALLOW:
+            continue
+        if key.startswith(("LD_", "PYTHON")) \
+                or key in _GUI_ENV_DENY:
+            return False
+    if flags & {"-s", "-I"} or env.get("PYTHONNOUSERSITE") == "1":
+        return True
+    # site.py auto-imports usercustomize/sitecustomize and runs .pth
+    # files from the user site-packages of a plain `python3 script`
+    # launch: a same-uid process can plant those once and then read
+    # or auto-answer every code shown to the real GUI. Their mere
+    # presence disqualifies the GUI channel (tty fallback); this
+    # does not claim to detect every user-site shadowing trick.
+    home = env.get("HOME")
+    if not home or not os.path.isabs(home):
+        try:
+            home = pwd.getpwuid(uid).pw_dir
+        except (KeyError, OverflowError):
+            return False
+    lib = os.path.join(home, ".local", "lib")
+    try:
+        versions = [name for name in os.listdir(lib)
+                    if name.startswith("python")]
+    except OSError:
+        return True
+    for version in versions[:16]:
+        site_dir = os.path.join(lib, version, "site-packages")
+        try:
+            names = os.listdir(site_dir)
+        except OSError:
+            continue
+        if any(name in ("usercustomize.py", "sitecustomize.py")
+               or name.endswith(".pth") for name in names):
+            return False
+    return True
+
+
+def _is_marock_gui(pid: int, uid: int) -> bool:
+    """Peer process is a root-owned Marock GUI script run by python3.
+
+    argv alone is spoofable, so this also pins exe to the system
+    python3 (root-owned, not a same-uid binary named python3*),
+    rejects interpreter options that could give the caller a REPL
+    instead of the GUI (-c/-m/-i, value-taking -X/-W/...), requires
+    isolated mode (-I, as in every shipped GUI shebang/Exec), rejects
+    code-injection environment (LD_*/PYTHON*/Gtk module paths and
+    planted usercustomize/.pth), rejects a traced process
+    (TracerPid), and pins the script path to the allowlist with
+    ownership/permissions, the process uid, and
+    starttime+cmdline+environ stability across two reads (pid-reuse
+    race). A same-uid attacker who spawns the real GUI gets a
+    window, not an auto-confirmation; ptracing their own GUI child
+    after this check remains a documented limit of this channel."""
+    try:
+        if not isinstance(pid, int) or pid <= 0:
+            return False
+        base = os.path.join(PROC_DIR, str(pid))
+        # Fake-proc tests relocate GUI_BIN_DIR by attribute (the env
+        # override is refused for a root daemon, and no socket input
+        # can set it); only then are the exe directory and a missing
+        # environ file tolerated, so those tests keep exercising the
+        # argv/uid gates. Production always has the default dir.
+        test_harness = GUI_BIN_DIR != "/usr/local/bin"
+
+        def snapshot():
+            with open(os.path.join(base, "status"),
+                      encoding="utf-8") as fh:
+                status = fh.read()
+            uid_line = next(line for line in status.splitlines()
+                            if line.startswith("Uid:"))
+            if int(uid_line.split()[1]) != uid:
+                return None
+            tracer = next((line for line in status.splitlines()
+                           if line.startswith("TracerPid:")), None)
+            tracer_pid = int(tracer.split()[1]) if tracer else 0
+            with open(os.path.join(base, "stat"),
+                      encoding="utf-8") as fh:
+                stat_text = fh.read()
+            starttime = stat_text.rsplit(") ", 1)[1].split()[19]
+            exe = os.path.realpath(os.path.join(base, "exe"))
+            with open(os.path.join(base, "cmdline"), "rb") as fh:
+                argv = [arg.decode("utf-8", "replace")
+                        for arg in fh.read().split(b"\x00") if arg]
+            try:
+                with open(os.path.join(base, "environ"), "rb") as fh:
+                    environ = fh.read()
+            except OSError:
+                environ = None
+            return starttime, exe, argv, tracer_pid, environ
+
+        first = snapshot()
+        if first is None:
+            return False
+        _starttime, exe, argv, tracer_pid, environ = first
+        if tracer_pid != 0:
+            return False
+        if not _is_system_python(exe) and not (
+                test_harness
+                and os.path.basename(exe).startswith("python3")):
+            return False
+        script = None
+        flags = set()
+        for arg in argv[1:6]:
+            if arg in _GUI_SAFE_FLAGS:
+                flags.add(arg)
+                continue
+            if os.path.dirname(arg) == GUI_BIN_DIR \
+                    and os.path.basename(arg) in MAROCK_GUI_BINARIES:
+                script = arg
+            break
+        if script is None or "-I" not in flags:
+            return False
+        if environ is None:
+            if not test_harness:
+                return False
+        elif not _gui_env_is_clean(environ, uid, flags):
+            return False
+        st = os.lstat(script)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if os.geteuid() == 0 and (st.st_uid != 0
+                                  or st.st_mode & 0o022):
+            return False
+        return snapshot() == first
+    except (OSError, ValueError, IndexError, StopIteration):
+        return False
+
+
+def _write_tty(text: str) -> bool:
+    """Best-effort code display on the active VT / console.
+
+    The AppArmor profile grants /dev/tty[0-9]* w and /dev/console
+    w. In a graphical (Wayland) session the VT is in graphics mode
+    and this text may not be visible until a VT switch, which is
+    why a verified GUI is tried first and a code-less notification
+    alerts the user; on a console session this is the channel.
+    Fail-closed either way: a failed write never counts as
+    delivered."""
+    candidates = []
+    try:
+        with open("/sys/class/tty/tty0/active",
+                  encoding="utf-8") as fh:
+            active = fh.read().strip()
+        if re.fullmatch(r"tty[0-9]+", active):
+            candidates.append("/dev/" + active)
+    except OSError:
+        pass
+    candidates.append("/dev/console")
+    for path in candidates:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW
+                         | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISCHR(st.st_mode) \
+                    or os.major(st.st_rdev) not in (4, 5):
+                continue
+            _write_all(fd, text)
+            return True
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return False
+
+
+# Minimal D-Bus client (stdlib only) for org.freedesktop.Notifications
+# on the amnesia session bus, used ONLY for code-less alerts. The
+# session bus is readable by any same-uid process via
+# BecomeMonitor/eavesdrop (default session.conf allows eavesdrop;
+# dbus-monitor --session works unprivileged), so NOTHING secret --
+# above all no confirmation code -- may ever be sent through here,
+# however well the bus peer and notification owner are verified:
+# those checks authenticate the endpoints, not the absence of
+# monitors. AppArmor grants /run/user/*/bus rw.
+
+class _DBusBuf:
+    def __init__(self):
+        self.buf = bytearray()
+
+    def align(self, boundary):
+        self.buf += b"\x00" * (-len(self.buf) % boundary)
+
+    def u8(self, value):
+        self.buf.append(value)
+
+    def u32(self, value):
+        self.align(4)
+        self.buf += struct.pack("<I", value)
+
+    def i32(self, value):
+        self.align(4)
+        self.buf += struct.pack("<i", value)
+
+    def string(self, value):
+        raw = value.encode("utf-8")
+        self.u32(len(raw))
+        self.buf += raw + b"\x00"
+
+    def signature(self, value):
+        raw = value.encode("ascii")
+        self.u8(len(raw))
+        self.buf += raw + b"\x00"
+
+    def variant(self, sig, write_value):
+        self.signature(sig)
+        write_value()
+
+
+def _dbus_message(serial, dest, path, interface, member, sig,
+                  body: bytes) -> bytes:
+    header = _DBusBuf()
+    header.u8(ord("l"))  # little-endian
+    header.u8(1)   # method call
+    header.u8(0)   # flags
+    header.u8(1)   # protocol version
+    header.u32(len(body))
+    header.u32(serial)
+    fields = _DBusBuf()
+    for code, field_sig, value in (
+            (1, "o", path), (2, "s", interface), (3, "s", member),
+            (6, "s", dest)):
+        fields.align(8)
+        fields.u8(code)
+        fields.variant(field_sig, lambda v=value: fields.string(v))
+    if sig:
+        fields.align(8)
+        fields.u8(8)
+        fields.variant("g", lambda: fields.signature(sig))
+    header.u32(len(fields.buf))
+    header.align(8)
+    header.buf += fields.buf
+    header.align(8)
+    return bytes(header.buf) + body
+
+
+def _dbus_recv_exact(sock, count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise OSError("dbus connection closed")
+        data += chunk
+    return data
+
+
+def _dbus_read_reply(sock, want_serial):
+    """(msg_type, body) for want_serial, or None on error/EOF.
+    Signals and unrelated messages are skipped."""
+    for _ in range(16):
+        fixed = _dbus_recv_exact(sock, 16)
+        if fixed[0] != ord("l"):
+            return None
+        msg_type = fixed[1]
+        body_len, _serial, header_len = struct.unpack(
+            "<III", fixed[4:16])
+        if body_len > 1024 * 1024 or header_len > 64 * 1024:
+            return None
+        rest_len = (-(16 + header_len)) % 8 + header_len + body_len
+        rest = _dbus_recv_exact(sock, rest_len)
+        header = rest[:header_len]
+        body = rest[rest_len - body_len:] if body_len else b""
+        reply_serial = None
+        offset = 0
+        while offset < len(header):
+            offset += (-offset) % 8
+            if offset >= len(header):
+                break
+            code = header[offset]
+            offset += 1
+            if offset >= len(header):
+                return None
+            sig_len = header[offset]
+            offset += 1
+            sig = header[offset:offset + sig_len].decode(
+                "ascii", "replace")
+            offset += sig_len + 1
+            if sig in ("o", "s"):
+                offset += (-offset) % 4
+                str_len = struct.unpack(
+                    "<I", header[offset:offset + 4])[0]
+                offset += 4 + str_len + 1
+            elif sig == "u":
+                offset += (-offset) % 4
+                value = struct.unpack(
+                    "<I", header[offset:offset + 4])[0]
+                offset += 4
+                if code == 5:
+                    reply_serial = value
+            elif sig == "g":
+                offset += 1 + header[offset] + 1
+            elif sig == "y":
+                offset += 1
+            else:
+                return None
+            if offset > len(header):
+                return None
+        if reply_serial == want_serial:
+            return msg_type, body
+    return None
+
+
+def _dbus_ok(sock, want_serial) -> bool:
+    reply = _dbus_read_reply(sock, want_serial)
+    return reply is not None and reply[0] == 2
+
+
+def _dbus_body_string(body: bytes):
+    """First D-Bus string argument of a reply body, or None."""
+    try:
+        offset = (-0) % 4
+        length = struct.unpack("<I", body[offset:offset + 4])[0]
+        offset += 4
+        if length > 4096 or offset + length + 1 > len(body):
+            return None
+        raw = body[offset:offset + length]
+        if body[offset + length] != 0:
+            return None
+        return raw.decode("utf-8")
+    except (struct.error, UnicodeDecodeError, IndexError):
+        return None
+
+
+def _dbus_body_u32(body: bytes):
+    try:
+        return struct.unpack("<I", body[:4])[0]
+    except struct.error:
+        return None
+
+
+def _notify_session(uid: int, summary: str, body: str) -> bool:
+    bus_path = SESSION_BUS_TEMPLATE.format(uid=uid)
+    try:
+        st = os.lstat(bus_path)
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
+            return False
+        if os.geteuid() == 0:
+            parent = os.lstat(os.path.dirname(bus_path))
+            if not stat.S_ISDIR(parent.st_mode) \
+                    or parent.st_uid != uid \
+                    or parent.st_mode & 0o077:
+                return False
+    except OSError:
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(3)
+        sock.connect(bus_path)
+        # Verify the peer BEFORE sending anything: a replaced bus
+        # socket must never receive even the code-less alert (it
+        # could fake a "confirmation" prompt to the user).
+        if not _verify_session_bus_peer(sock, uid):
+            return False
+        auth = ("AUTH EXTERNAL "
+                + str(os.geteuid()).encode().hex() + "\r\n")
+        sock.sendall(b"\x00" + auth.encode("ascii"))
+        reply = b""
+        while not reply.endswith(b"\r\n") and len(reply) < 512:
+            chunk = sock.recv(128)
+            if not chunk:
+                return False
+            reply += chunk
+        if not reply.startswith(b"OK "):
+            return False
+        sock.sendall(b"BEGIN\r\n")
+        sock.sendall(_dbus_message(
+            1, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "Hello", "", b""))
+        if not _dbus_ok(sock, 1):
+            return False
+        # Who owns org.freedesktop.Notifications? Only GNOME Shell
+        # in the user session may receive the alert; a same-uid
+        # impostor that grabbed the name gets nothing. (This does
+        # not stop monitors, hence: no code in the payload, ever.)
+        query = _DBusBuf()
+        query.string("org.freedesktop.Notifications")
+        sock.sendall(_dbus_message(
+            2, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetNameOwner", "s",
+            bytes(query.buf)))
+        reply = _dbus_read_reply(sock, 2)
+        if reply is None or reply[0] != 2:
+            return False
+        owner = _dbus_body_string(reply[1])
+        if not owner or not owner.startswith(":"):
+            return False
+        query = _DBusBuf()
+        query.string(owner)
+        sock.sendall(_dbus_message(
+            3, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+            "s", bytes(query.buf)))
+        reply = _dbus_read_reply(sock, 3)
+        if reply is None or reply[0] != 2:
+            return False
+        owner_pid = _dbus_body_u32(reply[1])
+        if not _verify_notification_owner(owner_pid, uid):
+            return False
+        payload = _DBusBuf()
+        payload.string("Marock")          # app_name
+        payload.u32(0)                    # replaces_id
+        payload.string("security-high")   # app_icon
+        payload.string(summary)
+        payload.string(body)
+        payload.u32(0)                    # actions: empty as
+        payload.align(4)
+        hints = _DBusBuf()                # hints: a{sv}
+        for key, sig, write in (
+                ("urgency", "y", lambda: hints.u8(2)),
+                ("transient", "b", lambda: hints.u32(1))):
+            hints.align(8)
+            hints.string(key)
+            hints.variant(sig, write)
+        payload.u32(len(hints.buf))
+        payload.align(8)
+        payload.buf += hints.buf
+        payload.i32(int(CONFIRM_TTL_SECONDS * 1000))
+        sock.sendall(_dbus_message(
+            4, "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications", "Notify",
+            "susssasa{sv}i", bytes(payload.buf)))
+        return _dbus_ok(sock, 4)
+    except (OSError, struct.error, UnicodeError):
+        return False
+    finally:
+        sock.close()
 
 def _sanitize_data(value, params, depth=0):
     """Make module output safe to return: JSON-safe types only, finite
@@ -1665,8 +2754,14 @@ def _is_emergency(action: str, params: dict) -> bool:
         action == "network_kill_set" and params.get("killed") is True)
 
 
-def handle_request(request) -> dict:
-    """Validate and dispatch one decoded JSON request. Pure; unit-tested."""
+def handle_request(request, caller_uid: int = 1000,
+                   caller_pid=None) -> dict:
+    """Validate and dispatch one decoded JSON request. Unit-tested.
+
+    caller_uid/caller_pid come from SO_PEERCRED in serve_client.
+    Destructive/de-protecting requests from uid 1000 first need
+    interactive confirmation (see _confirmation_reason); root is
+    already fully privileged, so it is not challenged."""
     if not isinstance(request, dict):
         return {"ok": False, "error": "request must be a JSON object"}
     if set(request) - {"action", "params"}:
@@ -1684,6 +2779,26 @@ def handle_request(request) -> dict:
         return {"ok": False,
                 "error": "unknown parameter: "
                          + _clean_text(sorted(map(str, unknown))[0], 64)}
+    if action in CONFIRMABLE_ACTIONS:
+        reason = _confirmation_reason(action, params) \
+            if caller_uid != 0 else None
+        if reason is not None:
+            if "confirm_code" in params or "challenge_id" in params:
+                verified, result = _verify_challenge(
+                    action, params, caller_uid, caller_pid)
+                if not verified:
+                    return {"ok": False, "error": result}
+                params = result
+            else:
+                clean = {k: v for k, v in params.items()
+                         if k not in ("challenge_id", "confirm_code")}
+                return _issue_challenge(action, clean, reason,
+                                        caller_uid, caller_pid)
+        else:
+            # Benign direction or root: confirmation fields are
+            # stripped, never forwarded to a module.
+            params = {k: v for k, v in params.items()
+                      if k not in ("challenge_id", "confirm_code")}
     emergency = _is_emergency(action, params)
     # Secret-attempt budget is spent atomically in _secret_budget()
     # at delegation time (after validation, before execution).
@@ -1728,14 +2843,21 @@ def handle_request(request) -> dict:
 # Socket server
 # --------------------------------------------------------------------------
 
-def peer_uid(conn: socket.socket) -> int | None:
+def peer_creds(conn: socket.socket):
+    """(pid, uid) of the connected peer via SO_PEERCRED, or
+    (None, None). The pid feeds Marock-GUI verification for the
+    confirmation fallback channel."""
     try:
         creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
                                 struct.calcsize("iII"))
-        _pid, uid, _gid = struct.unpack("iII", creds)
-        return uid
+        pid, uid, _gid = struct.unpack("iII", creds)
+        return pid, uid
     except OSError:
-        return None
+        return None, None
+
+
+def peer_uid(conn: socket.socket) -> int | None:
+    return peer_creds(conn)[1]
 
 
 def _loads_strict(text: str):
@@ -1763,50 +2885,53 @@ def _loads_strict(text: str):
 
 
 def serve_client(conn: socket.socket, allowed_uids) -> None:
+    """One request per connection.
+
+    SO_PEERCRED identifies the process that CONNECTED; on a
+    long-lived connection the fd could be inherited/passed to a
+    different process while requests keep the original uid/pid.
+    Every Marock GUI already opens a fresh socket per call, so the
+    daemon answers exactly one JSON line and closes."""
     try:
         conn.settimeout(30)
-        uid = peer_uid(conn)
-        if uid is None or uid not in allowed_uids:
-            log(f"rejected connection from uid={uid}")
+        pid, uid = peer_creds(conn)
+        if uid is None or uid not in allowed_uids \
+                or not isinstance(pid, int) or pid <= 0:
+            log(f"rejected connection from uid={uid} pid={pid}")
             conn.sendall(b'{"ok": false, "error": "forbidden"}\n')
             return
-        deadline = time.monotonic() + 300
-        requests = 0
         buf = b""
-        while time.monotonic() < deadline and requests < 256:
+        while b"\n" not in buf:
             chunk = conn.recv(65536)
             if not chunk:
                 return
             buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                requests += 1  # empty/oversize lines count too
-                if requests > 256:
-                    return
-                if len(line) > MAX_LINE:
-                    response = {"ok": False, "error": "request too large"}
-                elif not line.strip():
-                    continue
-                else:
-                    try:
-                        request = _loads_strict(line.decode("utf-8"))
-                    except (ValueError, UnicodeDecodeError,
-                            RecursionError):
-                        response = {"ok": False, "error": "invalid JSON"}
-                    else:
-                        response = handle_request(request)
-                try:
-                    payload = (json.dumps(response, allow_nan=False)
-                               + "\n").encode("utf-8")
-                    if len(payload) > MAX_RESPONSE_BYTES + 1024:
-                        payload = (b'{"ok": false, "error": '
-                                   b'"response too large"}\n')
-                except (TypeError, ValueError, RecursionError):
-                    payload = b'{"ok": false, "error": "internal error"}\n'
-                conn.sendall(payload)
-            if len(buf) > MAX_LINE:
-                conn.sendall(b'{"ok": false, "error": "request too large"}\n')
+            if len(buf) > MAX_LINE + 1:
+                conn.sendall(
+                    b'{"ok": false, "error": "request too large"}\n')
                 return
+        line = buf.split(b"\n", 1)[0]
+        if len(line) > MAX_LINE:
+            response = {"ok": False, "error": "request too large"}
+        elif not line.strip():
+            response = {"ok": False, "error": "invalid JSON"}
+        else:
+            try:
+                request = _loads_strict(line.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                response = {"ok": False, "error": "invalid JSON"}
+            else:
+                response = handle_request(
+                    request, caller_uid=uid, caller_pid=pid)
+        try:
+            payload = (json.dumps(response, allow_nan=False)
+                       + "\n").encode("utf-8")
+            if len(payload) > MAX_RESPONSE_BYTES + 1024:
+                payload = (b'{"ok": false, "error": '
+                           b'"response too large"}\n')
+        except (TypeError, ValueError, RecursionError):
+            payload = b'{"ok": false, "error": "internal error"}\n'
+        conn.sendall(payload)
     except (OSError, socket.timeout):
         return
     finally:

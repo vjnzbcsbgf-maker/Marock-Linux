@@ -5,7 +5,13 @@ USB Kingston). Base Tails 7.19.1. Experimental, **no auditada**; Secure
 Boot **no** se afirma todavía (falta enrolar la llave MOK de Marock).
 Esta hoja sustituye para la 0.3.0 a `prueba-instalador-0.2.0.md` y
 `prueba-apps-0.3.0.md`: cubre instalador + wizard + Secure Mode + las
-**16 entradas** de la carpeta GNOME «Marock».
+**18 entradas** de la carpeta GNOME «Marock». Esta ejecución es la
+evidencia física pendiente de los gates G-04 (presencia), G-31
+(Secure en el layout real), G-32 (sobrescritura al provisionar) y
+G-33 (BORRAR y ramas recovery/persistencia del wizard) de
+`docs/product/grietas.md`: pasarla no convierte la 0.3.0 en «stable»
+ni en producto vendible; faltan además clave offline de release,
+cadena MOK firmada y auditoría externa.
 
 Reglas de la prueba:
 
@@ -101,21 +107,57 @@ Reinicia, F12, elige **«Marock First-Boot Setup (TTY wizard)»**.
 - [ ] Crea la **contraseña única** (14+; se escribe dos veces, sin eco).
   Prueba a propósito una demasiado corta primero: debe rechazarla con
   explicación, no tronar.
-- [ ] Recovery slot opcional: créalo (recomendado) y guarda la frase
-  **fuera** de la USB. Anota solo «creado sí/no», nunca la frase.
-- [ ] Persistencia opcional con su **propia** contraseña (puedes
-  dejarla apagada y crearla luego desde la app; anota qué elegiste).
+- [ ] Recovery slot: en esta corrida de gate responde **`s`** (la rama
+  `n` es la única que corre el QEMU automático; la rama `s` no tiene
+  evidencia). Prueba que rechaza usar la misma frase que la de
+  arranque, crea una distinta y guárdala **fuera** de la USB. Anota
+  solo «creado sí/no», nunca la frase. Se verifica de verdad en §5.
+- [ ] Persistencia del wizard: en esta corrida responde también
+  **`s`** (2048 MiB basta), con contraseña propia distinta de la de
+  arranque y de la de recuperación — prueba que repetir una de ellas
+  se rechaza. Dejarla apagada y crearla luego desde la app **no**
+  prueba esta rama; se verifica en §7 (Persistencia).
 - [ ] Resumen pre-destructivo correcto (tamaños BOOT 512 MiB /
   SYSTEM 4096 MiB / persistencia) y Enter cancela sin modificar nada
   — pruébalo una vez y vuelve a entrar.
+- [ ] El resumen avisa (G-32): BOOT/SYSTEM/PERSIST se sobrescriben
+  **enteras** con ceros antes de cifrar (varios minutos extra en USB
+  lenta; anota el tiempo total), es sobrescritura **lógica** (el
+  wear-leveling flash puede retener celdas viejas: no es garantía de
+  borrado físico de una USB reutilizada) y el espacio libre **fuera**
+  de esas particiones no se toca (en la Kingston pueden quedar datos
+  recuperables ahí). Si falta alguno de esos avisos, foto: es bug de
+  honestidad, no detalle cosmético.
+- [ ] Solo si aparece «instalación interrumpida» (p. ej. tras un
+  intento fallido): escribir `BORRAR` borra solo las particiones
+  Marock interrumpidas y permite reintentar **sin reflashear**;
+  Enter cancela sin modificar la USB. Prueba también que responder
+  otra cosa (p. ej. `borrar` en minúsculas) no borra nada.
+- [ ] **BORRAR físico (G-33, solo USB desechable o antes del
+  provisionamiento definitivo, nunca con datos que quieras):** en
+  una segunda USB de prueba, inicia el wizard, escribe `CREATE` y
+  apaga la Lenovo durante la copia (antes de `SETUP COMPLETE`);
+  arranca de nuevo en «First-Boot Setup»: debe ofrecer la limpieza
+  de instalación interrumpida, `BORRAR` debe dejar reintentar sin
+  reflashear y el segundo intento debe llegar a `SETUP COMPLETE`.
+  Foto de la oferta de limpieza y del resultado. Si no tienes USB
+  desechable, marca ⏭️: G-33 queda sin evidencia física, no aprobada.
 - [ ] Escribe `CREATE`: provisiona BOOT + SYSTEM cifrados (LUKS2) y
   copia el sistema (~1.8 GiB, varios minutos). **No desconectes la USB
   ni apagues.** Anota cuánto tardó.
 - [ ] Termina en **`SETUP COMPLETE`** y se apaga. Foto de esa pantalla.
 - [ ] Si falla: foto exacta + guarda `marock-wizard.log` de la
-  partición MAROCK-ESP. **No reintentes** si ya provisionó: avisa antes.
+  partición MAROCKESP (LABEL; PARTLABEL `MAROCK-ESP`). **No reintentes** si ya provisionó: avisa antes.
 
 ## 5. Secure Mode
+
+Regresión G-31 (P0): esta prueba debe hacerse en el **layout real
+provisionado** — ESP + MAROCKLIVE (FAT32) + BOOT + SYSTEM en la misma
+USB, sin una segunda USB de arranque. Antes, el unlock rechazaba el
+serial FAT corto de MAROCKLIVE (`XXXX-XXXX`) y Secure moría tras
+verificar, en bucle de apagado. Si Secure se apaga solo tras la
+contraseña correcta, foto de la última pantalla TTY: es el fallo
+G-31 reabierto, no un error tuyo de contraseña.
 
 - [ ] F12 → USB → **«Marock Linux (Secure Mode)»**: GRUB pide la
   contraseña en TTY **antes del menú y del sistema** (prompt cryptodisk).
@@ -127,13 +169,17 @@ Reinicia, F12, elige **«Marock First-Boot Setup (TTY wizard)»**.
   (la contraseña es sensible a mayúsculas); desactívalo y entra.
 - [ ] En Secure: Wi-Fi + Tor bootstrap OK, audio OK, Bluetooth sigue
   apagado al arrancar.
+- [ ] **Recovery slot de verdad:** reinicia a Secure y teclea la
+  **frase de recuperación** en el prompt cryptodisk en vez de la
+  contraseña de arranque: debe llegar al escritorio igual. Si la
+  rechaza, foto (sin la frase): la rama recovery del wizard no sirve.
 - [ ] Vuelve a **Normal Mode**: entra sin contraseña y **sin** ver los
   datos cifrados (requisito de Mario: Normal usable con lo cifrado sellado).
 
-## 6. Carpeta GNOME «Marock»: las 16 entradas
+## 6. Carpeta GNOME «Marock»: las 18 entradas
 
 Abre el menú de aplicaciones. Debe existir la carpeta **Marock** con
-exactamente estas 16 entradas; marca cada una al abrirla (anota modo):
+exactamente estas 18 entradas; marca cada una al abrirla (anota modo):
 
 | # | Entrada | Abre sin error |
 |---|---|---|
@@ -153,6 +199,8 @@ exactamente estas 16 entradas; marca cada una al abrirla (anota modo):
 | 14 | Marock Verify | [ ] |
 | 15 | Marock Borrado Seguro | [ ] |
 | 16 | Espacio Persistente (Marock) — sustituye a la de Tails | [ ] |
+| 17 | Marock Actualizaciones | [ ] |
+| 18 | Marock Bienvenida | [ ] |
 
 - [ ] Ninguna ventana se congela al abrir (la UI no debe bloquearse
   esperando al daemon).
@@ -163,11 +211,42 @@ exactamente estas 16 entradas; marca cada una al abrirla (anota modo):
 
 ## 7. Checklist por app
 
+### Confirmación de presencia (G-04, P0 — probar antes que el resto)
+Las acciones que desprotegen (encender cámara/mic/GPS/Bluetooth,
+firewall a Normal, fijar relay de salida, restaurar killswitch,
+borrar persistencia…) exigen un código de un solo uso (90 s, atado
+a acción+parámetros) tecleado por ti. El código **nunca** debe viajar
+en una notificación de escritorio: el bus de sesión es monitorizable
+por cualquier proceso de tu usuario (BecomeMonitor), así que la
+notificación, si aparece, es solo un aviso **sin código**.
+- [ ] Pide una acción protegida (p. ej. encender cámara): aparece la
+  ventana GUI de Marock (o la tty) con la acción descrita y el código
+  solo ahí. **Si el código aparece en una notificación, para y foto:
+  G-04 sigue abierta.**
+- [ ] Teclea un código **incorrecto**: rechazado, la acción no se aplica.
+- [ ] Repite y deja pasar 90 s sin teclear: el código expira y no sirve.
+- [ ] Repite y teclea el correcto: la acción se aplica una sola vez;
+  reutilizar el mismo código no funciona.
+- [ ] Si ningún canal (GUI/tty) puede mostrar el código, la acción
+  debe fallar cerrada, nunca «pasar» sin confirmación ni volver a
+  enviar el código por notificación.
+- [ ] (Avanzado, evidencia G-04) En una terminal deja corriendo
+  `dbus-monitor --session` mientras pides otra acción protegida:
+  el código que muestra la GUI **no** debe aparecer en esa salida
+  (es lo que capturaría un proceso comprometido de tu usuario).
+  No fotografíes ni guardes la salida con códigos; anota solo
+  «código visible en el bus: sí/no». Si aparece, para: G-04 abierta.
+
 ### Control Center (dashboard)
 - [ ] Muestra modo (Normal/Secure), estado de Tor, cámara/mic/GPS/
   Bluetooth y totales Anti-Chupón sin errores.
 - [ ] La puntuación de postura cambia al aplicar cambios (p. ej. apagar
   cámara) y ningún estado desconocido se muestra como «apagado».
+- [ ] Página **Backup**: crear/restaurar/podar exigen escribir
+  `RESTAURAR`/`PODAR` y confirmación de presencia; un backup con
+  symlinks que escapen del destino debe rechazarse, no escribir fuera.
+- [ ] **Boot slots**: solo metadatos informativos; no promete rollback
+  autenticado (anti-rollback real sigue pendiente).
 
 ### Firewall y Anti-Chupón
 - [ ] Contadores se mueven al navegar (Tor Browser).
@@ -273,7 +352,7 @@ exactamente estas 16 entradas; marca cada una al abrirla (anota modo):
   (120 s), debe disparar pánico solo. (Opcional; tarda unos minutos.)
 
 ### Duress PIN ⚠️
-- [ ] Configúralo **sin** borrado de persistencia primero (PIN 4–12
+- [ ] Configúralo **sin** borrado de persistencia primero (PIN 6–12
   dígitos). 5 intentos fallidos → bloqueo temporal de 15 min.
 - [ ] Dispáralo solo sabiendo que: corta radios, bloquea sesión, limpia
   portapapeles y **apaga la máquina**. Debe pedir confirmación antes.
@@ -305,6 +384,15 @@ exactamente estas 16 entradas; marca cada una al abrirla (anota modo):
 - [ ] Muestra SBOM/manifiesto si se los das y advierte que un
   `SHA256SUMS` sin firmar no prueba autenticidad (sin llave de
   release todavía: fail-closed honesto).
+
+### Actualizaciones y Bienvenida (nuevas)
+- [ ] **Bienvenida** abre y explica Normal vs Secure sin prometer
+  «stable» ni anonimato absoluto.
+- [ ] **Actualizaciones**: sin llave de release real debe fallar
+  cerrada (deshabilitada con explicación), nunca instalar nada sin
+  firma verificada. El flujo MOK guiado, si aparece, declara
+  `protected=false`: enrolar la MOK hoy no autentica
+  grub.cfg/cmdline/initrd/squashfs.
 
 ### Borrado Seguro (nueva)
 - [ ] Crea un archivo de prueba, bórralo con la app (1 pasada):
@@ -340,8 +428,13 @@ No marques como fallo; son gates abiertos conocidos:
 
 - **Secure Boot / MOK**: sin enrolar; si tu BIOS lo exige, anótalo,
   pero no se afirma soporte todavía (riesgo evil-maid abierto).
-- **dm-verity + manifiesto firmado** en la ruta Secure: diseñados y
-  probados en unidad, aún no impuestos al arrancar.
+- **dm-verity + manifiesto firmado** en la ruta Secure: impuestos en
+  código (verificación fail-closed antes de montar el squashfs, clave
+  por instalación dentro del BOOT cifrado — no prueba origen oficial),
+  pero esta hoja es su primera evidencia física; la clave offline de
+  release y el anti-rollback autenticado siguen pendientes. No
+  manipules SYSTEM de tu USB principal para «probar» el tamper: ese
+  negativo va en QEMU o en una USB desechable.
 - **TPM2**: sellado pendiente de enrolar en este hardware.
 - **Actualizaciones firmadas**: backend listo pero **sin llave de
   release** → deshabilitado fail-closed; no hay página GUI aún.
@@ -365,7 +458,7 @@ energía. Si §3 dice RTL8821CE:
 1. La pantalla exacta donde se detuvo (TTY, GRUB, Greeter o la app).
 2. Qué entrada del menú elegiste y si era Normal o Secure.
 3. El mensaje de error completo de la app (no recortes la foto).
-4. Si el wizard falló: `marock-wizard.log` de la partición MAROCK-ESP.
+4. Si el wizard falló: `marock-wizard.log` de la partición MAROCKESP (LABEL; PARTLABEL `MAROCK-ESP`).
 5. Hora aproximada y qué hiciste justo antes (app, botón, cambio).
 6. Nunca: contraseñas, PIN, frases de recuperación, datos personales.
 
@@ -379,7 +472,13 @@ energía. Si §3 dice RTL8821CE:
 | Secure pide contraseña, fail-closed | | |
 | Wi-Fi + Tor + audio (Normal y Secure) | | |
 | Bluetooth apagado al boot, vuelve apagado | | |
-| 16 entradas GNOME abren | | |
+| 18 entradas GNOME abren | | |
+| Secure arranca en layout real ESP+MAROCKLIVE+BOOT+SYSTEM (G-31) | | |
+| Presencia: código solo en GUI/tty, nunca en notificación (G-04) | | |
+| Wizard: avisos wipe completo/wear-leveling/espacio libre (G-32) | | |
+| Wizard recovery=`s`: frase distinta y desbloquea Secure (§5) | | |
+| Wizard persistencia=`s`: se crea y desbloquea en §7 | | |
+| BORRAR físico en USB desechable → reintento sin reflashear (G-33) | | |
 | Persistencia sobrevive reinicio, no auto-desbloquea | | |
 | Killswitch panic/restore + log cifrado | | |
 | Duress sin borrado dispara y apaga | | |

@@ -1,8 +1,15 @@
 # Root filesystem protection (Agent 11)
 
-Status: design + userspace-verified prototype tooling. Kernel dm-verity
-`open` at boot is **not yet tested** (this VM has no device-mapper); see
-"Test evidence and the missing test". Applies to **Marock Secure Mode**
+Status: design + userspace-verified prototype tooling, plus the shipped
+installer Secure path now enforces dm-verity + signed manifest v2
+fail-closed in `marock-secure-unlock` (wizard-generated tree, random
+salt, no superblock, per-installation Ed25519 key inside the encrypted
+BOOT; QEMU evidence, physical Lenovo Secure boot still unproven — see
+`docs/product/grietas.md` G-02/G-31). That per-installation key is not
+an offline release key: it does not prove official origin, and no such
+release key exists yet (G-03). The pinned-release-key/UKI design below
+remains the target architecture, not a shipped claim; nothing here is
+"stable" or externally audited. Applies to **Marock Secure Mode**
 (installed USB) only. Normal Mode keeps upstream Tails behaviour and makes
 no verity claim. Baseline: `docs/BASELINE.md`.
 
@@ -51,11 +58,12 @@ read from the same untrusted medium proves nothing.
   --hash-block-size=4096 --data-blocks=<padded_size/4096>`
 - Data image zero-padded to a 4096 multiple (squashfs ignores the tail;
   `--data-blocks` pins the covered length so truncation is detected).
-- Salt: 32 zero bytes by default. The salt is **public** (stored in the
-  verity superblock), not a secret; a fixed recorded salt plus a
-  deterministic superblock UUID (derived from the padded image SHA-256 in
-  `build-verity.sh`) makes the hash tree byte-for-byte reproducible.
-  A release may use `--salt` with a recorded value; it must be in the manifest.
+- Salt: 32 zero bytes by default in the prototype `build-verity.sh`
+  tooling (reproducible tree); the shipped wizard instead generates a
+  random salt per installation, with no verity superblock, and binds
+  the salt and every other verity parameter inside the signed manifest
+  v2. Either way the salt is **public**, not a secret, and must be in
+  the signed manifest.
 - Hash-tree overhead: 128 SHA-256 hashes per 4096 block ⇒ ≈0.8 % of data
   size (≈13 MB per 1.6 GB image) plus superblock. Optional FEC parity
   (`--fec-device`) is **off** by default: it can repair USB bit-rot but adds
@@ -94,6 +102,18 @@ read from the same untrusted medium proves nothing.
    (monotonic version in manifest checked against TPM NV or user-confirmed
    version) is for Agents 08/24 to settle; until then Secure Mode must at
    least display the manifest version at boot.
+8. **Build-time pinning is enforced, not assumed:** the initramfs build
+   hook (`initramfs/hooks/marock`) refuses a config that does not
+   actually pin a LUKS UUID and a `MIN_SECURITY_VERSION` floor, that
+   re-enables manifest v1, or whose `PUBKEY_PATH` does not match where
+   the hook embeds the key; the key file must parse as an Ed25519
+   public key, and private-key material in that slot is never embedded
+   (that would publish the signing key in every initramfs). The
+   init-top lockdown likewise powers off if `marock.secure=1` appears
+   without exactly one `boot=marock`, so a Secure cmdline cannot fall
+   through to an unverified live-boot. These are code+unit-test
+   evidence only (`initramfs/tests/run-tests.sh`); they do not close
+   G-01/G-03 and prove nothing on physical hardware.
 
 ## Reproducibility
 

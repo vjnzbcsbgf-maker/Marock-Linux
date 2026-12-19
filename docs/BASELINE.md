@@ -1,11 +1,20 @@
 # Marock Linux — Chief Architect baseline decisions (2026-12-16)
 
 > **Historical design baseline, not a status report.** Written against
-> Tails 7.19; the current base is 7.19.1. Several targets below (signed
-> stage-0/UKI, dm-verity + signed manifest enforcement, TPM2 sealing,
-> signed release metadata) are designed/unit-tested but **not yet
-> implemented or proven** in the shipped experimental image. Current
-> state and honest limits: `README.md`.
+> Tails 7.19; the current base is **Tails 7.19.1**, Marock
+> **0.3.0-experimental** — not stable, not externally audited, and no
+> monetary valuation is claimed as proven. Implemented in code since
+> (local/QEMU evidence only, physical Lenovo Secure proof still pending):
+> dm-verity + Ed25519 manifest enforcement in Secure (per-install key
+> inside encrypted BOOT — authenticates SYSTEM against writes without
+> the boot password, does **not** prove official origin), init-bottom
+> fail-closed in Secure, presence confirmation in `marock-agentd`
+> (**reopened**, see Amendment v7), guided MOK flow (`protected=false`
+> until a MOK-signed chain exists), and fail-closed release-signing
+> tooling with **no real release key yet**. Still not proven: signed
+> stage-0/UKI chain, TPM2 sealing, signed release metadata, anti-rollback
+> floor. Current state and honest limits: `README.md`,
+> `docs/product/grietas.md`, `THREAT_MODEL.md` §10.
 
 These decisions bind all 30 agents in phase 1–3. Challenge them in your report
 with evidence; do not silently design a different system.
@@ -223,3 +232,76 @@ the build environment this workspace lacks (no /dev/kvm here).
   permission to create workflow files (403 on AEGIS-V). If upload is blocked,
   Mario adds the provided file at `.github/workflows/build-marock.yml`
   himself; everything else uploads normally.
+
+## Amendment v7 (2026-12-18, audit 300): reopened/new gates — do not claim closed
+
+These bind every claim, UI string and sales surface until each gate has
+the named evidence. Full register: `docs/product/grietas.md`.
+
+1. **G-04 presence confirmation is REOPENED (P0).** The one-time code
+   (90 s, bound to action+params+uid+pid) was delivered in the body of
+   `org.freedesktop.Notifications.Notify` on the session bus. That bus
+   is monitorable by any process of the same uid (`BecomeMonitor` /
+   eavesdrop is allowed by the default `session.conf` policy;
+   `dbus-monitor --session` needs no privilege), and the rootfs ships
+   no bus policy restricting it. Authenticating the bus peer and the
+   notification owner does not detect monitors, so a compromised
+   uid-1000 process could request a de-protecting action, capture the
+   code, and return it from its own pid — satisfying the binding with
+   no human present. **Rule: a presence secret must never travel on
+   the session bus.** Current code orders verified Marock GUI → tty
+   and demotes the notification to a code-free notice; if no verified
+   channel can deliver, it must fail closed, never fall back to a
+   code-bearing notification. Closure needs: a real-session-bus test
+   attempting `BecomeMonitor` as uid 1000 proving the code is not
+   capturable, tests updated so none expects the old insecure channel,
+   and evidence in a real GNOME session on the Lenovo.
+2. **G-31 MAROCKLIVE FAT UUID (P0, code-fixed, evidence pending).**
+   `block_installer_fallback` required a long 8-4-4-4-12 UUID, but
+   MAROCKLIVE is FAT32 (`mformat -N 4d41524c`), so blkid reports the
+   short serial `4D41-524C` and Secure died after full verification
+   in the real provisioned layout (ESP+MAROCKLIVE+BOOT+SYSTEM on one
+   stick). The test masked it with a long-UUID blkid stub a FAT
+   filesystem never produces. Code now accepts the FAT `XXXX-XXXX`
+   form (without widening the LUKS/ext UUID check), writes it verbatim
+   to `devices-already-tried-to-mount`, and blocks every MAROCKLIVE
+   present. The blkid stub now returns `4D41-524C` with a must-succeed
+   case (installer suite 38 OK / 1 skipped, 2026-12-18); closure still
+   needs QEMU re-run and physical Lenovo Secure boot in the real layout.
+3. **G-32 plaintext remanence inside BOOT/SYSTEM/PERSIST (P1).**
+   Zeroing only the first/last 16 MiB before `luksFormat` left the
+   interior of a reused stick readable in raw form outside the
+   encryption (worst in PERSIST, never opened/formatted inside by the
+   wizard) while the summary claimed the space was overwritten.
+   Code now overwrites each whole partition with zeros before
+   `luksFormat`, with readback checks, and the summary states the
+   time cost and the honest limit: logical overwrite only — flash
+   wear-levelling may retain unreachable old cells, so this is not a
+   physical-erasure guarantee for a previously used stick, and
+   unassigned space outside the partitions is not wiped by default.
+   A local seeded-pattern regression over a 64 MiB partition interior
+   passes; closure still needs a QEMU seeded-pattern provisioning test
+   and real wipe timing on the target Kingston/Lenovo.
+4. **G-33 BORRAR / disk-validation coverage (P1, partial).** The
+   interrupted-install recovery (`BORRAR`), duplicate-label rejection
+   and identity-change refusals previously had only text asserts; they
+   now have behavioural PATH-stub tests (happy-path deletion order;
+   marker present, unreadable ESP, foreign partlabel, changed identity
+   or answer != `BORRAR` must not call `parted rm`). Still missing:
+   QEMU `wizard-interrupted` (provision halfway, reboot into Setup,
+   type `BORRAR`, complete), wizard recovery/persistence branches
+   exercised with real answers (today `wizard-full` answers `n`/`n`),
+   and physical Lenovo evidence. A green stub does not prove
+   kernel/udev timing on hardware, so BORRAR must not be described as
+   hardware-proven.
+5. **No claim upgrades from code alone.** dm-verity Secure,
+   init-bottom fail-closed, backup symlink chain, duress PIN ≥ 6
+   (app-level, not a LUKS decoy slot), `boot_slots` metadata and the
+   guided MOK flow are code+local-test state. `protected=false` until
+   a MOK-signed chain authenticates grub.cfg/cmdline/initrd/squashfs;
+   enrolling a MOK alone authenticates none of them. Release signing
+   tooling fails closed because no real offline key exists yet.
+   Physical Lenovo evidence, the offline key ceremony, external audit
+   and legal review remain release gates; GPL licensing permits
+   selling without closing the code, and any price must be justified
+   by hardware, support and audit work actually delivered.

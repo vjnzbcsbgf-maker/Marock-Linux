@@ -57,6 +57,14 @@ case "$channel" in
     experimental|alpha|beta|stable) ;;
     *) echo "error: --channel must be experimental|alpha|beta|stable" >&2; exit 2 ;;
 esac
+if [[ -n "$source_commit" && ! "$source_commit" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
+    echo "error: --source-commit must be a hex git commit id (7-64 chars)" >&2
+    exit 2
+fi
+if [[ -n "${SOURCE_DATE_EPOCH:-}" && ! "$SOURCE_DATE_EPOCH" =~ ^[0-9]{1,12}$ ]]; then
+    echo "error: SOURCE_DATE_EPOCH must be a non-negative integer epoch" >&2
+    exit 2
+fi
 # BASELINE honesty rule: 0.x is never stable.
 if [[ "$version" == 0.* && "$channel" == "stable" ]]; then
     echo "error: 0.x versions cannot be channel=stable" >&2; exit 2
@@ -64,13 +72,41 @@ fi
 
 expected_name="marock-linux-${version}-tails${upstream}-x86_64.iso"
 iso_name="$(basename -- "$iso")"
+# The name goes verbatim into SHA256SUMS: a newline/backslash/control
+# character would forge extra sums lines or break every verifier.
+if [[ "$iso_name" == *[$'\n\r\t\\']* || "$iso_name" == -* ]]; then
+    echo "error: ISO filename contains characters unsafe for SHA256SUMS: $iso_name" >&2
+    exit 2
+fi
 if [[ "$iso_name" != "$expected_name" ]]; then
     echo "warning: ISO filename '$iso_name' != expected '$expected_name'" >&2
     echo "warning: metadata will record the actual filename; rename before publishing" >&2
 fi
 
-sha256="$(sha256sum -- "$iso" | awk '{print $1}')"
-size_bytes="$(stat -c %s -- "$iso")"
+# Hash and size from ONE open, counting bytes actually read: separate
+# sha256sum/stat calls can describe two different files if the ISO is
+# swapped or still being written between them. An empty "ISO" is
+# never a release (sign-release refuses size 0; refuse here too so an
+# unsigned empty image cannot pass verify --allow-unsigned).
+hash_line="$(python3 - "$iso" <<'PYEOF'
+import hashlib, os, sys
+h = hashlib.sha256(); total = 0
+with open(sys.argv[1], "rb") as fh:
+    before = os.fstat(fh.fileno())
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk); total += len(chunk)
+    after = os.fstat(fh.fileno())
+if total == 0:
+    print("error: ISO is empty: %s" % sys.argv[1], file=sys.stderr); sys.exit(1)
+if (before.st_size, before.st_mtime_ns, before.st_ino) != \
+        (after.st_size, after.st_mtime_ns, after.st_ino) or \
+        total != after.st_size:
+    print("error: ISO changed while hashing; refusing inconsistent "
+          "metadata", file=sys.stderr); sys.exit(1)
+print(h.hexdigest(), total)
+PYEOF
+)"
+read -r sha256 size_bytes <<< "$hash_line"
 epoch="${SOURCE_DATE_EPOCH:-$(date -u +%s)}"
 build_date="$(date -u -d "@${epoch}" +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -94,8 +130,10 @@ meta = {
     "source_commit": commit or None,
     "signed": False,
     "notes": (
-        "ISO is integrity-protected by SHA-256 + signed metadata, not "
-        "encrypted. Encryption applies to the installed-USB LUKS2 layout. "
+        "ISO is not encrypted; SHA-256 here proves integrity only "
+        "against this file. Authenticity requires signed=true metadata "
+        "verified against a pinned release-key fingerprint. Encryption "
+        "applies to the installed-USB LUKS2 layout. "
         "Secure Boot only with an enrolled Marock/MOK key."
     ),
 }
@@ -112,9 +150,36 @@ if [[ "$dry_run" -eq 1 ]]; then
     exit 0
 fi
 
+# Never clobber a signed release directory: fresh unsigned sums/metadata
+# next to stale .sig files is an inconsistent (and destructive) state.
 mkdir -p -- "$out"
-printf '%s\n' "$sums_line" > "${out}/SHA256SUMS"
-printf '%s\n' "$metadata" > "${out}/release-metadata.json"
+[[ -d "$out" ]] || { echo "error: --out is not a directory: $out" >&2; exit 1; }
+for f in SHA256SUMS.sig release-metadata.json.sig update-manifest.json; do
+    if [[ -e "${out}/${f}" || -L "${out}/${f}" ]]; then
+        echo "error: ${out}/${f} exists — refusing to overwrite a signed release dir" >&2
+        exit 1
+    fi
+done
+for f in SHA256SUMS release-metadata.json; do
+    if [[ -L "${out}/${f}" ]]; then
+        echo "error: ${out}/${f} is a symlink — refusing to write through it" >&2
+        exit 1
+    fi
+done
+# Write with O_NOFOLLOW: the symlink check above and a plain `>`
+# truncation race -- a symlink swapped in between would truncate its
+# target. O_NOFOLLOW makes the open itself refuse a symlink.
+python3 - "$out" "$sums_line" "$metadata" <<'PYEOF'
+import os, sys
+out, sums_line, metadata = sys.argv[1:4]
+for name, text in (("SHA256SUMS", sums_line),
+                   ("release-metadata.json", metadata)):
+    fd = os.open(os.path.join(out, name),
+                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+PYEOF
 echo "wrote ${out}/SHA256SUMS"
 echo "wrote ${out}/release-metadata.json"
 echo "sha256: $sha256"

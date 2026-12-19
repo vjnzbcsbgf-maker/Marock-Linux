@@ -58,8 +58,9 @@ while [[ $# -gt 0 ]]; do
 		--dry-run) dry_run=1; shift ;;
 		-h|--help) usage; exit 0 ;;
 		*pass*|*secret*|*keyfile*|*token*)
-			die "refusing secret-like argument '$1': secrets never belong in grub.cfg" ;;
-		*) die "unknown argument: $1" ;;
+			# Never echo the argument: it may itself be the secret.
+			die "refusing secret-like argument: secrets never belong in grub.cfg" ;;
+		*) die "unknown argument (see --help)" ;;
 	esac
 done
 
@@ -69,12 +70,19 @@ case "$profile" in
 	*) die "invalid --profile '$profile' (expected iso or installed)" ;;
 esac
 
-[[ "$timeout" =~ ^[0-9]+$ ]] || die "--timeout must be a number, got '$timeout'"
+# Decimal only, length-capped before arithmetic: bash (( )) would read a
+# leading zero as octal (010 -> 8, 08 -> error) and a huge value wraps
+# around 64 bits, which once let 18446744073709551676 pass as <= 60.
+[[ "$timeout" =~ ^[0-9]{1,9}$ ]] || die "--timeout must be a number between 0 and 60"
+timeout=$((10#$timeout))
 (( timeout <= 60 )) || die "--timeout must be between 0 and 60"
 
 uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 if [[ -n "$system_uuid" ]]; then
 	[[ "$system_uuid" =~ $uuid_re ]] || die "--system-uuid is not a valid UUID: '$system_uuid'"
+	if [[ "$profile" == "installed" && "$system_uuid" == "00000000-0000-0000-0000-000000000000" ]]; then
+		die "--system-uuid is the all-zero placeholder; an installed USB needs the real LUKS2 SYSTEM UUID (Secure would fail closed on every boot)"
+	fi
 elif [[ "$profile" == "installed" ]]; then
 	die "--profile installed requires --system-uuid (LUKS2 system partition UUID)"
 else
@@ -106,6 +114,13 @@ if [[ "$dry_run" -eq 1 || -z "$output" ]]; then
 	exit 0
 fi
 
+if [[ -d "$output" ]]; then
+	die "--output is a directory: $output"
+fi
+if [[ -L "$output" ]]; then
+	die "--output is a symlink: $output (refusing to replace the link instead of its target)"
+fi
+[[ -d "$(dirname -- "$output")" ]] || die "output directory does not exist: $(dirname -- "$output")"
 if [[ -e "$output" && "$force" -ne 1 ]]; then
 	die "$output already exists (use --force to overwrite, --dry-run to preview)"
 fi

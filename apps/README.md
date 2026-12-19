@@ -1,5 +1,12 @@
 # Apps de Marock Linux (menú GNOME)
 
+> Estado: 0.3.0-experimental, sin auditar externamente. Nada de lo
+> descrito aquí es «stable» ni está probado en hardware real hasta que
+> pasen las puertas del auditor final (arranque Secure físico en la
+> Lenovo con evidencia, MOK con cadena firmada, clave offline de
+> release, confirmación de presencia con bus real y en GNOME real).
+> Registro por grieta: `docs/product/grietas.md`.
+
 Todas las tools de Marock viven en el menú de aplicaciones de GNOME, en la
 carpeta **Marock**. Son una sola GUI, `marock-control` (Python3 + Gtk3, sin
 dependencias externas), abierta en distintas páginas según la entrada.
@@ -47,7 +54,9 @@ entradas de la carpeta **Marock** comparten `Categories=System;Security;`
 - **Marock Cámara y Micrófono** (`--page privacy`): interruptores a nivel
   sistema; el agente deshabilita el dispositivo para todas las apps.
 - **Marock Cifrado** (`--page encryption`): estado LUKS de las particiones,
-  cambiar la contraseña de arranque y añadir passphrase de recuperación.
+  cambiar la contraseña de arranque, añadir passphrase de recuperación y
+  ver los slots de arranque (`boot_slots`, solo metadatos: no desbloquea
+  ni modifica nada).
 - **Marock Persistencia Cifrada / Espacio Persistente (Marock)**
   (`--page persistence`): crear, desbloquear, bloquear, cambiar passphrase
   y borrar criptográficamente la persistencia LUKS2 de Marock (con su
@@ -56,8 +65,20 @@ entradas de la carpeta **Marock** comparten `Categories=System;Security;`
   los presets de bind-mount de Tails quedan reemplazados por la
   persistencia LUKS2 de Marock, y en Normal Mode **no** se desbloquea
   automáticamente.
-- **Marock Duress PIN** (`--page duress`): PIN de emergencia; opcionalmente
-  borra la persistencia al dispararse.
+- **Marock Duress PIN** (`--page duress`): PIN de emergencia de **6 a 12
+  dígitos** (mínimo 6 unificado en daemon, GUI y módulo); opcionalmente
+  borra la persistencia al dispararse. Es a nivel app, no un slot LUKS
+  de coacción ni un sistema señuelo a nivel disco.
+- **Marock Backup cifrado** (página `--page backup` del Control Center,
+  sin entrada propia en el menú): crear, verificar, listar, restaurar
+  (`RESTAURAR`) y podar (`PODAR`) copias `marock-backup-….tar.gpg`;
+  restaurar y podar exigen además confirmación de presencia (abajo).
+- **Marock Actualizaciones** (`--page updates`): estado de actualización;
+  sin clave de firma de release real todavía, el canal firmado falla
+  cerrado y no se afirma que haya updates autenticados operativos.
+- **Marock Bienvenida** (`marock-welcome`): bienvenida propia de Marock;
+  no sustituye la Welcome Screen de Tails (idioma, persistencia de Tails
+  y bridges se configuran allí antes de entrar).
 - **Marock Tor — Mapa de Relays** (`marock-tor`): globo 3D de relays,
   selección manual/aleatoria, rotación, ubicación en vivo, anti-ISP.
 - **Marock Perfiles** (`marock-profiles`): multiperfil GUI
@@ -93,10 +114,58 @@ entradas de la carpeta **Marock** comparten `Categories=System;Security;`
   destruyen las claves LUKS; ni con la passphrase se recuperan los datos.
 - Desactivar cámara/micrófono es a nivel de sistema operativo, no un
   interruptor físico: firmware comprometido queda fuera de alcance.
+- **Defaults al arrancar: solo Bluetooth nace apagado.** Cámara,
+  micrófono y geolocalización (geoclue/iio-sensor-proxy) funcionan
+  hasta que los apagas con su interruptor (blacklist en runtime, no
+  estática; G-09 en `docs/product/grietas.md`). No des por hecho que
+  «blindado» significa sensores apagados por defecto: apágalos tú
+  antes de la sesión sensible.
 - Red por app es Tor o nada, nunca salida directa.
 - La carpeta GNOME y los defaults dconf requieren que el rootfs de apps se
   copie al sistema vivo al arrancar (init-bottom, ambos modos) y que dconf
-  compile la base `local` (`dconf update`).
+  compile la base `local` (`dconf update`). Si esa capa no se instala
+  completa: en **Secure Mode el arranque falla cerrado** (apagado en
+  bucle, sin sesión «blindada» a medias) y en **Normal Mode** arranca con
+  el marcador inconfundible `/etc/marock/ARMOR-DEGRADED`.
+- Sobrescribir no es borrado físico garantizado: en flash con
+  wear-leveling pueden quedar celdas viejas inalcanzables. Igual aplica
+  al provisionamiento del wizard (sobrescritura lógica completa de
+  BOOT/SYSTEM/PERSIST antes de `luksFormat`, con coste en minutos en USB
+  lenta) y al espacio sin asignar de la USB, que puede retener datos
+  recuperables de una vida anterior si no se borra explícitamente.
+
+## Confirmación de presencia (acciones que desprotegen)
+
+Acciones como apagar el firewall (`firewall_set normal`), encender
+cámara/micrófono/GPS/Bluetooth, fijar relays de salida Tor, restaurar o
+podar backups o borrar la persistencia exigen un código de un solo uso
+(90 s, máximo 3 intentos, atado a acción+parámetros+uid+pid+starttime
+del solicitante) que la persona teclea en la app. Sin código tecleado,
+la acción no se ejecuta. En el canal GUI el código solo vuelve por el
+socket del daemon a un peer GUI Marock verificado, que debe mostrarlo
+para que lo teclees: nunca debe auto-responder con él.
+
+**El código nunca viaja por el bus de sesión.** Una auditoría demostró
+que enviarlo en el cuerpo de una notificación D-Bus era capturable por
+cualquier proceso del mismo uid vía `BecomeMonitor`/eavesdrop
+(`dbus-monitor --session` no necesita privilegios y no hay policy en el
+rootfs que lo restrinja): autenticar bus y destinatario no detecta
+monitores. El orden actual de entrega es: **GUI Marock verificada**
+primero (su diálogo muestra el código) y **tty de consola** después; la
+notificación solo se envía tras una entrega por tty, como aviso **sin
+código** (con guarda de que el aviso no lo contenga). Si ningún
+canal entrega, se falla cerrado: nunca se vuelve a la notificación con
+código.
+
+Estado honesto: esta grieta (G-04 en `docs/product/grietas.md`) está
+**reabierta, no cerrada**. Faltan el test con bus de sesión real que
+intente `BecomeMonitor` como uid 1000 y pruebe que el código no es
+capturable, actualizar los tests que aún codifican el canal viejo y
+evidencia en sesión GNOME real en la Lenovo (la tty puede no verse desde
+la sesión gráfica). Límite residual: quien lance la GUI real obtiene una
+ventana, no auto-confirmación, pero ptrace sobre su propio hijo GUI
+sigue siendo un límite documentado. No afirmes que la confirmación está
+probada en hardware.
 
 ## Tor: relay manual/aleatorio, ubicación en vivo y protección ante ISP
 

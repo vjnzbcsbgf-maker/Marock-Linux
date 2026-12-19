@@ -411,7 +411,8 @@ class CliTests(unittest.TestCase):
         parser.optionxform = str
         parser.read(DESKTOP, encoding="utf-8")
         entry = parser["Desktop Entry"]
-        self.assertEqual(entry["Exec"], "marock-metadata")
+        self.assertEqual(entry["Exec"], "/usr/bin/python3 -I "
+                         "/usr/local/bin/marock-metadata")
         self.assertEqual(entry["Type"], "Application")
         self.assertIn("Name[en]", entry)
         self.assertIn("Comment[en]", entry)

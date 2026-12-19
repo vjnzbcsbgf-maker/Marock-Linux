@@ -39,9 +39,20 @@ if [ -z "$INPUT" ] || [ -z "$OUTDIR" ]; then usage; fi
 [ -f "$INPUT" ] || { echo "input not found: $INPUT" >&2; exit 1; }
 case "$SALT" in *[!0-9a-fA-F]*|'') echo "salt must be hex" >&2; exit 1 ;; esac
 [ "${#SALT}" -eq 64 ] || { echo "salt must be 64 hex chars (32 bytes)" >&2; exit 1; }
-command -v veritysetup >/dev/null || { echo "veritysetup not found (cryptsetup package)" >&2; exit 1; }
 
 INPUT_SIZE=$(stat -c %s "$INPUT")
+# An empty image would pin data_blocks=0: nothing covered, nothing verified.
+[ "$INPUT_SIZE" -gt 0 ] || { echo "input is empty: $INPUT" >&2; exit 1; }
+# "Input never modified" must hold even when OUTDIR is the input's own
+# directory: refuse if any output path resolves to the input itself
+# (e.g. INPUT=OUTDIR/filesystem.verity would be rm -f'ed below).
+INPUT_REAL=$(realpath -m -- "$INPUT")
+for out in filesystem.squashfs.padded filesystem.verity \
+           root-hash.txt manifest-fragment.json; do
+    if [ "$(realpath -m -- "$OUTDIR/$out")" = "$INPUT_REAL" ]; then
+        echo "refusing: output $OUTDIR/$out is the input image" >&2; exit 1
+    fi
+done
 PADDED_SIZE=$(( (INPUT_SIZE + DATA_BLOCK - 1) / DATA_BLOCK * DATA_BLOCK ))
 DATA_BLOCKS=$(( PADDED_SIZE / DATA_BLOCK ))
 
@@ -50,13 +61,19 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "dry-run: would write $OUTDIR/filesystem.squashfs.padded, filesystem.verity, root-hash.txt, manifest-fragment.json"
     exit 0
 fi
+command -v veritysetup >/dev/null || { echo "veritysetup not found (cryptsetup package)" >&2; exit 1; }
 
 mkdir -p "$OUTDIR"
 PADDED="$OUTDIR/filesystem.squashfs.padded"
 HASHDEV="$OUTDIR/filesystem.verity"
+# Remove every output name first: a pre-planted symlink (or hardlink to
+# the input / another file) at an output path would make cp / cat >
+# truncate and overwrite the link target. rm -f unlinks the name itself;
+# a directory at an output path makes rm fail and aborts before any write.
+rm -f -- "$PADDED" "$HASHDEV" "$OUTDIR/root-hash.txt" \
+    "$OUTDIR/manifest-fragment.json"
 cp -- "$INPUT" "$PADDED"
 truncate -s "$PADDED_SIZE" "$PADDED"   # zero-pad tail to a whole data block
-rm -f "$HASHDEV"
 
 # Deterministic superblock UUID derived from the padded image hash, so the
 # hash tree is byte-for-byte reproducible (veritysetup would randomize it).

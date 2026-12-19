@@ -85,8 +85,20 @@ class FakeBoot:
             for slot, (_, kdf) in self.slots.items():
                 keyslots[slot] = {
                     "type": "luks2", "kdf": kdf,
-                    "salt": "c2VjcmV0LXNhbHQ=", "key_size": 64}
-            return 0, json.dumps({"keyslots": keyslots}), ""
+                    "salt": "c2VjcmV0LXNhbHQ=", "key_size": 64,
+                    "area": {"type": "raw", "offset": "SECRET-OFFSET",
+                             "size": "258048",
+                             "encryption": "aes-xts-plain64",
+                             "key_size": 64}}
+            return 0, json.dumps({
+                "keyslots": keyslots,
+                "digests": {"0": {"type": "pbkdf2",
+                                  "salt": "c2VjcmV0LXNhbHQ=",
+                                  "digest": "SECRET-DIGEST"}},
+                "segments": {"0": {"type": "crypt",
+                                   "offset": "SECRET-SEGMENT",
+                                   "iv_offset": "0"}},
+                "config": {"json_size": "12288"}}), ""
         if "open" in cmd and "--test-passphrase" in cmd:
             key = self._key(cmd)
             slot = cmd[cmd.index("--key-slot") + 1] \
@@ -391,14 +403,159 @@ class StatusAndSlotsTests(unittest.TestCase):
         self.assertEqual(result["slots_free"], 29)
         self.assertEqual([s["kdf"] for s in result["slots"]],
                          ["pbkdf2", "argon2id", "pbkdf2"])
-        self.assertNotIn("salt", json.dumps(result))
-        self.assertNotIn("c2VjcmV0", json.dumps(result))
+        for secret in ("salt", "c2VjcmV0", "SECRET-DIGEST",
+                       "SECRET-OFFSET", "SECRET-SEGMENT", "digest",
+                       "offset", "key_size", "area", "segments"):
+            self.assertNotIn(secret, json.dumps(result))
         # No PBKDF2 slot -> GRUB warning; single slot -> recovery warning.
         fake = FakeBoot({"0": (OLD, dict(ARGON))})
         result = encryption.boot_slots(runner=fake)
         joined = " ".join(result["warnings"])
         self.assertIn("GRUB", joined)
         self.assertIn("no recovery", joined)
+        self.assertFalse(result["has_pbkdf2_slot"])
+        self.assertTrue(result["has_argon2id_slot"])
+
+    def test_boot_slots_exact_gui_shape(self):
+        result = encryption.boot_slots(runner=FakeBoot())
+        self.assertEqual(
+            set(result), {"ok", "device", "slots", "slots_used",
+                          "slots_free", "has_pbkdf2_slot",
+                          "has_argon2id_slot", "warnings", "note"})
+        self.assertEqual(result["device"], "/dev/sdb3")
+        self.assertTrue(result["has_pbkdf2_slot"])
+        self.assertTrue(result["has_argon2id_slot"])
+        self.assertEqual(result["warnings"], [])
+        entry_keys = {"slot", "kdf", "kdf_ok", "hash", "iterations",
+                      "memory_kib", "time", "cpus"}
+        for entry in result["slots"]:
+            self.assertEqual(set(entry), entry_keys)
+            self.assertIsInstance(entry["slot"], str)
+        self.assertEqual(result["slots"][0],
+                         {"slot": "0", "kdf": "pbkdf2", "kdf_ok": True,
+                          "hash": "sha512", "iterations": 1234567,
+                          "memory_kib": None, "time": None,
+                          "cpus": None})
+        self.assertEqual(result["slots"][1],
+                         {"slot": "1", "kdf": "argon2id",
+                          "kdf_ok": True, "hash": None,
+                          "iterations": None, "memory_kib": 524288,
+                          "time": 4, "cpus": 4})
+        json.dumps(result)  # GUI-bound: must stay JSON-serializable
+
+    def test_boot_slots_normal_safe_commands_only(self):
+        # Metadata-only: blkid discovery + one luksDump of the
+        # plaintext header. Never unlock/mount/test a passphrase.
+        fake = FakeBoot()
+        result = encryption.boot_slots(runner=fake)
+        self.assertTrue(result["ok"], result)
+        for cmd in fake.calls:
+            self.assertIn(cmd[0], ("blkid", "cryptsetup"), cmd)
+        self.assertEqual(
+            fake.commands("cryptsetup"),
+            [["cryptsetup", "luksDump", "--dump-json-metadata",
+              "/dev/sdb3"]])
+        joined = " ".join(" ".join(c) for c in fake.calls)
+        for verb in ("open", "--test-passphrase", "mount",
+                      "luksAddKey", "luksChangeKey", "luksKillSlot",
+                      "luksFormat", OLD, NEW, REC):
+            self.assertNotIn(verb, joined)
+
+    @staticmethod
+    def _metadata_runner(metadata, dump_rc=0):
+        def runner(cmd, input_bytes=None):
+            joined = " ".join(cmd)
+            if "LABEL=marock-boot" in joined:
+                return 0, "/dev/sdb3\n", ""
+            if "LABEL=MAROCK-BOOT" in joined:
+                return 2, "", ""
+            if "export" in cmd:
+                return 0, ("TYPE=crypto_LUKS\nLABEL=marock-boot\n"
+                           "PARTLABEL=MAROCK-BOOT\n"), ""
+            if "luksDump" in cmd:
+                payload = metadata if isinstance(metadata, str) \
+                    else json.dumps(metadata)
+                return dump_rc, payload, "dump exploded"
+            return 0, "", ""
+        return runner
+
+    def test_boot_slots_hostile_metadata_never_crashes_or_leaks(self):
+        # Structural damage -> ok=False, raw header strings not echoed.
+        for metadata in ({}, {"keyslots": None},
+                         {"keyslots": []}, "not json", "[]",
+                         {"keyslots": {"²": {"kdf": dict(PBKDF2)}}},
+                         {"keyslots": {"01": {"kdf": dict(PBKDF2)},
+                                       "1": {"kdf": dict(PBKDF2)}}},
+                         {"keyslots": {"32": {"kdf": dict(PBKDF2)}}},
+                         {"keyslots": {"SECRET-SLOT-ID": {}}},
+                         {"keyslots": {"0": "not-a-dict"}}):
+            result = encryption.boot_slots(
+                runner=self._metadata_runner(metadata))
+            self.assertFalse(result["ok"], metadata)
+            self.assertEqual(set(result), {"ok", "errors"})
+            self.assertNotIn("SECRET", json.dumps(result))
+        # Per-slot KDF damage -> sanitized entry, kdf_ok=False.
+        for kdf in ("pbkdf2", [], None, 42,
+                    {"type": {"x": "SECRET-TYPE"}},
+                    {"type": "SECRET-TYPE"},
+                    {"type": "pbkdf2", "hash": "SECRET-HASH",
+                     "iterations": 2000000},
+                    {"type": "pbkdf2", "hash": "sha512",
+                     "iterations": 10 ** 30},
+                    {"type": "pbkdf2", "hash": "sha512",
+                     "iterations": -5},
+                    {"type": "argon2id", "memory": True,
+                     "time": 4, "cpus": 4}):
+            result = encryption.boot_slots(runner=self._metadata_runner(
+                {"keyslots": {"0": {"kdf": kdf,
+                                    "salt": "SECRET-SALT"}}}))
+            self.assertTrue(result["ok"], kdf)
+            self.assertFalse(result["slots"][0]["kdf_ok"], kdf)
+            self.assertNotIn("SECRET", json.dumps(result))
+            json.dumps(result)
+        # Unknown KDF type collapses to None, never the raw string.
+        result = encryption.boot_slots(runner=self._metadata_runner(
+            {"keyslots": {"0": {"kdf": {"type": "scrypt"}}}}))
+        self.assertIsNone(result["slots"][0]["kdf"])
+
+    def test_boot_slots_discovery_and_dump_errors(self):
+        # No device / cloned duplicate / PARTLABEL spoof: refused
+        # before any luksDump touches a header.
+        for fake in (FakeBoot(devices=()),
+                     FakeBoot(devices=("/dev/sdb3", "/dev/sdc3")),
+                     FakeBoot(partlabel="SOMETHING-ELSE"),
+                     FakeBoot(partlabel=None)):
+            result = encryption.boot_slots(runner=fake)
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(fake.commands("luksDump"), [])
+        result = encryption.boot_slots(
+            runner=self._metadata_runner({}, dump_rc=5))
+        self.assertFalse(result["ok"])
+        self.assertIn("luksDump failed", result["errors"][0])
+
+    def test_boot_slots_warnings_matrix(self):
+        # Empty header: one clear warning, counts still exact.
+        result = encryption.boot_slots(runner=FakeBoot({}))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["slots_used"], result["slots_free"]),
+                         (0, 32))
+        self.assertIn("no key slots", " ".join(result["warnings"]))
+        # PBKDF2-only pair: GRUB fine, Argon2id absence flagged.
+        result = encryption.boot_slots(runner=FakeBoot(
+            {"0": (OLD, dict(PBKDF2)), "2": (REC, dict(PBKDF2))}))
+        self.assertTrue(result["has_pbkdf2_slot"])
+        self.assertFalse(result["has_argon2id_slot"])
+        self.assertIn("no Argon2id", " ".join(result["warnings"]))
+        self.assertNotIn("GRUB", " ".join(result["warnings"]))
+        # Below-floor PBKDF2: present for GRUB, but kdf_ok=False and
+        # the weak value is shown so the GUI can explain.
+        weak = dict(PBKDF2, iterations=1000)
+        result = encryption.boot_slots(runner=FakeBoot(
+            {"0": (OLD, weak), "1": (OLD, dict(ARGON))}))
+        self.assertTrue(result["has_pbkdf2_slot"])
+        self.assertFalse(result["slots"][0]["kdf_ok"])
+        self.assertEqual(result["slots"][0]["iterations"], 1000)
+        self.assertIn("below-floor", " ".join(result["warnings"]))
 
 
 if __name__ == "__main__":

@@ -89,11 +89,25 @@ class TempEnv(unittest.TestCase):
         self.mapper = os.path.join(self.tmp.name, "mapper")
         self.mounts = os.path.join(self.tmp.name, "mounts")
         open(self.mounts, "w").close()
+        self.mountinfo = os.path.join(self.tmp.name, "mountinfo")
+        open(self.mountinfo, "w").close()
         self.backup = os.path.join(self.tmp.name, "etc-marock")
 
     def write_mounts(self, lines):
         with open(self.mounts, "w") as fh:
             fh.write("".join(lines))
+
+    def write_mountinfo(self, entries):
+        """entries: (root, mountpoint, source) in REAL mountinfo
+        format: id parent major:minor root mountpoint options
+        [optional] - fstype source super-options. A bind mount's
+        source is the underlying device, root is the bound path."""
+        with open(self.mountinfo, "w") as fh:
+            for i, (root, mp, src) in enumerate(entries):
+                fh.write(
+                    "%d 1 254:0 %s %s rw,nosuid,nodev,relatime "
+                    "shared:%d - ext4 %s rw,seclabel\n"
+                    % (40 + i, root, mp, 20 + i, src))
 
 
 class TestStatus(TempEnv):
@@ -266,10 +280,13 @@ class TestUnlockLock(TempEnv):
 
     def test_lock_unmounts_and_closes(self):
         open(self.mapper, "w").close()
-        self.write_mounts([
-            "%s %s ext4 rw 0 0\n" % (self.mapper, self.mountpoint),
-            "%s/Persistent %s/Persistent ext4 rw 0 0\n"
-            % (self.mountpoint, self.home)])
+        # Real mountinfo: BOTH mounts report the mapper device as
+        # source; only root ("/" vs "/Persistent") tells the bind
+        # apart. The old /proc/mounts source check never matched.
+        self.write_mountinfo([
+            ("/", self.mountpoint, self.mapper),
+            ("/Persistent", os.path.join(self.home, "Persistent"),
+             self.mapper)])
         def handler(argv, inp):
             if argv[:2] == ["cryptsetup", "status"]:
                 return 0, "device:  /dev/sdb5\n", ""
@@ -279,10 +296,14 @@ class TestUnlockLock(TempEnv):
         runner = FakeRunner(handler)
         result = P.lock(runner=runner, mountpoint=self.mountpoint,
                         mapper=self.mapper, home=self.home,
-                        mounts_path=self.mounts)
+                        mounts_path=self.mounts,
+                        mountinfo_path=self.mountinfo)
         self.assertTrue(result["locked"])
         umounts = [a for a in runner.argv_list() if a[0] == "umount"]
-        self.assertEqual(len(umounts), 2)
+        # bind first, then main mount, then close
+        self.assertEqual(umounts, [
+            ["umount", os.path.join(self.home, "Persistent")],
+            ["umount", self.mountpoint]])
         self.assertTrue(any(a[:2] == ["cryptsetup", "close"]
                             for a in runner.argv_list()))
 
@@ -329,7 +350,8 @@ class TestChangeAndErase(TempEnv):
         runner = self.make_runner()
         result = P.erase("BORRAR", runner=runner,
                          mountpoint=self.mountpoint, mapper=self.mapper,
-                         home=self.home, mounts_path=self.mounts)
+                         home=self.home, mounts_path=self.mounts,
+                         mountinfo_path=self.mountinfo)
         self.assertTrue(result["erased"])
         erase = next(a for a in runner.argv_list()
                      if a[:2] == ["cryptsetup", "erase"])
@@ -435,15 +457,81 @@ class TestAuditFixes(TempEnv):
                      home=self.home, mounts_path=self.mounts)
 
     def test_lock_ignores_unrelated_mounts(self):
-        self.write_mounts([
-            "/dev/sdz1 %s ext4 rw 0 0\n" % self.mountpoint,
-            "/dev/sdz1 %s/Persistent ext4 rw 0 0\n" % self.home])
+        self.write_mountinfo([
+            ("/", self.mountpoint, "/dev/sdz1"),
+            ("/Persistent", os.path.join(self.home, "Persistent"),
+             "/dev/sdz1")])
         runner = FakeRunner(lambda a, i: (0, "", ""))
         P.lock(runner=runner, mountpoint=self.mountpoint,
                mapper=self.mapper, home=self.home,
-               mounts_path=self.mounts)
+               mounts_path=self.mounts,
+               mountinfo_path=self.mountinfo)
         self.assertFalse(any(a[0] == "umount"
                              for a in runner.argv_list()))
+
+    def test_lock_bind_requires_mapper_and_persistent_root(self):
+        # Negative: same mountpoint but wrong in-filesystem root
+        # (bind of /dotfiles) or wrong mapper must NOT be unmounted
+        # as if it were our ~/Persistent bind.
+        target = os.path.join(self.home, "Persistent")
+        for root, src in (("/dotfiles", self.mapper),
+                          ("/Persistent", "/dev/mapper/other"),
+                          ("/Persistent-evil", self.mapper)):
+            self.write_mountinfo([(root, target, src)])
+            runner = FakeRunner(lambda a, i: (0, "", ""))
+            P.lock(runner=runner, mountpoint=self.mountpoint,
+                   mapper=self.mapper, home=self.home,
+                   mounts_path=self.mounts,
+                   mountinfo_path=self.mountinfo)
+            self.assertFalse(
+                any(a[0] == "umount" for a in runner.argv_list()),
+                (root, src))
+
+    def test_lock_foreign_mount_stacked_on_bind_not_unmounted(self):
+        # Ours below, foreign on top: umount would remove the
+        # foreign mount, so lock must not umount the target at all.
+        target = os.path.join(self.home, "Persistent")
+        self.write_mountinfo([
+            ("/Persistent", target, self.mapper),
+            ("/", target, "/dev/sdz1")])
+        runner = FakeRunner(lambda a, i: (0, "", ""))
+        P.lock(runner=runner, mountpoint=self.mountpoint,
+               mapper=self.mapper, home=self.home,
+               mounts_path=self.mounts,
+               mountinfo_path=self.mountinfo)
+        self.assertFalse(any(a == ["umount", target]
+                             for a in runner.argv_list()))
+
+    def test_lock_unreadable_mountinfo_fails_closed(self):
+        open(self.mapper, "w").close()
+        runner = FakeRunner(lambda a, i: (0, "", ""))
+        with self.assertRaises(RuntimeError):
+            P.lock(runner=runner, mountpoint=self.mountpoint,
+                   mapper=self.mapper, home=self.home,
+                   mounts_path=self.mounts,
+                   mountinfo_path=os.path.join(self.tmp.name,
+                                               "absent"))
+        self.assertFalse(any(a[:2] == ["cryptsetup", "close"]
+                             for a in runner.argv_list()))
+
+    def test_mountinfo_parser_real_format_escapes(self):
+        with open(self.mountinfo, "w") as fh:
+            fh.write("36 35 254:0 /Persistent "
+                     "/home/amnesia/Persistent rw,nosuid,nodev "
+                     "shared:12 master:3 - ext4 "
+                     "/dev/mapper/marock-persistence rw\n")
+            fh.write("37 35 254:0 / /live/persistence/marock "
+                     "rw,nosuid,nodev shared:13 - ext4 "
+                     "/dev/mapper/marock-persistence rw\n")
+            fh.write("38 35 0:5 / /media/My\\040Disk rw shared:14 "
+                     "- vfat /dev/sdz1 rw\n")
+            fh.write("garbage line\n")
+        self.assertEqual(P._mountinfo(self.mountinfo), [
+            ("/Persistent", "/home/amnesia/Persistent",
+             "/dev/mapper/marock-persistence"),
+            ("/", "/live/persistence/marock",
+             "/dev/mapper/marock-persistence"),
+            ("/", "/media/My Disk", "/dev/sdz1")])
 
     def test_change_refuses_same_passphrase(self):
         runner = FakeRunner(lambda a, i: (0, "", ""))
@@ -488,6 +576,26 @@ class TestAuditRegressions(TempEnv):
             P.erase("BORRAR", runner=runner,
                     mountpoint=self.mountpoint, mapper=self.mapper,
                     home=self.home, mounts_path=self.mounts)
+        self.assertFalse(any(a[0] == "cryptsetup"
+                             for a in runner.argv_list()))
+
+    def test_verify_requires_partuuid(self):
+        # Labels match but blkid reports no PARTUUID: identity /
+        # continuity is unprovable (None == None), refuse erase.
+        def handler(argv, inp):
+            if argv[0] == "lsblk":
+                return 0, lsblk_json(disk_with([ESP, LIVE, PERSIST])), ""
+            if argv[0] == "blkid" and "export" in argv:
+                return 0, ("TYPE=crypto_LUKS\n"
+                           "LABEL=marock-persistence\n"
+                           "PARTLABEL=MAROCK-PERSIST\n"), ""
+            return 0, "", ""
+        runner = FakeRunner(handler)
+        with self.assertRaises(ValueError):
+            P.erase("BORRAR", runner=runner,
+                    mountpoint=self.mountpoint, mapper=self.mapper,
+                    home=self.home, mounts_path=self.mounts,
+                    mountinfo_path=self.mountinfo)
         self.assertFalse(any(a[0] == "cryptsetup"
                              for a in runner.argv_list()))
 

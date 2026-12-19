@@ -4,7 +4,8 @@
 # Marock Anti-Chupon -- OPTIONAL default-deny additions. NOT loaded by
 # default. Load only after Agent 17 (Tor) + Agent 18 (Firewall) review on a
 # real Tails boot, because a wrong TOR_UID would break Tor itself.
-# Substitute TOR_UID at install time from the live system, never guess:
+# TOR_UID is substituted at install time (kept for loader compat;
+# no rule exempts the Tor uid any more). Never guess it:
 #   TOR_UID=$(id -u debian-tor)   # verify the account name on Tails first
 #   sed "s/__TOR_UID__/$TOR_UID/" anti-chupon-enforce.nft | nft -c -f - && ...
 # Every drop increments an ac_blocked_* counter that anti_chupon.py turns
@@ -18,10 +19,20 @@ table inet marock_anti_chupon_enforce {
 
 	chain ac_enforce_output {
 		type filter hook output priority -5; policy accept;
-		# Cleartext DNS/DoT from anyone but Tor: drop + count.
-		meta skuid != $TOR_UID udp dport { 53, 853 } counter name ac_blocked_dns drop
-		meta skuid != $TOR_UID tcp dport { 53, 853 } counter name ac_blocked_dns drop
+		# Cleartext DNS/DoT/mDNS/LLMNR from anyone, Tor included:
+		# the Tor daemon resolves through relays, never directly, so
+		# a Tor-UID exemption is only a DNS exfiltration channel for a
+		# compromised Tor process. This matches the main Secure table
+		# (firewall/nftables/marock.nft), which drops these ports for
+		# every uid; the old `skuid != $TOR_UID` + 53/853-only shape
+		# left 5353/5355 and the Tor uid wide open when this optional
+		# table was loaded without the main one.
+		udp dport { 53, 853, 5353, 5355 } counter name ac_blocked_dns drop
+		tcp dport { 53, 853, 5353, 5355 } counter name ac_blocked_dns drop
 		# IPv6 egress except loopback/link-local (Tails model is Tor/IPv4).
+		# Residual, by design of this optional table: link-local IPv6
+		# (ND/DHCPv6/mDNS to fe80::/10) still passes; the main Secure
+		# table is the one that pins ND/DHCPv6 by type/length/address.
 		meta nfproto ipv6 oifname != "lo" ip6 daddr != fe80::/10 counter name ac_blocked_ipv6 drop
 	}
 }

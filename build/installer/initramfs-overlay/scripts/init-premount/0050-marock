@@ -4,40 +4,104 @@
 # Marock initramfs dispatcher (init-premount: before live-boot mounts the
 # system). marock.mode=setup  -> first-boot TTY wizard (provisions
 # encrypted BOOT+SYSTEM, then powers off). marock.mode=secure -> unlock
-# SYSTEM with keyfile from encrypted BOOT. Otherwise inert (Normal Mode
-# keeps upstream Tails behavior byte-for-byte).
+# SYSTEM with keyfile from encrypted BOOT and verify dm-verity.
+# Otherwise inert (Normal Mode keeps upstream Tails behavior).
+#
+# Fail-closed contract: in setup/secure mode this script NEVER returns
+# to init after a failure. The wizard always ends in poweroff (success
+# or die()); if it is missing, not executable, or returns for any
+# reason, booting on would silently start a Normal live session from
+# the Setup entry, so we power off in a loop instead. Same for
+# secure-unlock. A cmdline `break=` (initramfs rescue shell) in
+# setup/secure is likewise fatal: whoever edited the cmdline must
+# not get a shell before the wizard or the dm-verity gate runs.
+#
+# marock.mode is counted BEFORE anything acts on it: no token at
+# all = Normal/upstream (inert); exactly one of normal|setup|secure
+# = that mode; a duplicate token, an unknown or empty value, or a
+# bare `marock.mode` without `=` powers off -- a tampered cmdline
+# (marock.mode=secure marock.mode=normal, securex, ...) must never
+# silently degrade to a Normal session.
 PREREQ=""
 prereqs() { echo "${PREREQ}"; }
 case "${1:-}" in
     prereqs) prereqs; exit 0 ;;
 esac
 
+poweroff_forever() {
+    echo "Marock: $1" > /dev/console 2>/dev/null || echo "Marock: $1"
+    echo "Marock: powering off (fail-closed, no rescue shell)." \
+        > /dev/console 2>/dev/null || true
+    sleep 10
+    while true; do
+        poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+        sleep 5
+    done
+}
+
+cmdline_file=/proc/cmdline
 mode=""
-for param in $(cat /proc/cmdline 2>/dev/null); do
+mode_count=0
+break_seen=0
+set -f
+# shellcheck disable=SC2013 # cmdline is space-separated words, not lines
+for param in $(cat "${cmdline_file}" 2>/dev/null); do
     case "${param}" in
-        marock.mode=*) mode="${param#marock.mode=}" ;;
+        marock.mode)
+            mode=""
+            mode_count=$((mode_count + 1))
+            ;;
+        marock.mode=*)
+            mode="${param#marock.mode=}"
+            mode_count=$((mode_count + 1))
+            ;;
+        break | break=*)
+            break_seen=1
+            ;;
     esac
 done
+set +f
+
+if [ "${mode_count}" -gt 1 ]; then
+    poweroff_forever "duplicate marock.mode on cmdline"
+fi
+case "${mode_count}:${mode}" in
+    0:)
+        # No Marock token: Normal/upstream, byte-for-byte.
+        exit 0
+        ;;
+    1:normal)
+        exit 0
+        ;;
+    1:setup | 1:secure)
+        [ "${break_seen}" = "0" ] \
+            || poweroff_forever "break= rescue shell refused in Marock ${mode} mode"
+        ;;
+    *)
+        poweroff_forever "unknown or empty marock.mode on cmdline"
+        ;;
+esac
 
 case "${mode}" in
     setup)
         # Plymouth splash would hide the TTY wizard; drop to text console.
         plymouth quit 2>/dev/null || true
-        exec /usr/bin/marock-wizard < /dev/console > /dev/console 2>&1
+        [ -x /usr/bin/marock-wizard ] \
+            || poweroff_forever "setup wizard missing from initramfs"
+        /usr/bin/marock-wizard < /dev/console > /dev/console 2>&1
+        # The wizard powers off itself on success and on failure;
+        # reaching this line means it died unexpectedly. Never fall
+        # through to a live session.
+        poweroff_forever "setup wizard returned unexpectedly"
         ;;
     secure)
-        /usr/bin/marock-secure-unlock || {
-            echo "Marock Secure unlock failed; powering off." > /dev/console
-            sleep 10
-            # Never fall through to init/live-boot after a Secure failure.
-            while true; do
-                poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
-                sleep 5
-            done
-        }
-        ;;
-    *)
-        : # Normal Mode: do nothing
+        # Plymouth splash would hide dm-verity progress and, worse,
+        # the fail-closed reason. Drop to text console first.
+        plymouth quit 2>/dev/null || true
+        [ -x /usr/bin/marock-secure-unlock ] \
+            || poweroff_forever "secure-unlock missing from initramfs"
+        /usr/bin/marock-secure-unlock \
+            || poweroff_forever "Secure unlock/dm-verity verification failed"
         ;;
 esac
 exit 0

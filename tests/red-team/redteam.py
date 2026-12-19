@@ -26,7 +26,11 @@ Cases:
         default-deny nftables fixture passes syntax check. This does NOT
         prove the Marock firewall; use net_bypass_guest.sh inside the guest.
 
-Exit: 0 all pass, 1 any failure, 2 usage error. Output is TAP-like.
+Exit: 0 no failures (skips are reported as SKIP and never counted
+as passed), 1 any failure, 2 usage error. Output is TAP-like.
+A case that could not run in this environment (missing tool, netlink
+or unshare denied) is a SKIP, not a pass: counting it as passed is
+how a suite stays green while proving nothing.
 """
 import argparse
 import hashlib
@@ -52,6 +56,16 @@ def record(name, ok, detail=""):
     RESULTS.append((name, ok))
     print(f"{'ok' if ok else 'not ok'} {len(RESULTS)} - {name}"
           + (f"  # {detail}" if detail else ""))
+
+
+def record_skip(name, detail=""):
+    """Not run in this environment: TAP SKIP, never counted passed."""
+    RESULTS.append((name, None))
+    print(f"ok {len(RESULTS)} - {name}  # SKIP {detail}")
+
+
+def missing_tools(*names):
+    return [n for n in names if shutil.which(n) is None]
 
 
 def sha256_of(p: Path) -> str:
@@ -108,6 +122,15 @@ def verify(root, manifest, sig, pub, min_counter=0):
 
 
 def manifest_cases(tmp: Path):
+    missing = missing_tools("mksquashfs", "openssl")
+    if missing:
+        for n in range(1, 8):
+            record_skip(f"RT-0{n} manifest case",
+                        f"tools missing: {', '.join(missing)}")
+        record_skip("RT-11 recovery: corrupt manifest fails closed, "
+                    "backup restores",
+                    f"tools missing: {', '.join(missing)}")
+        return
     if not VERIFIER.is_file():
         for n in range(1, 8):
             record(f"RT-0{n} manifest case", False,
@@ -175,6 +198,12 @@ def manifest_cases(tmp: Path):
 
 
 def luks_cases(tmp: Path):
+    if missing_tools("cryptsetup"):
+        for name in ("RT-08 LUKS2 wrong passphrase rejected, correct accepted",
+                     "RT-09 LUKS payload tamper undetected by LUKS alone (by design)",
+                     "RT-12 LUKS header backup/restore recovery"):
+            record_skip(name, "cryptsetup missing")
+        return
     img = tmp / "luks.img"
     with img.open("wb") as fh:
         fh.truncate(32 * 1024 * 1024)
@@ -243,6 +272,10 @@ def luks_cases(tmp: Path):
 
 
 def verity_case(tmp: Path):
+    if missing_tools("veritysetup"):
+        record_skip("RT-10 dm-verity: valid verifies, corrupted fails",
+                    "veritysetup missing")
+        return
     data = tmp / "verity-data.img"
     block = hashlib.sha256(b"marock-fixture").digest()
     data.write_bytes(block * (1024 * 1024 // len(block)))
@@ -291,39 +324,54 @@ def network_case(tmp: Path):
     netns_denied = r.returncode != 0 and any(
         m in r.stderr for m in ("Operation not permitted", "Permission denied",
                                 "unshare failed"))
-    netns_ok = r.returncode == 0 or netns_denied
     netns_note = ("netns probe NOT run (unshare denied by container)"
                   if netns_denied else "netns probe ran")
+    # Syntax-check the REAL shipped template (rendered as the loader
+    # renders it), not a toy fixture: a template nft rejects at load
+    # is exactly the failure this case exists to catch. Fall back to
+    # the fixture only if the template is absent from this tree.
+    template = HERE.parent.parent / "firewall" / "nftables" / "marock.nft"
     rules = tmp / "fixture.nft"
-    rules.write_text(
-        "table inet marock_fixture {\n"
-        "  chain output { type filter hook output priority 0; policy drop;\n"
-        "    oifname \"lo\" accept\n"
-        "    ct state established,related accept\n"
-        "  }\n}\n")
+    if template.is_file():
+        rules.write_text(template.read_text().replace("__TOR_UID__", "109"))
+        rules_note = "real firewall/nftables/marock.nft template"
+    else:
+        rules.write_text(
+            "table inet marock_fixture {\n"
+            "  chain output { type filter hook output priority 0; policy drop;\n"
+            "    oifname \"lo\" accept\n"
+            "    ct state established,related accept\n"
+            "  }\n}\n")
+        rules_note = "toy fixture (template absent)"
     # nft may be absent (minimal CI container) or present but unable to
-    # open netlink (seccomp). Both are reported honestly as "syntax check
-    # not run here" instead of faking a pass; the check must run in the
-    # guest or a CI image with nftables + netlink access.
+    # open netlink (seccomp). Both mean "syntax check NOT run here":
+    # reported as SKIP below, never faked as a pass; the check must
+    # run in the guest or a CI image with nftables + netlink access.
     if shutil.which("nft") is None:
         nft_rc, nft_blocked, nft_note = None, False, "nft binary absent, syntax check NOT run"
-        nft_ok = True
+        nft_ok = False
     else:
         nft = run(["nft", "--check", "-f", str(rules)])
         nft_rc = nft.returncode
         # Permission/netlink failures mean the check could not run in
-        # this container; only a parse error is a real fixture failure.
+        # this container; only a parse error is a real failure.
         nft_blocked = nft_rc != 0 and any(
             m in nft.stderr for m in ("Netlink", "Operation not permitted",
                                       "Permission denied", "Could not process rule",
                                       "No such file or directory"))
         nft_note = "netlink/permission blocked, syntax check NOT run" if nft_blocked else "syntax checked"
-        nft_ok = nft_rc == 0 or nft_blocked
-    record("RT-13 netns isolation (+ nft fixture syntax if nft+netlink allowed)",
-           netns_ok and nft_ok,
-           f"netns_ok={netns_ok} nft_rc={nft_rc} "
-           f"netlink_blocked={nft_blocked}; {netns_note}; {nft_note}; "
-           "does NOT prove guest firewall")
+        nft_ok = nft_rc == 0
+    detail = (f"netns: {netns_note}; nft ({rules_note}): {nft_note} "
+              f"nft_rc={nft_rc}; does NOT prove guest firewall")
+    if r.returncode == 0 and nft_ok:
+        record("RT-13 netns isolation + nft template syntax", True, detail)
+    elif (r.returncode == 0 or netns_denied) and (nft_ok or nft_blocked
+                                                  or nft_rc is None):
+        # At least one half could not run here. That is a SKIP with
+        # the verified half named, not a pass.
+        record_skip("RT-13 netns isolation + nft template syntax", detail)
+    else:
+        record("RT-13 netns isolation + nft template syntax", False, detail)
 
 
 def main() -> int:
@@ -347,9 +395,15 @@ def main() -> int:
             print(f"# fixtures kept at {tmp}")
         else:
             shutil.rmtree(tmp, ignore_errors=True)
-    passed = sum(1 for _, ok in RESULTS if ok)
-    print(f"# {passed}/{len(RESULTS)} passed")
-    return 0 if passed == len(RESULTS) else 1
+    passed = sum(1 for _, ok in RESULTS if ok is True)
+    failed = sum(1 for _, ok in RESULTS if ok is False)
+    skipped = sum(1 for _, ok in RESULTS if ok is None)
+    print(f"# {passed} passed, {failed} failed, {skipped} skipped "
+          f"(NOT run) of {len(RESULTS)}")
+    if skipped:
+        print("# skipped cases prove nothing; re-run where the tools/"
+              "netlink/unshare are available before claiming them")
+    return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":

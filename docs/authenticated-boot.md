@@ -1,130 +1,154 @@
-# Authenticated boot design (Agent 08 — Cryptographic Boot Engineer)
+# Authenticated boot — diseño objetivo vs. estado real
 
-Status: design + working manifest tooling, tested with a disposable key.
-Not yet wired into the initramfs (Agent 07) or a real release (Agent 29).
-Binds to `docs/BASELINE.md`: Tails 7.19 base, installed-USB layout for
-Marock Secure Mode, no Secure Boot claim without an enrolled MOK key.
+Actualizado 2026-12-18. Marock Linux 0.3.0-experimental, derivado de
+Tails 7.19.1, layout USB instalada (ESP + MAROCKLIVE + BOOT LUKS2 +
+SYSTEM LUKS2 + PERSIST opcional). Detalle operativo y gates:
+`docs/product/dm-verity.md`; registro: `docs/product/grietas.md`
+(G-01, G-02, G-03, G-31).
 
-## 0. Encryption ≠ integrity (read this first)
+Este documento separa dos cosas que antes se mezclaban: el **diseño
+objetivo** (manifiesto de release firmado con clave offline, UKI +
+MOK) y lo **implementado hoy** (manifiesto v2 por instalación
+verificado en el initramfs). Afirmar el diseño como si fuera el
+estado sería falso.
 
-| Property | Mechanism | Protects against | Does NOT protect against |
-|---|---|---|---|
-| Confidentiality at rest | LUKS2 / dm-crypt, Argon2id passphrase (Agent 10) | Reading the system/persistence without the passphrase | Undetected modification: plain dm-crypt is malleable, ciphertext can be altered and decrypts to altered plaintext |
-| Integrity / authenticity | Ed25519-signed manifest + dm-verity root hash (this doc) | Forged or modified system image, rollback to old vulnerable releases | Reading: manifest and hashes are public by design |
-| Boot-chain authenticity | Secure Boot + signed UKI + enrolled Marock MOK (Agent 05/06) | Replaced kernel/initramfs/bootloader | Anything after the kernel starts; compromised firmware |
+## 0. Cifrado ≠ integridad ≠ cadena de arranque
 
-All three are required in Secure Mode; none substitutes for another. In
-particular, "the partition is LUKS-encrypted" never implies "the system
-inside is the one Marock released" — only the signed manifest + verity
-establish that.
+| Propiedad | Mecanismo | Estado real hoy |
+|---|---|---|
+| Confidencialidad en reposo | LUKS2/dm-crypt: BOOT con la única contraseña (PBKDF2 para GRUB + Argon2id), SYSTEM con keyfile aleatorio dentro de BOOT, nunca en cmdline | Implementado (wizard + cryptodisk). dm-crypt es maleable: no detecta modificaciones. |
+| Integridad del sistema | Manifiesto v2 firmado Ed25519 + dm-verity (root hash, sin superblock, verificación completa, `--panic-on-corruption`) en `marock-secure-unlock`, fail-closed | Impuesto en código en Secure (2026-12-18) con clave **por instalación** en BOOT cifrado. No prueba origen oficial; sin evidencia física Lenovo aún. |
+| Autenticidad de la cadena | Secure Boot + UKI firmado + MOK Marock enrolada | **No existe**: flujo MOK guiado con `protected=false` siempre; Secure Boot autentica solo shim/GRUB/kernel de Tails. ESP en claro editable (evil-maid, G-01). |
 
-## 1. The signed manifest
+Ninguna sustituye a otra: «la partición está cifrada con LUKS» nunca
+implica «el sistema dentro es el que Marock publicó». Hoy ni siquiera
+el manifiesto lo implica: implica «es el que el wizard firmó al
+provisionar, si nadie con la contraseña lo re-firmó».
 
-One canonical-JSON document per release, signed over its exact bytes:
-
-```json
-{"components":{"initramfs_sha256":"…","kernel_sha256":"…","squashfs_sha256":"…","squashfs_size":…},
- "created_utc":"…","kernel_version":"6.12.121","key_id":"marock-release-2026",
- "marock_version":"0.1.0","product":"marock-linux","schema_version":1,
- "security_version":1,"tails_base":"7.19",
- "verity":{"data_block_size":4096,"data_blocks":…,"hash_algorithm":"sha256",
-           "hash_block_size":4096,"root_hash":"<64 hex>"}}
-```
-
-- `security_version` is a monotonic integer, bumped on every release that
-  fixes a security issue (and never reused or decreased). It, not the
-  marketing version, drives anti-rollback.
-- `verity.root_hash` is the dm-verity root hash of the squashfs data device
-  (`veritysetup format system.squashfs system.verity`); the salt and hash
-  tree live in the verity device inside the LUKS2 system partition.
-- Component hashes let the installer/initramfs cross-check files before
-  verity is even opened, and bind kernel/initramfs versions to the release.
-- Canonical form (sorted keys, compact separators, trailing LF) makes the
-  signed bytes reproducible from the same inputs: `make-manifest.py`.
-
-### Signature format
-
-- **Preferred: minisign** (Ed25519). Tiny auditable verifier, trusted
-  comments covered by the signature — we bind the manifest SHA-256 into the
-  trusted comment. Suitable for the initramfs.
-- **Fallback: OpenSSL raw Ed25519** detached signature (64 bytes,
-  `pkeyutl -sign -rawin`). Same primitive, no extra dependency where
-  OpenSSL/libcrypto already exists. `sign-manifest.sh`/`verify-manifest.sh`
-  auto-detect; verification is fail-closed either way.
-- Honesty note: this workspace has no `minisign` binary, so the tested path
-  here is OpenSSL. The minisign path is implemented but **untested** until
-  run on a host that has it (see report).
-
-## 2. Verification flow in Secure Mode
+## 1. Lo implementado hoy (ruta Secure real)
 
 ```
-UEFI Secure Boot (enrolled Marock MOK)
-  └─ signed UKI: kernel + initramfs (pinned release public key inside)
-       1. Read manifest + signature from ESP (plaintext is fine: unforgeable)
-       2. verify-manifest.sh: signature → schema → anti-rollback floor
-          └─ FAIL ⇒ stop, show error, do NOT ask for the passphrase
-       3. Prompt passphrase, unlock LUKS2 system partition (Agent 07/10)
-       4. Re-read manifest copy inside LUKS2; must byte-match the ESP copy
-       5. veritysetup open squashfs verity <root_hash from manifest>
-          (kernel checks every block on read; corruption ⇒ I/O error,
-           configured verity mode: panic/restart, never ignore)
-       6. Mount squashfs read-only, tmpfs overlay (Agent 11/12)
+UEFI → GRUB (ESP, en claro, sin autenticar por Marock)
+  └─ cryptodisk: contraseña única abre BOOT (LUKS2)
+       └─ kernel + initrd + marock-key.cpio.gz desde BOOT
+            (keyfile SYSTEM + pública Ed25519 por instalación)
+            1. marock-secure-unlock exige mode=secure,
+               require_verity=1, require_manifest=1 (sin duplicados)
+            2. SYSTEM abierto con keyfile (borrado tras usarlo),
+               montado ro; firma del manifiesto v2 verificada
+               antes de confiar en cualquier campo
+            3. veritysetup verify completo + open
+               --panic-on-corruption contra el root hash firmado
+            4. dm-linear remapea los bloques del squashfs a
+               dm-verity; MAROCKLIVE marcada ya-probada (UUID FAT
+               corto aceptado) para que live-boot nunca caiga al
+               instalador sin verificar
+            5. Cualquier fallo ⇒ poweroff en bucle; sin fallback a
+               Normal, sin shell de rescate, sin flag de salto
 ```
 
-Why verify *before* the passphrase prompt: an attacker who can swap the ESP
-manifest gets stopped before the user types a secret into a possibly fake
-environment, and a tampered USB is detected without unlocking anything.
-Why two manifest copies: the ESP copy is available pre-unlock; the LUKS copy
-proves the encrypted volume contains the same release the ESP advertised.
-Neither copy needs encryption — integrity comes from the signature.
+Diferencias honestas frente al diseño objetivo (§2):
 
-Normal Mode keeps upstream Tails behavior and does not consult this
-manifest; its trust boundary is upstream's (documented by Agent 02/06).
+- La verificación ocurre **después** de teclear la contraseña (la
+  pública viaja dentro de BOOT cifrado), no antes: un GRUB/initrd
+  sustituido en la ESP puede capturar la contraseña antes de que
+  verity opine. Solo la cadena firmada (§2) cierra eso.
+- El manifiesto real es v2 `clave=valor` (14 claves exactas) dentro
+  de SYSTEM, firmado por la clave por instalación; no hay copia en
+  la ESP ni manifiesto JSON de release en la ruta de arranque.
+- `SECURITY_VERSION` solo se exige ≥ 1: **no hay anti-rollback
+  impuesto** (sin suelo autenticado). Reproducir un SYSTEM antiguo
+  firmado con la misma clave pasaría.
+- Kernel/initrd/cmdline y la capa de apps del overlay no están
+  ligados por el manifiesto (solo el squashfs).
 
-## 3. Anti-rollback
+Normal Mode sigue el comportamiento upstream de Tails y no consulta
+este manifiesto ni desbloquea las particiones cifradas.
 
-- The initramfs pins a minimum `security_version` at build time
-  (`--min-security-version`). A manifest below it is refused even if validly
-  signed — this blocks downgrading to a known-vulnerable signed release.
-- `--floor-file` additionally remembers the highest version ever accepted
-  and refuses anything lower. **Limitation:** a floor file on the ESP is
-  attacker-writable, so this layer only stops accidental/naive rollback.
-  Real enforcement needs storage the attacker cannot reset: a TPM 2.0 NV
-  monotonic counter (preferred where present) or a UEFI authenticated
-  variable. Until one is wired in, anti-rollback strength = pinned minimum
-  in the signed UKI, and we say so.
-- Key compromise is the hard case: a stolen release key can sign a high
-  `security_version` malicious manifest. Mitigations are procedural
-  (offline key, §4) plus key rotation with a new pinned key in a new UKI.
+### Frontera de confianza en el tiempo
 
-## 4. Key management
+El orden importa tanto como la criptografía:
 
-- Release signing key: Ed25519, generated and kept **offline**, never in
-  this repo, never on the build VM. `sign-manifest.sh` refuses keys inside
-  the repo tree or with group/world-readable permissions.
-- Public key is pinned in the initramfs (inside the signed UKI), identified
-  by `key_id` in the manifest. Rotation: ship a UKI pinning old+new keys,
-  sign one release with both, then drop the old key in the next UKI.
-- No real key exists yet. Creating one is a release-process decision for
-  Mario/Agent 29, not something to improvise in a workspace.
+1. **Antes de la contraseña** no hay nada autenticado por Marock:
+   firmware → shim/GRUB de Tails (Secure Boot stock, si está
+   activo) → `grub.cfg`/kernel/initrd de la ESP en claro. Un
+   evil-maid actúa aquí y dm-verity aún no ha opinado.
+2. **La contraseña** abre BOOT; de ahí salen kernel/initrd/key-cpio
+   que el usuario *supone* legítimos porque estaban cifrados, pero
+   LUKS2 sin integridad no prueba que nadie los modificara con la
+   clave.
+3. **Recién en el initramfs** el gate autentica el squashfs contra
+   la pública por instalación. Protege SYSTEM de quien escribe sin
+   la contraseña; no retro-protege los pasos 1–2.
 
-## 5. Failure and recovery
+Por eso «integridad del squashfs en Secure (en código)» es el claim
+máximo hoy, y «arranque autenticado» exige mover la verificación
+antes de la contraseña con cadena firmada (§2).
 
-- Signature/schema/rollback failure ⇒ boot stops with a plain-language
-  error; no fallback to "boot anyway", no passphrase prompt.
-- Verity corruption at runtime ⇒ kernel I/O error (panic/restart policy);
-  the fix is reinstalling the system partition from a verified ISO, never
-  disabling verity.
-- Lost passphrase ⇒ system partition is unrecoverable by design; reinstall.
-  Persistence has its own passphrase (Agent 14) and its own recovery story.
+Nota de evidencia G-31 (2026-12-18): el bloqueo de fallback acepta
+ya el serial FAT corto de MAROCKLIVE (`4D41-524C`) en código, pero
+el test mockeado de secure-unlock aún usa un UUID largo para el
+medio falso; el camino real sigue sin cobertura de suite y sin
+arranque físico Lenovo. Detalle en `docs/product/dm-verity.md`.
 
-## 6. Explicit non-claims
+## 2. Diseño objetivo (no implementado; no afirmar como estado)
 
-- No protection against compromised firmware, malicious hardware, DMA
-  attacks on a running unlocked system, or an attacker who observes the
-  passphrase. (Hardware surface: Agent 23; threat model: Agent 24.)
-- The manifest authenticates the *system image*, not user data or
-  persistence contents.
-- Remastered-ISO prototype builds break upstream Secure Boot signatures;
-  without an enrolled Marock MOK, step "UEFI Secure Boot" above does not
-  hold and the pinned key is only as trustworthy as the unsigned initramfs.
+- Manifiesto de release canónico (JSON, claves ordenadas) firmado
+  con la clave **offline** de Mario: liga hashes de
+  kernel/initramfs/squashfs, root hash y parámetros verity,
+  `security_version` monotónica, versión Marock y base Tails.
+  Herramientas existentes y testeadas con clave desechable en
+  `encryption/authenticated-boot/` (`make-manifest.py`,
+  `sign-manifest.sh`, `verify-manifest.sh`; OpenSSL Ed25519 probado,
+  minisign implementado sin probar en este host). Ninguna release
+  real está firmada: no existe clave real (G-03) y el tooling falla
+  cerrado sin ella, correctamente.
+- UKI firmado (kernel + initramfs + pública de release fijada)
+  verificado por Secure Boot con MOK Marock enrolada; manifiesto
+  verificado **antes** de pedir la contraseña, con copia dentro de
+  LUKS que debe coincidir byte a byte con la de la ESP.
+- Anti-rollback con suelo en la config firmada del UKI como mínimo
+  y contador TPM 2.0 NV o variable UEFI autenticada como objetivo:
+  un suelo en la ESP es escribible por el atacante y solo detiene
+  rollback accidental. Compromiso de la clave de release se mitiga
+  procedimentalmente (offline, rotación con doble pin en un UKI de
+  transición), no con criptografía adicional.
+- Gestión de clave: Ed25519 generada y guardada offline, nunca en
+  repo/CI/VM de build; `sign-manifest.sh` rechaza claves dentro del
+  árbol o legibles por grupo/otros. Crearla es decisión de Mario,
+  no algo a improvisar en un workspace.
+
+## 3. Fallo y recuperación
+
+- Firma/manifiesto/verity inválidos ⇒ apagado fail-closed, sin
+  «arrancar igualmente» y sin caer a Normal/MAROCKLIVE.
+- Corrupción verity en runtime ⇒ pánico del kernel por diseño; la
+  reparación es reprovisionar desde un instalador verificado, nunca
+  desactivar verity.
+- Contraseña perdida ⇒ BOOT/SYSTEM irrecuperables por diseño;
+  persistencia tiene su propia frase y su propia historia.
+- Reintento de instalación interrumpida: BORRAR en el wizard
+  (probado en QEMU; pendiente en Lenovo físico).
+
+## 4. Criterios de aceptación para subir el claim
+
+| Claim deseado | Evidencia mínima exigida | Estado |
+|---|---|---|
+| «Squashfs verificado en Secure» | Gate fail-closed en código + tests + arranque Secure físico Lenovo con negativos de tamper | Código+tests sí; hardware no |
+| «Arranque autenticado» | MOK enrolada + UKI/GRUB firmados verificando kernel/initrd/cmdline antes de la contraseña, probado en Lenovo | No (G-01, `protected=false`) |
+| «Origen oficial Marock» | Clave offline de release, huella por canal independiente, release firmada verificada por el gate | No (G-03, sin clave real) |
+| «Anti-rollback» | Suelo `SECURITY_VERSION` autenticado + prueba negativa con manifiesto antiguo firmado rechazado | No (solo `≥ 1`) |
+| «Stable» / venta como producto | Todo lo anterior + auditoría externa + revisión legal (GPL permite vender sin cerrar código; no exime de probar lo afirmado) | NO-GO vigente |
+
+## 5. No-claims explícitos
+
+- Sin protección contra firmware/hardware comprometidos, DMA sobre
+  el sistema desbloqueado, ni observador de la contraseña.
+- El manifiesto autentica la imagen del sistema (hoy: contra la
+  clave por instalación), no datos de usuario ni persistencia.
+- Sin MOK + cadena firmada, no hay «arranque autenticado» ni
+  «Secure Boot Marock»: hay cifrado + integridad local del squashfs
+  en código, pendiente de evidencia física.
+- Nada de «stable», «auditado externo» ni valoraciones de producto
+  probadas: NO-GO de venta como producto real sigue vigente hasta
+  cerrar P0 con evidencia (`docs/product/grietas.md`).

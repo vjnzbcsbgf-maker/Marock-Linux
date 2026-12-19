@@ -7,7 +7,7 @@ modprobe policy on the upstream signed kernel. That is a deliberate product
 choice (signed modules, upstream CVE cadence) and a claim limit: no
 "hardened kernel" marketing beyond this page.
 
-## 1. Cmdline matrix (audited 2026-12-17)
+## 1. Cmdline matrix (audited 2026-12-17; re-checked against tree 2026-12-18)
 
 | Entry | Source | Hardening |
 |---|---|---|
@@ -17,11 +17,17 @@ choice (signed modules, upstream CVE cadence) and a claim limit: no
 | Setup (installer ESP) | `make-installer-image.sh` `HARDENING_PARAMS` | same set |
 | Secure (real, encrypted BOOT menu) | wizard `marock-wizard` / `provision-installed-usb.sh` | upstream set + same hardening set |
 | Secure (ESP stub) | installer ESP grub.cfg | exports `marock_hardening` var; kernel line is wizard-generated |
+| Secure/Setup (ISO, BIOS/isolinux) | `make-isolinux-entries.py` `HARDENING_PARAMS` | same set (fourth copy; added after the 2026-12-17 audit) |
 
-Consistency rule: the hardening string must stay identical in
-`make-grub-entries.py:HARDENING_PARAMS`,
-`make-installer-image.sh:HARDENING_PARAMS`, and the wizard/provision
-BOOT menu lines. Duplicates vs upstream params are harmless.
+Consistency rule: the hardening set must stay identical across all
+five locations — `make-grub-entries.py:HARDENING_PARAMS`,
+`make-isolinux-entries.py:HARDENING_PARAMS`,
+`make-installer-image.sh:HARDENING_PARAMS`, and the inline wizard /
+`provision-installed-usb.sh` BOOT menu lines (the latter two embed
+the set inside the full upstream cmdline and add
+`marock.require_verity=1 marock.require_manifest=1`; verified
+2026-12-18). Duplicates vs upstream params are harmless. There is
+still no automated test pinning the five copies equal (gate 5).
 
 ### Parameter rationale / Lenovo implications
 
@@ -58,7 +64,7 @@ Applied by systemd-sysctl in **both** modes (apps overlay installs in
 Normal too). Groups: info-leak (kptr/dmesg/perf/bpf), ptrace_scope=2,
 fs protected_*, mmap_min_addr, swappiness=0 (no swap by design),
 network anti-spoof (rp_filter=1 strict, redirects/source-route off,
-syncookies, tcp_rfc1337). Added in this audit:
+syncookies, tcp_rfc1337), plus `kernel.sysrq=0`. Added in this audit:
 `kernel.kexec_load_disabled=1`, `vm.unprivileged_userfaultfd=0`,
 `dev.tty.ldisc_autoload=0`, `kernel.randomize_va_space=2`,
 `kernel.core_pattern=|/bin/false` (no core dumps to disk).
@@ -77,10 +83,11 @@ Known trade-offs to regression-test on Lenovo:
 
 | File | Modules | Strength |
 |---|---|---|
-| marock-cellular.conf | qmi_wwan, cdc_mbim, cdc_ncm, option, usb_wwan, qcserial | blacklist + `install /bin/false` (hard) |
+| marock-cellular.conf | qmi_wwan, cdc_mbim, cdc_ncm, option, usb_wwan, qcserial, cdc_wdm, mhi_wwan_mbim, mhi_wwan_ctrl, rmnet | blacklist + `install /bin/false` (hard) |
 | marock-privacy.conf | firewire-ohci/sbp2/core, thunderbolt-net | blacklist + install false |
 | marock-bluetooth.conf | btusb, bluetooth, hci_uart | blacklist only (GUI toggle re-enables via explicit modprobe) |
 | runtime (privacy.py) | uvcvideo, snd-usb-audio | written on toggle, not static |
+| marock-amnesia.conf | zram | blacklist + `install /bin/false` (hard; no compressed swap) |
 
 Notes: `thunderbolt` core stays loadable (docks/displays); DMA defence
 is IOMMU + USBGuard, not module removal. Camera/mic are runtime-managed
@@ -95,11 +102,66 @@ say "upstream boot parameters", not "identical to Tails".
    display + Wi-Fi (both variants) under `iommu=force` +
    `lockdown=integrity`, ≥4 h soak (RTL8821CE power-save freeze risk).
 2. MOK enrollment so lockdown/Secure Boot are firmware-asserted.
-3. hidepid unit or drop the claim everywhere (security-policy.json
-   mentions hidepid — align or implement).
-4. IMA appraisal / dm-verity enforcement still pending (auditor NO-GO
-   for stable stands; kernel hardening alone doesn't change that).
-5. Add a CI grep test pinning the three HARDENING_PARAMS copies equal.
+3. hidepid unit or drop the claim everywhere
+   (`build/installer/security-policy.json` still mentions hidepid —
+   re-verified 2026-12-18 — while nothing applies it; align or
+   implement, grietas G-24).
+4. dm-verity + signed manifest are now enforced in Secure in code
+   (95-agent pass, 2026-12-18; see grietas G-02) — but with a
+   per-installation signing key inside encrypted BOOT, no physical
+   Lenovo evidence yet, and no offline release key. IMA appraisal
+   is still not implemented. Auditor NO-GO for stable stands;
+   kernel hardening alone doesn't change that.
+5. Add a CI grep test pinning all five hardening-set locations
+   equal (three `HARDENING_PARAMS` constants + wizard/provision
+   inline lines).
+6. Fix `tests/hardware/check-hardware-security.sh` expectations
+   before using it as Lenovo evidence (outside this slice): it
+   requires literal `iommu=on` while Marock ships `iommu=force`
+   (stricter, but the script reports it missing, FAIL under
+   `--strict`), and it FAILs if the `thunderbolt` core module is
+   loaded while §3 deliberately leaves it loadable (only
+   `thunderbolt-net` is hard-blocked). A red run of that script
+   today can mean "harness disagrees with policy", not "policy
+   absent" — read each line, don't quote the exit code alone.
+
+## 4b. Allowed claims, premium value, support diagnostics
+
+| Claim | Status |
+|---|---|
+| "Upstream signed Tails kernel + documented cmdline/sysctl/modprobe deltas in Secure/Setup; Normal keeps upstream boot params" | ✅ In tree; Lenovo evidence pending (gate 1) |
+| "Custom / hardened / exclusive Marock kernel" | ❌ False — no custom kernel ships |
+| "Secure Boot / lockdown firmware-asserted" | ❌ MOK chain pending (G-01); lockdown is cmdline-asserted |
+| "hidepid, IMA appraisal, module.sig_enforce, lockdown=confidentiality" | ❌ Not applied (see §1–§2); `security-policy.json` mentioning hidepid is a known inconsistency (gate 3) |
+| "Stable / externally audited / proven value figure" | ❌ NO-GO stands; no external audit, no proven valuation |
+
+What can honestly be charged for is not the kernel or these settings
+(GPL/upstream; selling Marock neither requires nor permits closing
+that code) but integration work: a provisioned, hardware-tested USB
+for a named machine, support that can tell a hardening side-effect
+(`rp_filter`, `ptrace_scope`, unsigned dkms refused by lockdown) from
+a bug, signed updates once a release key exists (G-03 — it does not
+yet), and an external audit once one is actually commissioned. Price
+tiers must rest on hardware + provisioning/testing time + support +
+audit, never on "exclusive kernel hardening".
+
+Read-only support diagnostics (Secure session, redact before sharing
+— `/proc/cmdline` contains `marock.system_uuid=…`, a persistent
+installation identifier that must not go into a ticket or screenshot):
+
+```sh
+cat /sys/kernel/security/lockdown          # expect [integrity]
+ls /sys/kernel/iommu_groups                # non-empty under iommu=force
+sysctl kernel.yama.ptrace_scope kernel.kexec_load_disabled \
+       kernel.dmesg_restrict net.ipv4.conf.all.rp_filter
+grep -o 'lockdown=[^ ]*\|iommu=[^ ]*\|marock.mode=[^ ]*' /proc/cmdline
+```
+
+Legal/commercial checklist before charging on this layer: GPL source
+offer matching the shipped image, non-free firmware redistribution
+reviewed per blob (G-29), no implied Tails/Debian affiliation, and
+the Normal-vs-Secure distinction (Normal = upstream boot params, no
+lockdown/IOMMU delta) stated before purchase, not only here.
 
 ## 5. Changes in this audit
 

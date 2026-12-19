@@ -23,6 +23,10 @@ MAROCK_REPO_ROOT="$(cd -- "${_common_dir}/../.." && pwd)"
 MAROCK_BUILD_DIR="${MAROCK_REPO_ROOT}/build"
 MAROCK_CACHE_DIR="${MAROCK_CACHE_DIR:-${MAROCK_REPO_ROOT}/.cache}"
 MAROCK_OUT_DIR="${MAROCK_OUT_DIR:-${MAROCK_BUILD_DIR}/out}"
+# Absolutize env-provided dirs: later stages cd into staging, where a
+# relative cache/out path would silently point somewhere else.
+case "${MAROCK_CACHE_DIR}" in /*) ;; *) MAROCK_CACHE_DIR="${PWD}/${MAROCK_CACHE_DIR}" ;; esac
+case "${MAROCK_OUT_DIR}" in /*) ;; *) MAROCK_OUT_DIR="${PWD}/${MAROCK_OUT_DIR}" ;; esac
 export MAROCK_REPO_ROOT MAROCK_BUILD_DIR MAROCK_CACHE_DIR MAROCK_OUT_DIR
 
 # shellcheck source=../config.env

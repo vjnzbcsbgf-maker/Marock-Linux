@@ -15,6 +15,13 @@ or Debian.
   licenses. "Tor" and the Onion logo are trademarks of The Tor Project,
   Inc.; "Tails" is a trademark of The Tor Project, Inc.
 
+- **Debian** is a trademark of Software in the Public Interest, Inc.;
+  **Linux** is a trademark of Linus Torvalds. Nominative/descriptive
+  use only, no logos in Marock branding.
+- Firmware/microcode blobs remain © their vendors under the terms in
+  `THIRD-PARTY.md` §4; vendor names identify the hardware they support
+  and imply no endorsement of Marock.
+
 Rules: keep this attribution in the repo and in release notes; never use
 Tails/Tor/Debian logos as Marock branding; never describe Marock as an
 official Tails/Tor product; bug reports for Marock go to Marock, not

@@ -39,7 +39,11 @@ manifest="$1"; sig="$2"; pubkey="$3"
 for f in "$manifest" "$sig" "$pubkey" ${squashfs:+"$squashfs"} ${verity_tree:+"$verity_tree"}; do
   [[ -f "$f" && ! -L "$f" ]] || { echo "error: not a regular file: $f" >&2; exit 1; }
 done
-[[ "$min_sv" =~ ^[0-9]+$ ]] || { echo "error: --min-security-version must be a number" >&2; exit 2; }
+# Cap at 18 digits: bash arithmetic is signed 64-bit, so a longer
+# pinned minimum would wrap negative in the floor comparison below
+# and a small stored floor could then replace (weaken) it.
+[[ "$min_sv" =~ ^(0|[1-9][0-9]{0,17})$ ]] \
+  || { echo "error: --min-security-version must be a number (max 18 digits)" >&2; exit 2; }
 # A manifest is a small signed statement; refuse absurd sizes before parsing.
 (( $(stat -c %s "$manifest") <= 1048576 )) || { echo "FAIL: manifest too large" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "error: python3 required" >&2; exit 1; }
@@ -64,7 +68,8 @@ fi
 floor="$min_sv"
 if [[ -n "$floor_file" && -f "$floor_file" ]]; then
   stored="$(cat "$floor_file")"
-  [[ "$stored" =~ ^[0-9]+$ ]] || { echo "FAIL: corrupt floor file" >&2; exit 1; }
+  [[ "$stored" =~ ^(0|[1-9][0-9]{0,17})$ ]] \
+    || { echo "FAIL: corrupt floor file" >&2; exit 1; }
   (( stored > floor )) && floor="$stored"
 fi
 

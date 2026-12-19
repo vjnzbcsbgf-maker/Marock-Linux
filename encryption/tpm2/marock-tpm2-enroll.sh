@@ -102,11 +102,14 @@ command -v "$CRYPTSETUP" >/dev/null || die "cryptsetup not found: $CRYPTSETUP"
 command -v "$CRYPTENROLL" >/dev/null || die "systemd-cryptenroll not found: $CRYPTENROLL"
 
 # --- PCR policy validation --------------------------------------------------
-[[ "$pcrs" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "invalid --pcrs list: $pcrs"
+# Canonical decimal only: "08" aborts bash arithmetic (bad octal) and
+# "07,7" would evade the duplicate check while naming the same PCR.
+[[ "$pcrs" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]] \
+    || die "invalid --pcrs list: $pcrs"
 declare -A seen_pcr=()
 IFS=',' read -r -a pcr_list <<< "$pcrs"
 for p in "${pcr_list[@]}"; do
-    [[ "$p" -le 23 ]] || die "PCR out of range (0-23): $p"
+    [[ "${#p}" -le 2 && "$p" -le 23 ]] || die "PCR out of range (0-23): $p"
     [[ -z "${seen_pcr[$p]:-}" ]] || die "duplicate PCR in policy: $p"
     seen_pcr[$p]=1
 done
@@ -114,7 +117,8 @@ done
 # --- Recovery slot: mandatory, verified, no bypass --------------------------
 [[ -n "$recovery_key_file" ]] \
     || die "refusing: --recovery-key-file is required (TPM2 sealing without a verified offline recovery slot is data loss waiting for a firmware update)"
-[[ -f "$recovery_key_file" ]] || die "recovery key file not found: $recovery_key_file"
+[[ -f "$recovery_key_file" && ! -L "$recovery_key_file" ]] \
+    || die "recovery key file not found or is a symlink: $recovery_key_file"
 perms=$(stat -c %a "$recovery_key_file")
 [[ "$perms" == "600" ]] || die "recovery key file must be mode 600 (is $perms): $recovery_key_file"
 [[ -s "$recovery_key_file" ]] || die "recovery key file is empty: $recovery_key_file"

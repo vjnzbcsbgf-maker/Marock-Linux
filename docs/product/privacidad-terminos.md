@@ -1,6 +1,6 @@
 # Marock Linux — Política de privacidad y términos de uso (BORRADOR)
 
-> **Estado: borrador interno, versión 0.1 — 2026-12-17.**
+> **Estado: borrador interno, versión 0.2 — 2026-12-18.**
 > Este documento es un borrador de trabajo para revisión. **No es asesoría
 > legal** ni sustituye la revisión de un abogado en la jurisdicción donde
 > Marock Linux se distribuya o venda. Antes de cualquier venta o
@@ -9,8 +9,8 @@
 > responsabilidad por software de seguridad y control de exportaciones de
 > criptografía.
 
-Marock Linux es un sistema operativo live enfocado en privacidad, derivado de
-Tails, con arranque cifrado (Secure Mode), aplicaciones GUI propias de
+Marock Linux 0.3.0-experimental es un sistema operativo live enfocado en
+privacidad, derivado de Tails 7.19.1, con arranque cifrado (Secure Mode), aplicaciones GUI propias de
 seguridad y operación amnésica por defecto. Este documento describe, en
 lenguaje claro, qué datos trata (casi ninguno), qué promete y — igual de
 importante — qué **no** promete.
@@ -72,6 +72,17 @@ Solo si tú lo configuras, y siempre en tu USB:
   cifrado del killswitch y configuración de aplicaciones, dentro de la
   persistencia cifrada si está desbloqueada; si no, solo durante la sesión.
 - Ninguno de estos datos se transmite al desarrollador.
+- **Metadatos locales visibles:** algunos estados y alertas locales pueden
+  ser legibles por otros procesos de la sesión (p. ej. SSID/BSSID, postura
+  de seguridad u horarios), y las etiquetas/UUID de particiones LUKS son
+  visibles aunque estén cerradas: revelan que existe Marock cifrado. No
+  hay denegabilidad plausible del medio.
+- **Cámara y micrófono:** a diferencia de Bluetooth, no nacen apagados por
+  defecto en el estado actual; apágalos con los interruptores Marock si tu
+  amenaza lo exige y verifica el estado antes de una sesión sensible.
+- **Soporte:** si tú envías fotos, registros o diagnósticos para pedir
+  ayuda, revisa antes que no contengan contraseñas, SSID, datos personales
+  ni contenido de persistencia. Marock no los envía por ti.
 
 ### 1.4 Menores, datos sensibles y uso responsable
 
@@ -100,6 +111,29 @@ proyecto Tails. Las marcas de terceros pertenecen a sus titulares. El
 código propio de Marock se distribuye bajo la licencia indicada en el
 repositorio. Nada en estos términos limita los derechos que las
 licencias libres te otorgan sobre el software correspondiente.
+
+La GPL permite cobrar por copias, medio físico, instalación o soporte,
+pero no cerrar el código cubierto por ella: quien distribuya Marock debe
+cumplir las obligaciones de cada licencia, incluida la entrega u oferta
+del código fuente correspondiente. Si algún día hay precio, deberá
+justificarse por hardware, preparación, soporte o auditoría realmente
+prestados, no por exclusividad sobre software libre ni por un valor de
+seguridad no probado. Ninguna valoración interna no auditada puede
+presentarse como precio probado, ahorro demostrado o valor de mercado.
+
+### 2.1.1 Niveles de oferta honestos (cuando dejen de ser NO-GO)
+
+| Nivel | Qué puede cobrarse | Qué no incluye por sí solo |
+|---|---|---|
+| Descarga experimental | Nada, o donación voluntaria claramente separada | Soporte garantizado, estabilidad ni auditoría |
+| USB preparado | Medio físico, preparación/verificación, embalaje y envío | Exclusividad sobre Tails/Debian/Tor ni anonimato garantizado |
+| Instalación y soporte | Horas reales, alcance, canal y tiempos escritos en la oferta | SLA o reembolso no escritos; recuperación de contraseñas |
+| Despliegue/auditoría a medida | Trabajo contratado y, solo si se contrata de verdad, auditor externo identificado con alcance e informe | Llamar «auditado» a una revisión interna o a tests locales |
+
+La fórmula publicable es coste de hardware + tiempo + envío/impuestos +
+soporte realmente asumido + margen declarado. Cada nivel debe enlazar
+esta sección §3 y `grietas.md`; si una puerta sigue abierta, la oferta
+debe decir «experimental» en el mismo tamaño y lugar que el precio.
 
 ### 2.2 Uso aceptable
 
@@ -165,19 +199,39 @@ es la publicada con la versión del sistema que uses.
 
 ---
 
+### 2.8 Checklist antes de cualquier venta o distribución comercial
+
+Este borrador no habilita por sí solo una venta. Antes de cobrar deben
+constar y revisarse, como mínimo: responsable legal y jurisdicción;
+derechos de consumidor, garantía comercial, devoluciones y soporte
+concretos de la oferta; cumplimiento GPL y de licencias de firmware;
+control de exportaciones de criptografía; impuestos y facturación;
+clave offline de firma de releases y canal de actualizaciones; buzón
+de seguridad y ventana de soporte/parches; oferta de código fuente y
+plazos GPL; marcas y firmware por componente; justificación escrita de
+cada precio según §2.1.1; y evidencia física/auditoría suficiente para
+cada afirmación comercial. Comparativa honesta obligatoria: frente a
+Tails stock, Marock añade arranque cifrado y herramientas propias a
+cambio de más superficie, menor madurez, posible distinguibilidad en
+LAN y ninguna auditoría externa completada; Tails sigue siendo la
+referencia madura hasta demostrar lo contrario con evidencia.
+Sin eso, la distribución honesta es gratuita y experimental, o
+donaciones/beta claramente etiquetadas.
+
 ## 3. Límites de las afirmaciones de seguridad (claims)
 
 Marock se vende — si se vende — con honestidad técnica. Lo siguiente es
 parte esencial de estos términos y de cualquier descripción comercial:
 
-1. **Experimental.** Las versiones actuales (0.2.x/0.3.x experimental) no
-   son un producto estable ni auditado. El auditor final independiente
-   del proyecto emitió veredicto **NO-GO** para afirmaciones de
-   lanzamiento estable hasta que se cumplan las puertas de evidencia
-   (arranque Secure físico verificado, pruebas negativas y de
-   manipulación, Secure Boot con MOK inscrito, dm-verity y manifiesto
-   firmado aplicados en la ruta Secure, TPM2, reproducibilidad entre
-   hosts y segunda auditoría).
+1. **Experimental.** La versión actual (0.3.0-experimental) no es un
+   producto estable ni auditado externamente. Sigue vigente un veredicto
+   interno **NO-GO** para afirmaciones de lanzamiento estable o venta
+   como producto real hasta cerrar con evidencia, entre otras puertas:
+   arranque Secure y wizard completos en hardware físico, pruebas
+   negativas/de manipulación, cadena de arranque firmada con MOK,
+   clave offline de release, anti-rollback autenticado, reproducibilidad
+   y auditoría externa. Que una función exista en código o pase tests
+   locales/QEMU no equivale a probarla en tu equipo.
 2. **Sin anonimato garantizado.** Tor y Tails reducen la exposición, pero
    un adversario global, el análisis de tráfico, errores del usuario
    (iniciar sesión con tu identidad, abrir documentos que llamen a la
@@ -185,13 +239,20 @@ parte esencial de estos términos y de cualquier descripción comercial:
    manualmente, rotar circuitos con frecuencia o usar ubicación cambiante
    **reduce** el conjunto de anonimato; la app lo advierte y el default
    es automático.
-3. **Secure Boot no se afirma** hasta inscribir la clave MOK de Marock en
-   tu equipo y verificarlo. Sin eso, la partición ESP de arranque no está
-   autenticada por firmware y un atacante con acceso físico ("evil maid")
-   podría manipular el stub de arranque para capturar tu contraseña.
-4. **Cifrado ≠ autenticación.** El cifrado LUKS2 protege datos en reposo;
-   la integridad verificada (dm-verity/manifiesto firmado) está diseñada
-   y probada por unidad, pero aún no aplicada en la ruta Secure.
+3. **Secure Boot no se afirma.** El flujo guiado de MOK no basta:
+   enrolar una clave no autentica por sí solo `grub.cfg`, cmdline, initrd
+   ni squashfs, y el estado reportado sigue siendo `protected=false`
+   hasta existir y verificarse una cadena firmada por esa MOK. Sin eso,
+   la ESP no está autenticada por firmware y un atacante con acceso
+   físico ("evil maid") podría manipular el arranque para capturar tu
+   contraseña.
+4. **Cifrado ≠ autenticación, y dm-verity tiene alcance limitado.** En el
+   código actual Secure verifica dm-verity y un manifiesto firmado antes
+   de exponer SYSTEM, de forma fail-closed. Pero la clave de firma es
+   por instalación y vive dentro de BOOT cifrado: autentica SYSTEM frente
+   a quien lo modifica sin desbloquear BOOT, no prueba origen oficial, y
+   quien tenga la contraseña de arranque podría extraerla y re-firmar.
+   No hay aún anti-rollback autenticado ni evidencia física completa.
 5. **Hardware y firmware fuera de alcance.** Firmware comprometido,
    procesadores de seguridad cerrados (p. ej. AMD PSP), firmware Wi-Fi
    cerrado, implantes de hardware y coerción física están fuera del
@@ -202,7 +263,7 @@ parte esencial de estos términos y de cualquier descripción comercial:
    la superficie WWAN/celular y detectar redes Wi-Fi falsas (evil twin,
    DHCP/DNS rogue, ARP spoofing) con heurísticas que pueden dar falsos
    positivos en redes mesh legítimas.
-7. **Duress PIN a nivel app**, no de arranque. Sin persistencia, el PIN
+7. **Duress PIN (mínimo 6 dígitos) a nivel app**, no de arranque ni slot LUKS señuelo. Sin persistencia, el PIN
    es solo de sesión. El borrado de persistencia solo ocurre si lo
    activas expresamente al configurarlo.
 8. **Killswitch y log cifrado.** El killswitch corta la red; no borra
@@ -219,6 +280,40 @@ parte esencial de estos términos y de cualquier descripción comercial:
     confinamiento (AppArmor/seccomp), denegación de salida y amnesia. Un
     documento malicioso puede atacar a su visor dentro de su sandbox hasta
     el reinicio.
+12. **USB reutilizada: remanencia y límites del borrado (G-32).** El
+    código actual sobrescribe lógicamente la partición completa de
+    BOOT/SYSTEM/PERSIST antes de `luksFormat`, con comprobaciones
+    puntuales de lectura, y un test unitario siembra un patrón en el
+    interior. Eso no borra el espacio sin asignar de la USB (puede ser
+    grande y retener datos recuperables), no garantiza borrado físico
+    de celdas flash retenidas por wear-leveling y aún faltan la prueba
+    QEMU de patrón tras provisionar y el tiempo real en hardware. Para
+    datos sensibles previos usa un medio nuevo o un borrado seguro
+    verificable del dispositivo completo; no interpretes «sobrescrito»
+    como destrucción forense certificada.
+13. **Confirmación de presencia no cerrada (G-04).** Un código secreto
+    nunca debe viajar por el bus de sesión D-Bus, porque otro proceso del
+    mismo usuario puede monitorizarlo (BecomeMonitor/eavesdrop). El canal
+    se está corrigiendo a GUI verificada/tty con la notificación solo
+    como aviso sin código, pero faltan prueba con bus real y evidencia en
+    sesión GNOME física. Hasta entonces no afirmes que un proceso
+    comprometido como `amnesia` no puede desarmar protecciones.
+14. **Sin firma oficial de releases todavía.** El tooling de firma es
+    fail-closed, pero no existe aún clave real de release publicada por
+    canal independiente; un SHA-256 obtenido del mismo sitio que la
+    imagen detecta corrupción, no autentica origen. No hay canal de
+    actualización firmado operativo que prometer.
+15. **Arranque Secure y recuperación aún sin evidencia física completa
+    (G-31/G-33/G-06).** La auditoría encontró que Secure rechazaba el
+    UUID FAT corto real de MAROCKLIVE y moría en el layout provisionado;
+    el arreglo y tests con stubs ya están en código, pero faltan QEMU
+    del layout/recuperación interrumpida (BORRAR) y la prueba completa
+    en la Lenovo. «Pasa unit/QEMU» no significa «arranca en tu equipo».
+16. **Secure puede fallar cerrado.** Si la verificación de integridad,
+    la capa de blindaje o el desbloqueo no se completan, Secure está
+    diseñado para apagarse en vez de arrancar disfrazado de protegido.
+    Eso protege contra falsos claims, pero puede dejarte sin arranque:
+    conserva medio de recuperación y copias separadas.
 
 Ninguna descripción comercial, página de venta o material promocional de
 Marock debe contradecir esta sección. Si un material afirma más que
@@ -230,9 +325,9 @@ esto, prevalece este documento y el material debe corregirse.
 
 - Repositorio y documentación: el repositorio oficial de Marock Linux
   indicado en la imagen y en `docs/`.
-- Reportes de seguridad: por el canal indicado en el repositorio
-  (issues privados / contacto del mantenedor). No incluyas datos
-  personales ni contraseñas en reportes.
+- Reportes de seguridad: sigue `SECURITY.md` del repositorio. Aún no hay
+  buzón dedicado ni clave PGP publicada; no publiques detalles
+  explotables ni incluyas datos personales o contraseñas en un issue.
 - Este borrador no designa aún un responsable legal, domicilio ni
   jurisdicción; esos datos deben completarse antes de cualquier venta.
 

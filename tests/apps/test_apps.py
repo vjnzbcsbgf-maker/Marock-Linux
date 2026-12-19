@@ -48,7 +48,10 @@ class TestDesktopFiles(unittest.TestCase):
             entry = read_desktop(path)
             self.assertEqual(entry["Type"], "Application", fname)
             self.assertTrue(entry["Name"], fname)
-            self.assertEqual(entry["Exec"], "marock-control --page %s" % page,
+            self.assertEqual(entry["Exec"],
+                             "/usr/bin/python3 -I "
+                             "/usr/local/bin/marock-control "
+                             "--page %s" % page,
                              fname)
             self.assertIn("System;", entry["Categories"], fname)
             self.assertIn("Security;", entry["Categories"], fname)
@@ -297,7 +300,7 @@ class TestControlHelpers(unittest.TestCase):
         self.assertIsNone(self.mod.passphrase_error("x" * 14, "x" * 14))
         self.assertIsNotNone(self.mod.pin_error("12"))
         self.assertIsNotNone(self.mod.pin_error("abcd"))
-        self.assertIsNone(self.mod.pin_error("1234"))
+        self.assertIsNone(self.mod.pin_error("123456"))
 
     def test_gui_actions_exist_in_daemon(self):
         import re
@@ -358,9 +361,9 @@ class TestControlAccessibilityI18n(unittest.TestCase):
         titles = re.findall(r'\("(_[^"]+|[A-Za-zÁÉÍÓÚ][^"]*_[^"]+)"\)',
                             self.src.split("self.builders = {", 1)[1]
                             .split("}", 1)[0])
-        self.assertEqual(len(titles), 8, titles)
+        self.assertEqual(len(titles), 9, titles)
         keys = [t[t.index("_") + 1].lower() for t in titles]
-        self.assertEqual(len(set(keys)), 8, keys)
+        self.assertEqual(len(set(keys)), 9, keys)
 
     def test_button_mnemonics_unique_per_page(self):
         import re

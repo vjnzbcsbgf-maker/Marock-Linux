@@ -29,10 +29,10 @@
       "skip": "host memory check, not a dry-run; reported 3 fail / 4 warn on the build VM (see agent-27 report)"
     },
     "scripts/release/make-release.sh": {
-      "skip": "needs signing key arguments; owner to add argv"
+      "skip": "needs --iso/--version/--upstream/--channel/--out; covered by tests/test_release_signing.py"
     },
     "scripts/release/sign-release.sh": {
-      "skip": "needs keyring arguments; owner to add argv"
+      "skip": "needs a prepared release dir; --dry-run covered by tests/test_release_signing.py"
     },
     "tests/red-team/net_bypass_guest.sh": {
       "skip": "guest-only probe (--inside-marock), must not run on host"
@@ -48,6 +48,9 @@
     },
     "encryption/tpm2/marock-tpm2-enroll.sh": {
       "skip": "needs --target LUKS2 device + --recovery-key-file + TPM2 hardware; fail-closed by design, owner to add argv"
+    },
+    "scripts/release/verify-release.sh": {
+      "skip": "needs image + release dir; covered by tests/test_release_signing.py"
     }
   }
 }

@@ -16,6 +16,10 @@
 #     DHCPv6 client traffic from root, and IPv6 neighbor discovery.
 #   * Application traffic reaches Tor exactly as upstream intends: via
 #     loopback (SOCKS / TransPort redirect / DNSPort), which is accepted.
+#     The one non-loopback application path is the Tor Browser netns
+#     veth (10.200.1.0/24 -> host SOCKS 10.200.1.1:9050, established
+#     replies back); forwarding stays dropped, so the netns cannot
+#     route through the host.
 #   * Every blocked category has a named counter for Anti-Chupon
 #     accounting: nft -j list counters table inet marock
 
@@ -40,6 +44,7 @@ table inet marock {
     counter ac_invalid             { }
     counter ac_spoof_blocked       { }
     counter ac_tor_egress          { }
+    counter ac_veth_tor            { }
     counter ac_dhcp                { }
     counter ac_nd                  { }
     counter ac_dns_blocked         { }
@@ -62,6 +67,12 @@ table inet marock {
         iifname != "lo" ip saddr 0.0.0.0/8 counter name ac_spoof_blocked drop
         iifname != "lo" ip6 saddr ::1/128 counter name ac_spoof_blocked drop
 
+        # Tor Browser netns -> host Tor SOCKS: veth only, netns subnet
+        # source, exactly the host end 10.200.1.1, TCP 9050 only.
+        # Invalid already dropped above; anything else from the veth
+        # falls to the default drop below.
+        iifname "veth*" ip saddr 10.200.1.0/24 ip daddr 10.200.1.1 tcp dport 9050 counter name ac_veth_tor accept
+
         # Replies only for flows marked as Tor egress on output. A
         # blanket established accept would let a clearnet flow started
         # before this table loaded keep receiving. Related ICMP errors
@@ -70,14 +81,29 @@ table inet marock {
         meta l4proto icmp ct state related counter name ac_established accept
 
         # IPv6 neighbor discovery / MLD needed for link bring-up only.
+        # RFC 4861: ND messages are only valid with hop limit 255 (the
+        # sender is on-link); MLD queries use hop limit 1 (RFC 3810).
+        # Anything else is a routed/spoofed forgery: drop it below.
+        # Router advertisements are deliberately NOT accepted: Secure
+        # Mode forbids IPv6 egress, so SLAAC/RA-configured addresses,
+        # routes and RDNSS resolvers have no legitimate use here, and
+        # accepting RA would hand any on-link device a rogue-RA channel
+        # into the host stack. Length-capped like DHCP: a real NS/NA/
+        # MLD message is well under 512 bytes; an uncapped accept is a
+        # bulk LAN channel in crafted ND options.
         meta nfproto ipv6 icmpv6 type {
-            nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert,
-            mld-listener-query
-        } counter name ac_nd accept
+            nd-neighbor-solicit, nd-neighbor-advert
+        } ip6 hoplimit 255 meta length <= 512 counter name ac_nd accept
+        meta nfproto ipv6 icmpv6 type mld-listener-query ip6 hoplimit 1 meta length <= 512 counter name ac_nd accept
 
-        # DHCP / DHCPv6 replies to the local client.
-        udp sport 67 udp dport 68 counter name ac_dhcp accept
-        udp sport 547 udp dport 546 counter name ac_dhcp accept
+        # DHCP / DHCPv6 replies to the local client. Length-capped and
+        # pinned to the right address family (G-08): an uncapped
+        # 67->68 accept would also match IPv6 and jumbo/fragmented
+        # payloads aimed at the client port. A rogue on-link server can
+        # still answer (that is inherent to DHCP; NM/Anti-Stingray own
+        # detection) but it cannot use this as a bulk channel.
+        meta nfproto ipv4 udp sport 67 udp dport 68 meta length <= 1500 counter name ac_dhcp accept
+        meta nfproto ipv6 ip6 saddr fe80::/10 udp sport 547 udp dport 546 meta length <= 1280 counter name ac_dhcp accept
 
         limit rate 5/minute log prefix "marock-input-drop: "
         counter name ac_input_blocked drop
@@ -91,26 +117,55 @@ table inet marock {
 
         ct state invalid counter name ac_invalid drop
 
+        # Tor Browser netns replies: host SOCKS 10.200.1.1:9050
+        # answering on the veth, established only and address-pinned,
+        # BEFORE the LAN drop (10.200.1.0/24 is private). Answers
+        # only; this cannot initiate egress.
+        oifname "veth*" ip saddr 10.200.1.1 ip daddr 10.200.1.0/24 tcp sport 9050 ct state established counter name ac_veth_tor accept
+
         # Established only for Tor-marked flows (see input chain);
         # category drops below also cut pre-existing DNS/LAN/IPv6.
         ct state { established, related } ct mark 0x4d52 counter name ac_established accept
 
         # DHCP client (NetworkManager internal client runs as root).
-        # Port-pair restricted; this is link provisioning, not clearnet.
-        meta skuid 0 udp sport 68 udp dport 67 counter name ac_dhcp accept
-        meta skuid 0 udp sport 546 udp dport 547 counter name ac_dhcp accept
+        # Port-pair, address-family and length restricted (G-08): a
+        # real DHCP/DHCPv6 client message is a few hundred bytes, so
+        # the cap keeps this provisioning exception from becoming a
+        # bulk exfiltration channel for a compromised root daemon.
+        # It does not make root safe -- root can always exfiltrate at
+        # low rate inside well-formed DHCP options, and can rewrite
+        # this table; the cap only removes the free bulk channel.
+        # IPv4 destination is deliberately not pinned to broadcast:
+        # unicast renewals to a (possibly public-IP) server are
+        # legitimate. DHCPv6 has no such excuse: clients only ever
+        # talk to the link-local multicast group or a link-local
+        # server address (RFC 8415), so pin it -- an unpinned
+        # 546->547 accept is a root UDP channel to any IPv6 host.
+        # Both client rules are rate-limited: a real client sends a
+        # handful of messages per lease, so 30/minute (burst 10) is
+        # generous for provisioning yet caps the low-rate exfiltration
+        # a compromised root daemon could hide in DHCP options.
+        meta nfproto ipv4 meta skuid 0 udp sport 68 udp dport 67 meta length <= 1024 limit rate 30/minute burst 10 packets counter name ac_dhcp accept
+        meta nfproto ipv6 meta skuid 0 ip6 daddr { ff02::1:2, fe80::/10 } udp sport 546 udp dport 547 meta length <= 1280 limit rate 30/minute burst 10 packets counter name ac_dhcp accept
 
-        # IPv6 neighbor discovery / MLD (link-local by protocol design).
+        # IPv6 neighbor discovery / MLD (link-local by protocol design;
+        # same hop-limit + length pinning as input: ND=255, MLD=1).
+        # No router-solicit: see the input chain (no RA, no SLAAC --
+        # IPv6 egress is forbidden, so there is nothing to solicit).
+        # Without the length cap any uid could encode bulk data in
+        # crafted ND options to a colluding on-link receiver.
         meta nfproto ipv6 icmpv6 type {
-            nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert,
+            nd-neighbor-solicit, nd-neighbor-advert
+        } ip6 hoplimit 255 meta length <= 512 counter name ac_nd accept
+        meta nfproto ipv6 icmpv6 type {
             mld-listener-report, mld2-listener-report
-        } counter name ac_nd accept
+        } ip6 hoplimit 1 meta length <= 512 counter name ac_nd accept
 
         # DNS must go through Tor (loopback, accepted above). Any DNS,
         # DNS-over-TLS, mDNS or LLMNR leaving the host is a leak: drop
         # and count it before the generic categories below.
         udp dport { 53, 853, 5353, 5355 } counter name ac_dns_blocked drop
-        tcp dport { 53, 853 } counter name ac_dns_blocked drop
+        tcp dport { 53, 853, 5353, 5355 } counter name ac_dns_blocked drop
 
         # No direct LAN / private / multicast egress for anyone,
         # including the Tor daemon (no LAN bridges in Secure Mode).

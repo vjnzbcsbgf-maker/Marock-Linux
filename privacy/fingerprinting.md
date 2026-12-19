@@ -1,9 +1,36 @@
 # Marock Linux — Fingerprinting Analysis and Forbidden Modifications
 
 Agent 19 (Privacy Fingerprinting Researcher), phase 1–3.
-Baseline: `docs/BASELINE.md` (Tails 7.19, Tor Browser 16.0.4).
+Baseline: `docs/BASELINE.md` (Tails 7.19.1, Tor Browser 16.0.4).
 Model overview: `docs/privacy-model.md`. This file is the normative
 forbidden-modifications list referenced by that model.
+
+**Shipped divergences (0.3.0-experimental, reviewed 2026-12-18 — read
+before citing the tables below as current behaviour):** Marock does
+ship things this contract forbade or assumed neutral, all documented
+as distinguishers, none of them anonymity improvements: branded
+volume labels `MAROCKESP`/`MAROCKLIVE` (FAT32) plus LUKS2 BOOT/SYSTEM
+partitions (forensically obvious, cf. F-25 — the labels are required
+by the installer/boot design, so the honest claim is "not forensically
+indistinguishable", never "neutral labels"); an ML wallpaper and
+Marock GNOME apps (locally visible, not on the wire); a second
+NetworkManager MAC/hostname/DHCP hardening layer
+(`99-marock-wifi.conf`: OUI-preserving randomization, no hostname in
+DHCP, mDNS/LLMNR/LLDP off — cf. F-13/F-14; it may differ observably
+from stock Tails on the LAN and has no stock-vs-Marock capture yet);
+Secure/Lockdown firewall modes that drop LAN/DNS/IPv6/ICMP where stock
+Tails allows LAN; and opt-in Tor controls (exit/entry pinning, uniform
+top-300 random relay, periodic NEWNYM rotation off by default except
+the «Ubicación cambiante» profile at 3 min, bridge mode) — cf. F-17,
+which forbids these **as defaults**; as opt-ins they shrink the
+anonymity set and are audited in `docs/product/anonimato-tor.md`.
+Presence confirmation for pinning/bridges is G-04 in
+`docs/product/grietas.md` and is **reopened** (session-bus
+`BecomeMonitor` capture of the old notification channel) until a
+real-bus test, a corrected test suite and Lenovo GNOME evidence
+exist; enabling rotation and NEWNYM are not presence-gated at all.
+Nothing here authorizes "stable", "more anonymous than Tails" or
+indistinguishability claims: §5 equivalence captures have not run.
 
 ## 1. Threat in one paragraph
 
@@ -26,12 +53,12 @@ Tails 7.19. Novelty is the vulnerability.
 | TLS/JA3, HTTP/2 settings, header order | Websites, network | Tor Browser's uniform stack | No proxy, MITM, DoH, or "privacy" middlebox altering the stack |
 | Extensions, prefs, security level | Websites (behavioral) | None installed; default level | None added; no pref hardening packs |
 | Cookies/storage, cache | Websites | First-party isolation, amnesic profile | No persistent profile by default |
-| MAC address, hostname, DHCP options | Local network | MAC anonymization on; neutral hostname | Upstream mechanism only; no second layer, no branding |
+| MAC address, hostname, DHCP options | Local network | MAC anonymization on; neutral hostname | Contract: upstream only. Shipped: second NM layer (`99-marock-wifi.conf`), LAN-distinguishable until §5 capture proves otherwise |
 | Wi-Fi probes, known SSIDs | Local network, passive RF | No directed probes by default | Known-network persistence opt-in only |
 | IPv6 addresses, mDNS/LLMNR, NTP | Local network, ISP | Upstream policy; Tor-based time sync | Identical policy; no added probes/servers |
 | DNS | ISP, resolver | Inside Tor | No DoH/DoT/custom resolver |
 | Traffic timing/volume shape | ISP, guard relay | Tor's own behavior | No padding/shaping/cover traffic added |
-| Boot medium, volume labels, file metadata | Forensic examiner | Neutral labels; MAT2 available | Neutral labels; no builder/user identifiers in artifacts |
+| Boot medium, volume labels, file metadata | Forensic examiner | Neutral labels; MAT2 available | Shipped labels are branded (`MAROCKESP`/`MAROCKLIVE`, LUKS2 BOOT/SYSTEM): forensically distinguishable by design; no builder/user identifiers in artifacts |
 | Persistent config (dotfiles, extra software) | Later sessions, websites | Opt-in, off by default | Default off; flagged anonymity-reducing |
 
 ## 3. Rules for any proposed change
@@ -169,8 +196,13 @@ must not ship or endorse these.
   pattern, hostname generation, DHCP option set in 7.19) must be confirmed
   from source by Agent 02 and by the §5 captures before being asserted as
   fact in user documentation.
-- No tests were run for this document (no bootable Marock image exists
-  yet); §5 is the test plan, not results.
+- A bootable 0.3.0-experimental image exists and booted once on the
+  physical Lenovo in Normal Mode (2026-12-17), and unit suites cover
+  the Tor snippet/agentd (e.g. `tests.apps.test_tor` 60/60); but no §5
+  equivalence capture (browser, LAN, egress, forensics) has run, and
+  `test_channel_order_and_gui_gate` currently fails because it still
+  expects the insecure notification delivery channel (G-04). §5 remains
+  a test plan, not results.
 - Fingerprinting is adversarial and evolving; equivalence with Tails is
   necessary, not sufficient, for anonymity. User behavior (logins, writing
   style, reused pseudonyms) remains outside system control.

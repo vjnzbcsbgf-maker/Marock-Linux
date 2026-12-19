@@ -10,7 +10,7 @@
 #   p2 MAROCKLIVE   FAT32 ~2.4 GiB live/{vmlinuz,initrd.img,squashfs} +
 #                                  marock/ payload. initrd has the Marock
 #                                  overlay appended (TTY wizard + Secure
-#                                  unlock + cryptsetup).
+#                                  unlock + cryptsetup/veritysetup/openssl).
 #   free space      first-boot wizard provisions encrypted BOOT+SYSTEM
 #                   LUKS2 there on the same stick (16+ GiB recommended).
 #
@@ -55,6 +55,14 @@ while [ "${i}" -lt "${#args[@]}" ]; do
     i=$((i + 1))
 done
 [ -n "${OUTPUT}" ] || OUTPUT="${MAROCK_OUT_DIR}/marock-linux-${VERSION}-installer-amd64.img"
+# VERSION lands in the output filename, the payload README/manifest
+# and a grub.cfg comment (heredoc): a slash traverses paths and a
+# newline would inject arbitrary grub.cfg lines. Accept only a plain
+# version token (0.3.0-experimental shape).
+case "${VERSION}" in
+    *[!0-9A-Za-z._+-]*|[-._+]*|*..*|"")
+        die "invalid --version '${VERSION}': expected [0-9A-Za-z][0-9A-Za-z._+-]*" ;;
+esac
 
 ESP_MIB=256
 LIVE_MIB=2560
@@ -62,24 +70,32 @@ TOTAL_MIB=$((ESP_MIB + LIVE_MIB + 8))
 
 if [ "${DRY_RUN}" = "1" ]; then
     log "would verify input SHA-256 == ${TAILS_ISO_SHA256}: ${INPUT}"
-    log "would build initramfs overlay (wizard + secure-unlock + cryptsetup + apps rootfs overlay) and append to initrd"
+    log "would build initramfs overlay (wizard + secure-unlock + cryptsetup/veritysetup/openssl + dm-verity modules + apps rootfs overlay) and append to initrd"
     log "would embed apps/rootfs as /marock-rootfs in initrd (GNOME apps + ML wallpaper; init-bottom copies it into the live session in Normal and Secure modes, never touching LUKS)"
     log "would create GPT image ${OUTPUT} (${TOTAL_MIB} MiB: ESP ${ESP_MIB} + MAROCKLIVE ${LIVE_MIB})"
     log "grub.cfg default=marock-normal timeout=10 (Mario requirement)"
     exit 0
 fi
 
-require_cmd xorriso mformat mcopy mmd jq sha256sum python3 truncate dd find sort
 [ -f "${INPUT}" ] || die "input ISO not found: ${INPUT} (run fetch-verify.sh first)"
+# Same destructive-output guards as remaster.sh, before any tool runs.
+[ ! -d "${OUTPUT}" ] || die "output is a directory: ${OUTPUT}"
+if [ -e "${OUTPUT}" ] && [ "${OUTPUT}" -ef "${INPUT}" ]; then
+    die "output is the input ISO itself: ${OUTPUT}; refusing to destroy the verified input"
+fi
+for sidecar in "${OUTPUT}.sha256" "${OUTPUT}.build.json"; do
+    [ ! -L "${sidecar}" ] || die "refusing symlinked sidecar: ${sidecar}"
+done
 if [ -e "${OUTPUT}" ] && [ "${FORCE}" = "0" ]; then
     die "output exists: ${OUTPUT} (use --force)"
 fi
+require_cmd xorriso mformat mcopy mmd jq sha256sum python3 truncate dd find sort
 input_sha256="$(sha256_of "${INPUT}")"
 [ "${input_sha256}" = "${TAILS_ISO_SHA256}" ] \
     || die "input SHA-256 ${input_sha256} != pinned ${TAILS_ISO_SHA256}; refusing unverified input"
 log "input verified: ${INPUT} sha256=${input_sha256}"
 
-mkdir -p "${MAROCK_OUT_DIR}"
+mkdir -p "${MAROCK_OUT_DIR}" "$(dirname -- "${OUTPUT}")"
 STAGING="${MAROCK_OUT_DIR}/.installer-staging"
 case "${STAGING}" in
     "${MAROCK_OUT_DIR}"/.installer-staging) rm -rf -- "${STAGING}" ;;
@@ -153,25 +169,48 @@ else
 fi
 CRYPTSETUP_BIN="$(command -v cryptsetup || true)"
 [ -n "${CRYPTSETUP_BIN}" ] || die "cryptsetup not found on build host (apt install cryptsetup-bin)"
+VERITYSETUP_BIN="$(command -v veritysetup || true)"
+[ -n "${VERITYSETUP_BIN}" ] || die "veritysetup not found on build host (apt install cryptsetup-bin)"
+OPENSSL_BIN="$(command -v openssl || true)"
+[ -n "${OPENSSL_BIN}" ] || die "openssl not found on build host (apt install openssl)"
+# The wizard refuses to provision without Ed25519 support and the
+# Secure gate refuses to boot without it; fail the build here rather
+# than shipping an installer whose Setup can never succeed.
+"${OPENSSL_BIN}" list -public-key-algorithms 2>/dev/null \
+    | grep -qi 'ED25519' \
+    || die "build-host openssl lacks Ed25519 support"
+mkdir -p "${STAGING}/overlay/usr/bin"
 cp "${CRYPTSETUP_BIN}" "${STAGING}/overlay/usr/sbin/cryptsetup"
+cp "${VERITYSETUP_BIN}" "${STAGING}/overlay/usr/sbin/veritysetup"
+cp "${OPENSSL_BIN}" "${STAGING}/overlay/usr/bin/openssl"
 # Bundle ONLY libs missing from the Tails initrd (libcryptsetup,
-# libargon2, libjson-c). Full ldd closure overwrites initrd Debian libc
-# with build-host libc and panics init (GLIBC_PRIVATE, QEMU-verified).
-for libname in libcryptsetup.so.12 libargon2.so.1 libjson-c.so.5; do
-    libpath="$(ldd "${CRYPTSETUP_BIN}" | awk -v n="${libname}" '$1 == n {print $3}')"
+# libargon2, libjson-c, libssl). The pinned Tails 7.19.1 initrd already
+# carries libcrypto.so.3 and libdevmapper.so.1.02.1; full ldd closure
+# overwrites initrd Debian libc with build-host libc and panics init
+# (GLIBC_PRIVATE, QEMU-verified). CI/build host is Debian trixie, the
+# same release as the initrd, so these sonames match its libc/OpenSSL.
+for libname in libcryptsetup.so.12 libargon2.so.1 libjson-c.so.5 \
+    libssl.so.3; do
+    libpath=""
+    for tool_bin in "${CRYPTSETUP_BIN}" "${VERITYSETUP_BIN}" \
+        "${OPENSSL_BIN}"; do
+        libpath="$(ldd "${tool_bin}" \
+            | awk -v n="${libname}" '$1 == n {print $3}')"
+        [ -n "${libpath}" ] && break
+    done
     if [ -z "${libpath}" ] || [ ! -f "${libpath}" ]; then
         # Debian trixie libcryptsetup has no libargon2 dependency
         # (internal Argon2); only bundle what the host actually links.
         [ "${libname}" = "libargon2.so.1" ] \
             && { log "libargon2 not linked on this host (internal Argon2); skipping"; continue; }
-        die "required cryptsetup library ${libname} not found on build host"
+        die "required library ${libname} not found on build host"
     fi
     cp -L "${libpath}" "${STAGING}/overlay/usr/lib/x86_64-linux-gnu/${libname}"
 done
-# Tails initrd ships dm-mod but NOT dm-crypt/aes/xts (no cryptsetup
-# upstream; QEMU-verified "unknown target type"). Extract the signed
-# Debian modules from the verified squashfs into the overlay; wizard
-# and secure-unlock insmod them in dependency order.
+# Tails initrd ships dm-mod but NOT dm-crypt/dm-verity/aes/xts (no
+# cryptsetup upstream; QEMU-verified "unknown target type"). Extract
+# the signed Debian modules from the verified squashfs into the
+# overlay; wizard and secure-unlock insmod them in dependency order.
 command -v unsquashfs >/dev/null || die "unsquashfs not found (apt install squashfs-tools)"
 KVER="$(unsquashfs -ll "${STAGING}/live/filesystem.squashfs" 2>/dev/null \
     | sed -n 's|.*usr/lib/modules/\([^/]*\)/kernel/drivers/md/dm-crypt\.ko\.xz.*|\1|p' | head -1)"
@@ -183,7 +222,9 @@ for mod in \
     "kernel/crypto/cryptd.ko.xz" \
     "kernel/arch/x86/crypto/aesni-intel.ko.xz" \
     "kernel/crypto/xts.ko.xz" \
-    "kernel/drivers/md/dm-crypt.ko.xz"; do
+    "kernel/drivers/md/dm-bufio.ko.xz" \
+    "kernel/drivers/md/dm-crypt.ko.xz" \
+    "kernel/drivers/md/dm-verity.ko.xz"; do
     unsquashfs -d "${STAGING}/modroot" -f "${STAGING}/live/filesystem.squashfs" \
         "usr/lib/modules/${KVER}/${mod}" >/dev/null 2>&1 \
         || die "failed to extract module ${mod}"
@@ -197,12 +238,36 @@ cp -R "${STAGING}/modroot/usr/lib/modules/${KVER}/kernel" \
 # Decompress to .ko; the Debian module signature survives inside.
 command -v xz >/dev/null || die "xz not found (apt install xz-utils)"
 find "${STAGING}/overlay/usr/lib/modules" -name '*.ko.xz' -exec xz -d {} +
-log "dm-crypt modules bundled for kernel ${KVER}"
+log "dm-crypt + dm-verity modules bundled for kernel ${KVER}"
+# Fail the build if any tool/module the wizard or Secure gate needs
+# is absent from the overlay: a missing veritysetup/openssl/module
+# would otherwise surface only as a fail-closed Setup/Secure boot on
+# the user's USB.
+for overlay_tool in usr/sbin/cryptsetup usr/sbin/veritysetup \
+    usr/bin/openssl usr/bin/marock-wizard usr/bin/marock-secure-unlock; do
+    [ -f "${STAGING}/overlay/${overlay_tool}" ] \
+        || die "initramfs overlay missing ${overlay_tool}"
+done
+for overlay_mod in \
+    "kernel/lib/crypto/gf128mul.ko" \
+    "kernel/crypto/crypto_simd.ko" \
+    "kernel/crypto/cryptd.ko" \
+    "kernel/arch/x86/crypto/aesni-intel.ko" \
+    "kernel/crypto/xts.ko" \
+    "kernel/drivers/md/dm-bufio.ko" \
+    "kernel/drivers/md/dm-crypt.ko" \
+    "kernel/drivers/md/dm-verity.ko"; do
+    [ -f "${STAGING}/overlay/usr/lib/modules/${KVER}/${overlay_mod}" ] \
+        || die "initramfs overlay missing module ${overlay_mod}"
+done
 chmod 755 "${STAGING}/overlay/usr/bin/marock-wizard" \
           "${STAGING}/overlay/usr/bin/marock-secure-unlock" \
+          "${STAGING}/overlay/scripts/init-top/0050-marock-guard" \
           "${STAGING}/overlay/scripts/init-premount/0050-marock" \
           "${STAGING}/overlay/scripts/init-bottom/0060-marock-apps" \
-          "${STAGING}/overlay/usr/sbin/cryptsetup"
+          "${STAGING}/overlay/usr/sbin/cryptsetup" \
+          "${STAGING}/overlay/usr/sbin/veritysetup" \
+          "${STAGING}/overlay/usr/bin/openssl"
 # Bundled shared libs must stay executable in the canonical-mode cpio
 # (host cp may land them 0644 under some umasks).
 find "${STAGING}/overlay/usr/lib/x86_64-linux-gnu" -maxdepth 1 -type f \
@@ -240,7 +305,10 @@ KERNEL_PARAMS="${KERNEL_PARAMS//\$\{rootuuid\}/\$\{rootuuid\}}"
 # inside encrypted BOOT (already carries lockdown=integrity slab_nomerge
 # vsyscall=none init_on_free=1); the ESP Secure entry below exports this
 # set as a GRUB variable for that menu and documents the full set.
-HARDENING_PARAMS="lockdown=integrity iommu=force init_on_free=1 slab_nomerge pti=on vsyscall=none debugfs=off"
+# panic=0: a kernel panic never auto-reboots (fail-closed; no reboot
+# loop back into a menu/session). Appended after the cloned upstream
+# params, so it wins over any upstream panic= value.
+HARDENING_PARAMS="lockdown=integrity iommu=force init_on_free=1 slab_nomerge pti=on vsyscall=none debugfs=off panic=0"
 
 write_grub_cfg() {
     cat <<EOF
@@ -347,7 +415,11 @@ find "${STAGING}/esp" "${STAGING}/live" "${STAGING}/payload" \
 # variable: mcopy -s walks readdir order, which differs per host, so
 # copy trees entry-by-entry in LC_ALL=C sorted order instead.
 copy_tree_sorted() {  # IMG SRC_DIR DEST_DIR(::/ or ::)
-    local img="$1" src="$2" dest="$3" entry rel
+    local img="$1" src="$2" dest="$3" entry rel list
+    # Temp list file, not process substitution: /dev/fd is absent in
+    # some build chroots and the build must not depend on it.
+    list="$(mktemp)"
+    find "${src}" -mindepth 1 -print0 | LC_ALL=C sort -z > "${list}"
     while IFS= read -r -d '' entry; do
         rel="${entry#"${src}"/}"
         if [ -d "${entry}" ]; then
@@ -357,7 +429,8 @@ copy_tree_sorted() {  # IMG SRC_DIR DEST_DIR(::/ or ::)
         else
             mcopy -i "${img}" "${entry}" "${dest}${rel%/*}/"
         fi
-    done < <(find "${src}" -mindepth 1 -print0 | LC_ALL=C sort -z)
+    done < "${list}"
+    rm -f "${list}"
 }
 log "disk: $(df -h . | tail -1)"
 log "building ESP FAT32 image (${ESP_MIB} MiB)"
@@ -367,6 +440,11 @@ mmd -i "${STAGING}/esp.img" ::EFI
 copy_tree_sorted "${STAGING}/esp.img" "${STAGING}/esp/EFI" "::EFI/"
 log "building MAROCKLIVE FAT32 image (${LIVE_MIB} MiB)"
 truncate -s "${LIVE_MIB}M" "${STAGING}/live.img"
+# Serial 4d41524c => blkid UUID is the SHORT FAT form "4D41-524C"
+# (XXXX-XXXX), never a long 8-4-4-4-12 UUID. Consumers that record it
+# (marock-secure-unlock devices-already-tried-to-mount) must accept
+# the short form; demanding is_uuid there killed Secure on the real
+# provisioned layout (audit 300 / grietas G-31).
 mformat -i "${STAGING}/live.img" -F -v MAROCKLIVE -N 4d41524c ::
 mmd -i "${STAGING}/live.img" ::live
 mcopy -i "${STAGING}/live.img" "${STAGING}/live/vmlinuz" ::live/
@@ -389,12 +467,22 @@ spec_json="$(jq -n \
          unique_guid:"4d61726f-636b-4000-8000-000000000201"},
         {name:"MAROCK-LIVE", type_guid:$fs_guid, size_mib:$live,
          unique_guid:"4d61726f-636b-4000-8000-000000000202"}]}')"
+# Never truncate through a planted symlink and never reuse a stale
+# .tmp: truncate to the same size would keep old bytes in the gaps
+# (nondeterministic image, possible previous-build data leak).
+[ ! -L "${OUTPUT}.tmp" ] || die "refusing symlinked output tmp: ${OUTPUT}.tmp"
+rm -f -- "${OUTPUT}.tmp"
 truncate -s "${TOTAL_MIB}M" "${OUTPUT}.tmp"
 layout_json="$(printf '%s' "${spec_json}" \
     | python3 "${MAROCK_BUILD_DIR}/installer/make-gpt.py" "${OUTPUT}.tmp")"
 for idx in 0 1; do
     offset_mib="$(printf '%s' "${layout_json}" \
         | jq -r ".partitions[${idx}].offset_bytes / 1048576")"
+    # dd seek= is in MiB here: a non-integral offset would silently
+    # misplace a partition (or fail obscurely). Fail closed instead.
+    case "${offset_mib}" in
+        ''|*[!0-9]*) die "partition ${idx} offset is not a whole MiB: '${offset_mib}'" ;;
+    esac
     part_img="${STAGING}/esp.img"; [ "${idx}" = "1" ] && part_img="${STAGING}/live.img"
     dd if="${part_img}" of="${OUTPUT}.tmp" bs=1M seek="${offset_mib}" \
         conv=notrunc,sparse status=none

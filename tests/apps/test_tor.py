@@ -386,7 +386,7 @@ class TestHandleAndArtifacts(unittest.TestCase):
         with open(path) as fh:
             text = fh.read()
         self.assertIn("Name=Marock Tor — Mapa de Relays", text)
-        self.assertIn("Exec=marock-tor", text)
+        self.assertIn("Exec=/usr/bin/python3 -I /usr/local/bin/marock-tor", text)
         self.assertIn("Categories=System;Security;Network;", text)
 
     def test_torrc_hardening_no_pinning_no_sandbox(self):

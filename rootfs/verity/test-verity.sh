@@ -9,6 +9,33 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
+
+# Symlink-planted outputs must not overwrite their targets (stub
+# veritysetup: this part needs neither mksquashfs nor cryptsetup).
+echo "--- symlinked output paths do not overwrite link targets"
+STUB=$(mktemp -d "${TMPDIR:-/tmp}/marock-verity-stub.XXXXXX")
+mkdir -p "$STUB/bin" "$STUB/out"
+printf 'victim\n' > "$STUB/victim"
+printf 'dummy-image-bytes' > "$STUB/input.squashfs"
+for out in filesystem.squashfs.padded root-hash.txt manifest-fragment.json; do
+    ln -s "$STUB/victim" "$STUB/out/$out"
+done
+cat > "$STUB/bin/veritysetup" <<'STUBEOF'
+#!/bin/sh
+for last; do :; done
+printf 'hash-tree' > "$last"
+echo "Root hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+STUBEOF
+chmod +x "$STUB/bin/veritysetup"
+PATH="$STUB/bin:$PATH" "$HERE/build-verity.sh" \
+    "$STUB/input.squashfs" "$STUB/out" >/dev/null
+[ "$(cat "$STUB/victim")" = victim ] || {
+    echo "FAIL: symlinked output overwrote its target" >&2; exit 1; }
+[ ! -L "$STUB/out/filesystem.squashfs.padded" ] || {
+    echo "FAIL: padded output is still a symlink" >&2; exit 1; }
+echo "OK: symlink targets untouched"
+rm -rf "$STUB"
+
 for tool in mksquashfs veritysetup; do
     command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
 done
@@ -77,5 +104,31 @@ if "$HERE/verify-verity.sh" "$WORK/truncated.squashfs" \
 else
     echo "OK: truncated image rejected"
 fi
+
+echo "--- empty image / empty tree (expect FAIL, no vacuous verify)"
+: > "$WORK/empty.squashfs"
+if "$HERE/build-verity.sh" "$WORK/empty.squashfs" "$WORK/out-empty" 2>/dev/null; then
+    echo "FAIL: empty input built a verity tree!" >&2; exit 1
+else
+    echo "OK: empty input rejected"
+fi
+if "$HERE/verify-verity.sh" "$WORK/empty.squashfs" \
+        "$WORK/out/filesystem.verity" "$ROOT_HASH" 2>/dev/null; then
+    echo "FAIL: empty data image verified!" >&2; exit 1
+else
+    echo "OK: empty data image rejected"
+fi
+
+echo "--- input colliding with an output path (expect FAIL, input intact)"
+mkdir -p "$WORK/collide"
+cp "$WORK/filesystem.squashfs" "$WORK/collide/filesystem.verity"
+BEFORE=$(sha256sum "$WORK/collide/filesystem.verity" | awk '{print $1}')
+if "$HERE/build-verity.sh" "$WORK/collide/filesystem.verity" \
+        "$WORK/collide" 2>/dev/null; then
+    echo "FAIL: input-as-output accepted!" >&2; exit 1
+fi
+AFTER=$(sha256sum "$WORK/collide/filesystem.verity" | awk '{print $1}')
+[ "$BEFORE" = "$AFTER" ] || { echo "FAIL: input was modified!" >&2; exit 1; }
+echo "OK: input-as-output rejected and input untouched"
 
 echo "ALL VERITY TESTS PASSED"

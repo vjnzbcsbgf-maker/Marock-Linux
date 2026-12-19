@@ -1,5 +1,9 @@
 # Marock Linux — Crypto Review (productization 08/30)
 
+Status refreshed 2026-12-18 (95-agent pass + audit-300). This is an
+internal code review, **not** an external audit; 0.3.0-experimental
+is not "stable" and no claim below should be quoted as certification.
+
 Scope: LUKS2 parameters, keyfile handling, Duress PIN PBKDF2,
 killswitch encrypted log (ChaCha20+HMAC), passphrase policies,
 recovery flows. Code: `apps/rootfs/usr/local/lib/marock/{encryption,
@@ -9,6 +13,20 @@ persistence,duress,killswitch}.py`, first-boot wizard
 
 Method: code read + **experimental verification with real
 cryptsetup 2.7.0** on throwaway LUKS2 images (not just unit mocks).
+
+## Threat → mechanism → honest limit
+
+| Threat | Mechanism | Limit (do not oversell) |
+|---|---|---|
+| Stolen/lost powered-off stick, offline brute force | LUKS2 AES-256-XTS; BOOT PBKDF2-HMAC-SHA512 (GRUB slot) + Argon2id slot; SYSTEM/PERSIST Argon2id 512 MiB | Attacker targets the **weakest** slot: GRUB's PBKDF2 has no memory hardness, and a recovery passphrase adds a second, possibly weaker, way in. Passphrase entropy is the real bound; ≥14 chars/3 classes is a floor, not a guarantee |
+| Tampered SYSTEM partition (written without boot password) | dm-verity tree + Ed25519-signed manifest v2, verified fail-closed in Secure unlock | Signing key is per-install inside encrypted BOOT: proves "unchanged since provisioning", **not** official origin; password holder can re-sign; no anti-rollback floor yet |
+| Evil maid: ESP/grub.cfg/initrd swapped to capture the password | Guided MOK flow exists; Secure Boot authenticates Tails shim/GRUB/kernel | **Open (G-01):** `protected=false`; grub.cfg/cmdline/initrd/squashfs are not authenticated until a MOK-signed chain is enrolled and proven on the Lenovo |
+| Malicious process as uid 1000 disarming protections | One-time presence code (90 s, bound to action+params+uid+pid), GUI→tty delivery | **Reopened (G-04):** code previously travelled the session bus (BecomeMonitor-capturable); not closed until real-bus test + GNOME/Lenovo evidence |
+| Old data on a reused USB readable inside encrypted partitions | Whole-partition zero overwrite before `luksFormat`, readback + signature post-check (G-32) | Logical overwrite only: flash wear-leveling may retain unreachable cells; unassigned space (~50 GiB) not wiped by default. Not a physical secure-erase guarantee |
+| Coercion at unlock | Duress PIN (≥6, PBKDF2 600k, escalating lockout, fsync'd counter) | App-level only: not a LUKS slot, no decoy volume, config presence reveals Marock use; without unlocked persistence the config/lockout live in amnesic /etc and reset on reboot |
+| Plausible deniability | — | **Not offered.** Partition labels/LUKS headers visibly reveal Marock (G-22); never claim otherwise |
+| Cold boot / DMA / root compromise in session | Keyfile shredded after unlock, secrets never on cmdline/argv, 0600 temp files | Shred on tmpfs does not guarantee RAM pages are wiped (G-14); a live, unlocked session is out of scope — code running as `amnesia` can read unlocked persistence |
+| Malicious/compromised download or update | Tails ISO pinned by SHA-256 + OpenPGP; update tooling fail-closed | **Open (G-03):** no Marock release key exists; Marock downloads/updates are not authenticated by Marock yet |
 
 ## Critical bugs found and FIXED
 
@@ -121,18 +139,87 @@ the RFC 8439 §2.3.2 block-function vector; counter starts at 1,
    matters. Argon2id slot does not help against an attacker who
    targets the PBKDF2 slot.
 4. **Duress is app-level**, config in amnesic /etc unless persistence
-   unlocked; lockout can be reset by reboot without persistence.
+   unlocked; the lockout counter is fsync'd so a power cut cannot
+   reset it mid-session, but without persistence a reboot starts
+   from the amnesic config again. It is not a LUKS slot and there
+   is no decoy volume.
+9. **Recovery passphrase = second weakest link.** Every extra slot
+   is another offline target: BOOT security is min(boot password,
+   recovery passphrase) against the PBKDF2 slot. The recovery
+   passphrase must meet the same ≥14-char policy and be stored
+   offline; a weak recovery passphrase silently downgrades the
+   whole single-key design.
 5. **Killswitch log key** lives in daemon memory + tmpfs key file
    for the shutdown unit; root compromise in-session exposes it.
 6. **Entropy at first boot**: keyfile from `/dev/urandom` in
    initramfs; modern kernels seed from UEFI/bootloader, but this
    has not been measured on the Lenovo.
-7. **No TPM2 sealing yet, no Secure Boot/MOK claim, dm-verity +
-   signed manifest not enforced** — unchanged from the final
-   auditor's NO-GO for "stable" claims. Crypto here is sound
-   plumbing, not a certified product.
+7. **dm-verity is now enforced in Secure Mode in code** (wizard
+   builds the hash tree + Ed25519-signed manifest v2;
+   `marock-secure-unlock` verifies signature and full tree
+   fail-closed before exposing the squashfs). Honest limits: the
+   signing key is **per-install** and lives inside encrypted BOOT,
+   so it authenticates SYSTEM against writes made without the boot
+   password, but the password holder can extract it and re-sign,
+   and it proves nothing about official origin. There is no
+   authenticated anti-rollback floor yet, no TPM2 sealing, and the
+   guided MOK flow reports `protected=false` until a MOK-signed
+   chain exists — enrolling a MOK today authenticates only
+   shim/GRUB/kernel from Tails, not `grub.cfg`/cmdline/initrd/
+   squashfs. Release signing tooling is fail-closed but **no real
+   offline release key exists yet** (G-03 open), so downloads remain
+   unauthenticated by Marock. No physical Lenovo Secure-boot
+   evidence exists for this chain. NO-GO for "stable" stands.
 8. GUI passphrase fields, daemon socket auth and AppArmor are
    covered by the parallel security-audit agent, not this review.
+
+## Audit-300 corrections touching crypto/secret transport (2026-12-18)
+
+- **G-04 REOPENED — presence code must never travel the session
+  bus.** The one-time code (90 s, bound to action+params+uid+pid)
+  was delivered in the body of `org.freedesktop.Notifications.Notify`
+  on `/run/user/{uid}/bus`, with a comment claiming other session
+  clients could not eavesdrop. False: default `session.conf` allows
+  eavesdrop and `BecomeMonitor` is available to the session uid
+  (`dbus-monitor --session` needs no privilege); verifying bus peer
+  and notification owner does not detect monitors. A compromised
+  uid-1000 process could monitor, request e.g. `camera_set` or
+  `firewall_set normal`, capture the code and return it from its
+  own pid — the uid+pid binding favours the attacker. Code in tree
+  now tries the verified Marock GUI first, then tty, and sends the
+  notification only as a code-less alert. **Not closed** until: a
+  real session-bus test attempts `BecomeMonitor` as uid 1000 and
+  proves the code uncapturable, stale tests expecting the old
+  channel are updated, and GNOME-on-Lenovo evidence shows a usable
+  channel (or fail-closed when none delivers). Rule going forward:
+  no secret of any kind (codes, passphrases, key material) on the
+  session bus, ever.
+- **G-32 — plaintext remanence inside the encrypted partitions.**
+  `wipe_partition_signatures` used to zero only the first/last
+  16 MiB; `luksFormat` does not encrypt unwritten sectors, so old
+  plaintext on a reused stick stayed raw-readable inside
+  BOOT/SYSTEM/PERSIST (PERSIST worst: never opened after format),
+  contradicting the wizard summary. Code in tree now overwrites
+  the whole partition with zeros before `luksFormat`, with direct
+  readback (start/middle/end) and signature post-checks; a seeded-
+  interior regression test passes locally. Honest limits: logical
+  overwrite only — flash wear-leveling may retain unreachable old
+  cells, so this is not a physical secure-erase guarantee for a
+  used stick; unassigned space outside the partitions (~50 GiB on
+  the reference Kingston) is **not** wiped by default and may hold
+  recoverable data — that must be an explicit option or a warning
+  before CREATE, never a silent promise. QEMU seeded-pattern and
+  real-Kingston timing evidence still pending.
+- **G-31 — Secure died on the real layout (FAT UUID).** The
+  installer-fallback block demanded a long UUID for MAROCKLIVE,
+  but MAROCKLIVE is FAT32 (`mformat -N 4d41524c`), so blkid reports
+  `4D41-524C` and Secure always failed closed after full
+  verification. Code in tree accepts the FAT `XXXX-XXXX` form
+  (without widening the LUKS/ext UUID check) and blocks every
+  MAROCKLIVE present; the test stub now returns `4D41-524C` and
+  requires success (installer suite 38 OK / 1 skipped, 2026-12-18).
+  Still pending: QEMU re-run and physical Lenovo Secure boot on the
+  real provisioned layout — code+unit fixed, not hardware-proven.
 
 ## Tests
 

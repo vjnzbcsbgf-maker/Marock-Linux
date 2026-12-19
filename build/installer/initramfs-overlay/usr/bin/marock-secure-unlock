@@ -1,68 +1,806 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Marock Linux contributors
-# Marock Secure Mode initramfs unlock: SYSTEM LUKS2 via the random keyfile
-# that GRUB loaded from inside the encrypted BOOT partition as an extra
-# initrd cpio (/marock/system.keyfile). Single password was typed once at
-# the GRUB cryptodisk TTY prompt; it never appears on the kernel cmdline.
-# Fail-closed: any failure powers off. No rescue shell, no Normal fallback.
+# Marock Secure Mode initramfs unlock + dm-verity gate. Runs from
+# scripts/init-premount/0050-marock, BEFORE live-boot mounts anything.
+#
+# Trust chain (wizard design, single password):
+#   GRUB cryptodisk unlocks encrypted BOOT with the one boot password
+#   and loads marock-key.cpio.gz from inside it as an extra initrd:
+#     /marock/system.keyfile     random SYSTEM LUKS2 keyfile (64 bytes)
+#     /marock/verity.pubkey.pem  per-install Ed25519 public key; the
+#                                private half never leaves encrypted
+#                                BOOT (marock-verity-signing.key, 0600)
+#   SYSTEM (LUKS2, opened with that keyfile) carries, at its root:
+#     manifest + manifest.sig    manifest v2, Ed25519-signed
+#     live/filesystem.squashfs   zero-padded to whole 4096 blocks
+#     live/filesystem.verity     dm-verity hash tree, no superblock
+# Encryption is not authentication, so unlocking SYSTEM is not enough:
+# this script verifies the manifest signature against the BOOT public
+# key BEFORE trusting any field, fully verifies squashfs+tree against
+# the signed root hash (veritysetup verify, every block), opens
+# dm-verity with --panic-on-corruption, and only then hands live-boot a
+# medium whose squashfs file blocks are served by dm-verity:
+# /dev/mapper/marock-system (the live-media= device) is renamed to
+# marock-system-raw and recreated as a read-only dm-linear device that
+# maps the squashfs file's ext2/ext4 blocks to the verity device and
+# every other sector to the raw SYSTEM filesystem. live-boot therefore
+# mounts the same ext filesystem and the same live/filesystem.squashfs
+# path as before, but every squashfs block it (and the running system)
+# reads is authenticated by dm-verity; corruption panics the kernel
+# instead of executing tampered code. The installer MAROCKLIVE medium
+# is marked already-tried so live-boot can never fall back to booting
+# the unverified installer squashfs if the verified medium fails.
+#
+# Fail-closed: any failure (missing keyfile/pubkey/manifest/tree,
+# bad signature, size/root-hash mismatch, missing tool/module, extent
+# parse error, dm setup error, failed self-test mount) powers off in
+# a loop and never returns to init, so live-boot never runs on an
+# unverified image. No rescue shell, no Normal fallback, no flag to
+# skip verification: marock.require_verity=1 and
+# marock.require_manifest=1 must both be on the cmdline.
+#
+# The squashfs file must be fully allocated on SYSTEM: holes and
+# unwritten extents have no physical block to remap to dm-verity and
+# are rejected (the wizard copy must not create sparse holes).
+#
+# Honest limits: the signing key is per-install (minted by the wizard
+# inside BOOT), so this authenticates SYSTEM against anyone who can
+# write SYSTEM but cannot unlock BOOT; it does not prove the payload
+# is an official Marock release (offline release key still pending,
+# docs/product/dm-verity.md), and whoever learns the boot password can
+# re-sign a tampered SYSTEM. Full verification reads the whole
+# squashfs once per Secure boot (integrity before any code runs from
+# it; the price is boot time on slow USB media).
+#
+# Test hooks (host unit tests only): MAROCK_SECURE_UNLOCK_TEST=1 or
+# MAROCK_SECURE_UNLOCK_SOURCE_ONLY=1 plus MAROCK_TEST_* path overrides
+# are honoured only when /proc/cmdline does NOT carry
+# marock.mode=secure, so cmdline environment injection on a real
+# Secure boot cannot redirect verification.
 set -u
 umask 077
+# dash/BusyBox sh support ulimit -c even though POSIX leaves it undefined.
+# shellcheck disable=SC3045
+ulimit -c 0 2>/dev/null || true
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+# Default IFS (space/tab/newline): od output lists are split below.
+unset IFS
+unset LD_PRELOAD LD_LIBRARY_PATH 2>/dev/null || true
+trap '' INT QUIT TSTP HUP TERM
+
+# --- boot mode / test-mode gate -------------------------------------------
+SECURE_BOOT=0
+# shellcheck disable=SC2013 # cmdline is space-separated words, not lines
+for _param in $(cat /proc/cmdline 2>/dev/null); do
+    [ "${_param}" = "marock.mode=secure" ] && SECURE_BOOT=1
+done
+TEST_MODE=0
+SOURCE_ONLY=0
+if [ "${SECURE_BOOT}" = "0" ]; then
+    [ "${MAROCK_SECURE_UNLOCK_TEST:-0}" = "1" ] && TEST_MODE=1
+    if [ "${MAROCK_SECURE_UNLOCK_SOURCE_ONLY:-0}" = "1" ]; then
+        TEST_MODE=1
+        SOURCE_ONLY=1
+    fi
+fi
+
+# Production paths are pinned on a real Secure boot; overrides exist
+# only for host tests (see header).
+if [ "${TEST_MODE}" = "1" ]; then
+    CMDLINE_FILE=${MAROCK_TEST_CMDLINE_FILE:-/proc/cmdline}
+    KEYFILE=${MAROCK_TEST_KEYFILE:-/marock/system.keyfile}
+    PUBKEY=${MAROCK_TEST_PUBKEY:-/marock/verity.pubkey.pem}
+    MAPPER_DIR=${MAROCK_TEST_MAPPER_DIR:-/dev/mapper}
+    SYSTEM_MOUNT=${MAROCK_TEST_SYSTEM_MOUNT:-/run/marock-system}
+    CHECK_MOUNT=${MAROCK_TEST_CHECK_MOUNT:-/run/marock-medium-check}
+    STATE_DIR=${MAROCK_TEST_STATE_DIR:-/run/marock-secure}
+    TRIED_FILE=${MAROCK_TEST_TRIED_FILE:-/var/lib/live/boot/devices-already-tried-to-mount}
+    # Host tests stub cryptsetup/veritysetup/dmsetup/... via PATH.
+    if [ -n "${MAROCK_TEST_BIN:-}" ]; then
+        PATH="${MAROCK_TEST_BIN}:${PATH}"
+        export PATH
+    fi
+else
+    CMDLINE_FILE=/proc/cmdline
+    KEYFILE=/marock/system.keyfile
+    PUBKEY=/marock/verity.pubkey.pem
+    MAPPER_DIR=/dev/mapper
+    SYSTEM_MOUNT=/run/marock-system
+    CHECK_MOUNT=/run/marock-medium-check
+    STATE_DIR=/run/marock-secure
+    TRIED_FILE=/var/lib/live/boot/devices-already-tried-to-mount
+fi
 
 say() { printf '%s\n' "$*" > /dev/console 2>/dev/null || printf '%s\n' "$*"; }
+
+# Fail-closed means never returning to init/live-boot: keep trying to
+# power off forever.
 die() {
     say "MAROCK SECURE BOOT FAILED: $*"
-    shred -u /marock/system.keyfile 2>/dev/null || rm -f /marock/system.keyfile 2>/dev/null || true
-    say "Powering off in 10 seconds."
-    sleep 10
-    # Fail-closed means never returning to init: keep trying.
+    shred -u "${KEYFILE}" 2>/dev/null || rm -f "${KEYFILE}" 2>/dev/null || true
+    say "Powering off in 30 seconds."
+    sleep 30
     while true; do
         poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
         sleep 5
     done
 }
 
-for _m in dm-crypt aes xts sha512 ext4; do modprobe "${_m}" 2>/dev/null || true; done
-# dm-crypt/aes/xts are not in the Tails initrd; overlay bundles the
-# signed Debian modules from the verified squashfs.
-modprobe dm-mod 2>/dev/null || true
-_kver="$(uname -r)"
-for _mod in \
-"kernel/lib/crypto/gf128mul.ko" \
-"kernel/crypto/crypto_simd.ko" \
-"kernel/crypto/cryptd.ko" \
-"kernel/arch/x86/crypto/aesni-intel.ko" \
-"kernel/crypto/xts.ko" \
-"kernel/drivers/md/dm-crypt.ko"; do
-insmod "/usr/lib/modules/${_kver}/${_mod}" 2>>/run/marock-wizard.log || true
-done
-system_uuid=""
-for param in $(cat /proc/cmdline 2>/dev/null); do
-    case "${param}" in
-        marock.system_uuid=*) system_uuid="${param#marock.system_uuid=}" ;;
+is_uint() {
+    case "$1" in '' | *[!0-9]* | 0?*) return 1 ;; esac
+    [ "${#1}" -le 18 ]
+}
+
+is_hex64() {
+    [ "${#1}" -eq 64 ] || return 1
+    case "$1" in *[!0-9a-f]*) return 1 ;; esac
+    return 0
+}
+
+# Long UUID (LUKS2 / ext2/ext4 SYSTEM): hex in every group, hyphens
+# only at the fixed positions.
+is_uuid() {
+    case "$1" in
+        [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) return 0 ;;
+        *) return 1 ;;
     esac
-done
-[ -n "${system_uuid}" ] || die "marock.system_uuid missing on cmdline"
-case "${system_uuid}" in
-    ????????-????-????-????-????????????) ;;
-    *) die "marock.system_uuid malformed" ;;
-esac
-case "${system_uuid}" in *[!0-9a-fA-F-]*) die "marock.system_uuid malformed" ;; esac
-[ -f /marock/system.keyfile ] || die "system keyfile not loaded from encrypted BOOT"
-[ "$(wc -c < /marock/system.keyfile | tr -d ' ')" -eq 64 ] \
-    || die "system keyfile has wrong size"
+}
 
-_i=0
-system_dev=""
-while [ "${_i}" -lt 30 ]; do
-    system_dev="$(blkid -t UUID="${system_uuid}" -o device 2>/dev/null || true)"
-    [ -n "${system_dev}" ] && break
-    sleep 1; _i=$((_i + 1))
-done
-[ -n "${system_dev}" ] || die "SYSTEM partition ${system_uuid} not found"
+# FAT volume serial as blkid reports it for MAROCKLIVE (vfat):
+# XXXX-XXXX, e.g. 4D41-524C from mformat -N 4d41524c. This is the
+# value live-boot compares against devices-already-tried-to-mount, so
+# it must be accepted and written verbatim -- never widen is_uuid
+# itself, which guards the LUKS/ext SYSTEM UUIDs.
+is_fat_uuid() {
+    case "$1" in
+        [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
-say "Marock Secure: unlocking SYSTEM partition..."
-cryptsetup open --key-file /marock/system.keyfile --keyfile-size 64 "${system_dev}" \
-    marock-system || die "SYSTEM unlock failed"
-shred -u /marock/system.keyfile 2>/dev/null || rm -f /marock/system.keyfile
-say "Marock Secure: SYSTEM unlocked at /dev/mapper/marock-system."
+# Regular file, never a symlink (a planted symlink must not redirect
+# verification outside the trusted BOOT cpio / decrypted SYSTEM).
+regular_file() { [ -f "$1" ] && [ ! -L "$1" ]; }
+
+file_size() {
+    _fs_size="$(stat -c %s "$1" 2>/dev/null)" || return 1
+    is_uint "${_fs_size}" || return 1
+    printf '%s\n' "${_fs_size}"
+}
+
+private_dir() {
+    if [ -L "$1" ]; then return 1; fi
+    mkdir -p "$1" 2>/dev/null || return 1
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    chmod 700 "$1" 2>/dev/null || return 1
+    return 0
+}
+
+# --- manifest v2: verify signature, then strict-parse ---------------------
+# Globals set on success: M_RELEASE M_SECURITY_VERSION M_ROOT_HASH
+# M_SALT M_DATA_BLOCKS M_SQUASHFS_SIZE M_VERITY_SIZE
+# Exact key set the wizard writes (initramfs gate allowlist); every
+# dm-verity parameter comes from the signed manifest, never from
+# unsigned on-disk metadata (the tree has no superblock).
+parse_manifest() {
+    _pm_manifest="$1"; _pm_sig="$2"; _pm_pubkey="$3"; _pm_mount="$4"
+    regular_file "${_pm_pubkey}" || return 1
+    _pm_size="$(file_size "${_pm_pubkey}")" || return 1
+    [ "${_pm_size}" -ge 1 ] && [ "${_pm_size}" -le 8192 ] || return 1
+    regular_file "${_pm_manifest}" || return 1
+    _pm_size="$(file_size "${_pm_manifest}")" || return 1
+    [ "${_pm_size}" -ge 1 ] && [ "${_pm_size}" -le 65536 ] || return 1
+    regular_file "${_pm_sig}" || return 1
+    # Raw Ed25519 detached signature (openssl -rawin): exactly 64 bytes.
+    [ "$(file_size "${_pm_sig}")" = "64" ] || return 1
+    openssl pkeyutl -verify -pubin -inkey "${_pm_pubkey}" -rawin \
+        -in "${_pm_manifest}" -sigfile "${_pm_sig}" \
+        >/dev/null 2>&1 || return 1
+
+    M_RELEASE=""; M_SECURITY_VERSION=""; M_ROOT_HASH=""; M_SALT=""
+    M_DATA_BLOCKS=""; M_SQUASHFS_SIZE=""; M_VERITY_SIZE=""
+    _pm_version=""; _pm_squashfs_path=""; _pm_verity_path=""
+    _pm_dbs=""; _pm_hbs=""; _pm_superblock=""; _pm_squashfs_sha=""
+    _pm_seen=" "
+    while IFS='=' read -r _pm_key _pm_val || [ -n "${_pm_key}" ]; do
+        case "${_pm_key}" in '' | '#'*) continue ;; esac
+        case "${_pm_seen}" in *" ${_pm_key} "*) return 1 ;; esac
+        _pm_seen="${_pm_seen}${_pm_key} "
+        case "${_pm_key}" in
+            MAROCK_MANIFEST_VERSION) _pm_version="${_pm_val}" ;;
+            RELEASE) M_RELEASE="${_pm_val}" ;;
+            SECURITY_VERSION) M_SECURITY_VERSION="${_pm_val}" ;;
+            SQUASHFS_PATH) _pm_squashfs_path="${_pm_val}" ;;
+            VERITY_PATH) _pm_verity_path="${_pm_val}" ;;
+            VERITY_ROOT_HASH) M_ROOT_HASH="${_pm_val}" ;;
+            VERITY_SALT_HEX) M_SALT="${_pm_val}" ;;
+            VERITY_DATA_BLOCKS) M_DATA_BLOCKS="${_pm_val}" ;;
+            VERITY_DATA_BLOCK_SIZE) _pm_dbs="${_pm_val}" ;;
+            VERITY_HASH_BLOCK_SIZE) _pm_hbs="${_pm_val}" ;;
+            VERITY_SUPERBLOCK) _pm_superblock="${_pm_val}" ;;
+            SQUASHFS_SIZE) M_SQUASHFS_SIZE="${_pm_val}" ;;
+            VERITY_SIZE) M_VERITY_SIZE="${_pm_val}" ;;
+            SQUASHFS_SHA256) _pm_squashfs_sha="${_pm_val}" ;;
+            *) return 1 ;;
+        esac
+    done < "${_pm_manifest}"
+    # All 14 keys exactly once (duplicates/unknowns rejected above).
+    [ "$(printf '%s' "${_pm_seen}" | wc -w | tr -d ' ')" = "14" ] || return 1
+    [ "${_pm_version}" = "2" ] || return 1
+    case "${M_RELEASE}" in '' | *[!A-Za-z0-9._-]*) return 1 ;; esac
+    is_uint "${M_SECURITY_VERSION}" && [ "${M_SECURITY_VERSION}" -ge 1 ] \
+        || return 1
+    [ "${_pm_squashfs_path}" = "live/filesystem.squashfs" ] || return 1
+    [ "${_pm_verity_path}" = "live/filesystem.verity" ] || return 1
+    is_hex64 "${M_ROOT_HASH}" || return 1
+    is_hex64 "${M_SALT}" || return 1
+    is_hex64 "${_pm_squashfs_sha}" || return 1
+    is_uint "${M_DATA_BLOCKS}" && [ "${M_DATA_BLOCKS}" -ge 1 ] \
+        && [ "${M_DATA_BLOCKS}" -le 16777216 ] || return 1
+    # Wizard pins 4096/4096, no superblock; anything else is not the
+    # provisioned contract (the linear remap math is 4096-based).
+    [ "${_pm_dbs}" = "4096" ] && [ "${_pm_hbs}" = "4096" ] || return 1
+    [ "${_pm_superblock}" = "0" ] || return 1
+    is_uint "${M_SQUASHFS_SIZE}" || return 1
+    [ "${M_SQUASHFS_SIZE}" -eq $((M_DATA_BLOCKS * 4096)) ] || return 1
+    is_uint "${M_VERITY_SIZE}" && [ "${M_VERITY_SIZE}" -ge 4096 ] \
+        && [ "${M_VERITY_SIZE}" -le 1073741824 ] || return 1
+    [ $((M_VERITY_SIZE % 4096)) -eq 0 ] || return 1
+    # Files on the decrypted SYSTEM volume must match the signed sizes
+    # exactly: no truncated tree, no tail outside dm-verity coverage.
+    [ -d "${_pm_mount}/live" ] && [ ! -L "${_pm_mount}/live" ] || return 1
+    regular_file "${_pm_mount}/live/filesystem.squashfs" || return 1
+    regular_file "${_pm_mount}/live/filesystem.verity" || return 1
+    [ "$(file_size "${_pm_mount}/live/filesystem.squashfs")" \
+        = "${M_SQUASHFS_SIZE}" ] || return 1
+    [ "$(file_size "${_pm_mount}/live/filesystem.verity")" \
+        = "${M_VERITY_SIZE}" ] || return 1
+    return 0
+}
+
+# --- ext2/ext4 block map of the squashfs file -----------------------------
+# The wizard creates SYSTEM with mke2fs -b 4096 (ext2, indirect blocks)
+# or ext4 (extent tree); support both, strictly. Output runs file:
+# "phys_block length_blocks logical_block" in logical order, covering
+# exactly the expected block count with no holes. Any inconsistency
+# returns 1 and the caller powers off: a wrong block map must never
+# reach live-boot.
+
+# read_u16le DEVICE OFFSET / read_u32le DEVICE OFFSET (decimal stdout)
+read_u16le() {
+    _ru_val="$(dd if="$1" bs=1 skip="$2" count=2 2>/dev/null \
+        | od -An -v -tu2 | tr -d ' \n')"
+    is_uint "${_ru_val}" || return 1
+    printf '%s\n' "${_ru_val}"
+}
+read_u32le() {
+    _ru_val="$(dd if="$1" bs=1 skip="$2" count=4 2>/dev/null \
+        | od -An -v -tu4 | tr -d ' \n')"
+    is_uint "${_ru_val}" || return 1
+    printf '%s\n' "${_ru_val}"
+}
+
+# Extent-tree node walker. Args: DEVICE OFFSET LENGTH DEPTH.
+# Appends runs to $RUNS_FILE, advances $EXT_LOGICAL (next logical
+# block). Positional parameters survive recursion in POSIX sh and the
+# for-list is expanded once, so no other state may be kept in globals
+# across the recursive call except EXT_LOGICAL/RUNS_FILE themselves.
+parse_extent_node() {
+    _en_dump="$(dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null \
+        | od -An -v -tx1 | awk '
+        # Manual hex decode: strtonum is gawk-only, initrd awk is mawk.
+        { for (i = 1; i <= NF; i++)
+            b[++n] = (index("0123456789abcdef", substr($i, 1, 1)) - 1) * 16 \
+                + index("0123456789abcdef", substr($i, 2, 1)) - 1 }
+        function u16(o) { return b[o + 1] + b[o + 2] * 256 }
+        function u32(o) { return b[o + 1] + b[o + 2] * 256 + \
+            b[o + 3] * 65536 + b[o + 4] * 16777216 }
+        END {
+            if (n < 12) exit 1
+            printf "H %.0f %.0f %.0f %.0f\n", u16(0), u16(2), u16(4), u16(6)
+            for (e = 0; e < u16(2); e++) {
+                o = 12 + e * 12
+                if (o + 12 > n) exit 1
+                printf "E %.0f %.0f %.0f %.0f\n", u32(o), u16(o + 4), \
+                    u16(o + 6), u32(o + 8)
+            }
+        }')" || return 1
+    [ -n "${_en_dump}" ] || return 1
+    _en_header="$(printf '%s\n' "${_en_dump}" | head -n 1)"
+    # shellcheck disable=SC2086 # fixed numeric fields from awk above
+    set -- "$1" "$2" "$3" "$4" ${_en_header}
+    # $5=H $6=magic $7=entries $8=max $9=depth
+    [ "$5" = "H" ] && [ "$6" = "62218" ] || return 1
+    is_uint "$7" && is_uint "$8" && is_uint "$9" || return 1
+    [ "$9" -eq "$4" ] && [ "$7" -le "$8" ] || return 1
+    if [ "$3" -eq 60 ]; then [ "$8" -le 4 ] || return 1
+    else [ "$8" -le 340 ] || return 1; fi
+    _en_entries="$(printf '%s\n' "${_en_dump}" | tail -n +2)"
+    # shellcheck disable=SC2086 # entry lines are numeric, split intended
+    for _en_line in ${_en_entries}; do
+        case "${_en_line}" in
+            E) _en_field=0 ;;
+            *)
+                _en_field=$((_en_field + 1))
+                case "${_en_field}" in
+                    1) _en_block="${_en_line}" ;;
+                    2) _en_len="${_en_line}" ;;
+                    3) _en_hi="${_en_line}" ;;
+                    4)
+                        _en_lo="${_en_line}"
+                        is_uint "${_en_block}" && is_uint "${_en_len}" \
+                            && is_uint "${_en_hi}" && is_uint "${_en_lo}" \
+                            || return 1
+                        _en_phys=$((_en_lo + _en_hi * 4294967296))
+                        if [ "$4" -eq 0 ]; then
+                            # Leaf: ee_len > 32768 marks unwritten
+                            # extents; those read as zeros, never map.
+                            [ "${_en_len}" -ge 1 ] \
+                                && [ "${_en_len}" -le 32768 ] || return 1
+                            [ "${_en_block}" -eq "${EXT_LOGICAL}" ] \
+                                || return 1
+                            [ "${_en_phys}" -ge 1 ] || return 1
+                            printf '%s %s %s\n' "${_en_phys}" "${_en_len}" \
+                                "${_en_block}" >> "${RUNS_FILE}" \
+                                || return 1
+                            EXT_LOGICAL=$((EXT_LOGICAL + _en_len))
+                        else
+                            # Index: ei_block is the first logical
+                            # block of the subtree; ei_leaf is
+                            # lo/hi in fields 2/3, field 4 unused.
+                            [ "${_en_block}" -eq "${EXT_LOGICAL}" ] \
+                                || return 1
+                            _en_leaf=$((_en_len + _en_hi * 4294967296))
+                            [ "${_en_leaf}" -ge 1 ] || return 1
+                            parse_extent_node "$1" \
+                                $((_en_leaf * 4096)) 4096 $(($4 - 1)) \
+                                || return 1
+                        fi
+                        ;;
+                esac
+                ;;
+        esac
+    done
+    return 0
+}
+
+# Indirect-block map: emit every data block pointer in logical order
+# to $POINTERS_FILE, then coalesce/validate with awk into runs.
+emit_indirect_pointers() {
+    # Args: DEVICE INODE_OFFSET EXPECTED_BLOCKS
+    _ei_dev="$1"; _ei_inode_off="$2"; _ei_expected="$3"
+    : > "${POINTERS_FILE}" || return 1
+    _ei_direct="${_ei_expected}"
+    [ "${_ei_direct}" -gt 12 ] && _ei_direct=12
+    dd if="${_ei_dev}" bs=1 skip=$((_ei_inode_off + 40)) \
+        count=$((_ei_direct * 4)) 2>/dev/null \
+        | od -An -v -tu4 >> "${POINTERS_FILE}" || return 1
+    _ei_done="${_ei_direct}"
+    if [ "${_ei_expected}" -gt 12 ]; then
+        _ei_single="$(read_u32le "${_ei_dev}" $((_ei_inode_off + 40 + 48)))" \
+            || return 1
+        [ "${_ei_single}" -ge 1 ] || return 1
+        _ei_take=$((_ei_expected - _ei_done))
+        [ "${_ei_take}" -gt 1024 ] && _ei_take=1024
+        dd if="${_ei_dev}" bs=4096 skip="${_ei_single}" count=1 2>/dev/null \
+            | od -An -v -tu4 | head -n $(((_ei_take + 3) / 4)) \
+            >> "${POINTERS_FILE}" || return 1
+        # od prints 4 values/line; head may keep up to 3 extra values
+        # past _ei_take. The awk coalescer reads exactly EXPECTED
+        # pointers and ignores the rest of the stream.
+        _ei_done=$((_ei_done + _ei_take))
+    fi
+    if [ "${_ei_expected}" -gt 1036 ]; then
+        _ei_double="$(read_u32le "${_ei_dev}" $((_ei_inode_off + 40 + 52)))" \
+            || return 1
+        [ "${_ei_double}" -ge 1 ] || return 1
+        _ei_singles="$(dd if="${_ei_dev}" bs=4096 skip="${_ei_double}" \
+            count=1 2>/dev/null | od -An -v -tu4)" || return 1
+        # shellcheck disable=SC2086 # numeric pointer list, split intended
+        for _ei_single in ${_ei_singles}; do
+            [ "${_ei_done}" -ge "${_ei_expected}" ] && break
+            is_uint "${_ei_single}" && [ "${_ei_single}" -ge 1 ] || return 1
+            _ei_take=$((_ei_expected - _ei_done))
+            [ "${_ei_take}" -gt 1024 ] && _ei_take=1024
+            dd if="${_ei_dev}" bs=4096 skip="${_ei_single}" count=1 \
+                2>/dev/null | od -An -v -tu4 \
+                | head -n $(((_ei_take + 3) / 4)) \
+                >> "${POINTERS_FILE}" || return 1
+            _ei_done=$((_ei_done + _ei_take))
+        done
+    fi
+    [ "${_ei_done}" -eq "${_ei_expected}" ] || return 1
+    # Triple-indirect pointer must be unused at this size.
+    _ei_triple="$(read_u32le "${_ei_dev}" $((_ei_inode_off + 40 + 56)))" \
+        || return 1
+    [ "${_ei_triple}" = "0" ] || return 1
+    awk -v expected="${_ei_expected}" '
+        {
+            for (i = 1; i <= NF; i++) {
+                if (count >= expected) next
+                p = $i + 0
+                if (p < 1) exit 1
+                if (count == 0) { start = p; len = 1; logical = 0 }
+                else if (p == start + len) { len++ }
+                else {
+                    printf "%.0f %.0f %.0f\n", start, len, logical
+                    logical += len; start = p; len = 1
+                }
+                count++
+            }
+        }
+        END {
+            if (count != expected) exit 1
+            printf "%.0f %.0f %.0f\n", start, len, logical
+        }' "${POINTERS_FILE}" > "${RUNS_FILE}" || return 1
+    return 0
+}
+
+# ext_block_runs DEVICE INODE EXPECTED_BLOCKS EXPECTED_SIZE RUNS_OUT
+ext_block_runs() {
+    _eb_dev="$1"; _eb_inode="$2"; _eb_expected="$3"; _eb_size="$4"
+    RUNS_FILE="$5"
+    POINTERS_FILE="${RUNS_FILE}.pointers"
+    is_uint "${_eb_inode}" && [ "${_eb_inode}" -ge 1 ] || return 1
+    is_uint "${_eb_expected}" && [ "${_eb_expected}" -ge 1 ] || return 1
+    : > "${RUNS_FILE}" || return 1
+    # Superblock at byte 1024. Wizard pins 4096-byte blocks.
+    [ "$(read_u16le "${_eb_dev}" 1080)" = "61267" ] || return 1
+    [ "$(read_u32le "${_eb_dev}" 1048)" = "2" ] || return 1
+    _eb_ipg="$(read_u32le "${_eb_dev}" 1064)" || return 1
+    is_uint "${_eb_ipg}" && [ "${_eb_ipg}" -ge 1 ] || return 1
+    _eb_rev="$(read_u32le "${_eb_dev}" 1100)" || return 1
+    if [ "${_eb_rev}" -ge 1 ]; then
+        _eb_inode_size="$(read_u16le "${_eb_dev}" 1112)" || return 1
+    else
+        _eb_inode_size=128
+    fi
+    is_uint "${_eb_inode_size}" && [ "${_eb_inode_size}" -ge 128 ] \
+        && [ "${_eb_inode_size}" -le 4096 ] || return 1
+    _eb_incompat="$(read_u32le "${_eb_dev}" 1120)" || return 1
+    is_uint "${_eb_incompat}" || return 1
+    _eb_desc_size=32
+    if [ $((_eb_incompat & 128)) -ne 0 ]; then
+        _eb_desc_size="$(read_u16le "${_eb_dev}" 1278)" || return 1
+        is_uint "${_eb_desc_size}" && [ "${_eb_desc_size}" -ge 32 ] \
+            && [ "${_eb_desc_size}" -le 4096 ] || return 1
+    fi
+    _eb_group=$(((_eb_inode - 1) / _eb_ipg))
+    _eb_index=$(((_eb_inode - 1) % _eb_ipg))
+    _eb_desc_off=$((4096 + _eb_group * _eb_desc_size))
+    _eb_itable="$(read_u32le "${_eb_dev}" $((_eb_desc_off + 8)))" || return 1
+    if [ "${_eb_desc_size}" -ge 64 ]; then
+        _eb_itable_hi="$(read_u32le "${_eb_dev}" $((_eb_desc_off + 40)))" \
+            || return 1
+        _eb_itable=$((_eb_itable + _eb_itable_hi * 4294967296))
+    fi
+    [ "${_eb_itable}" -ge 1 ] || return 1
+    _eb_inode_off=$((_eb_itable * 4096 + _eb_index * _eb_inode_size))
+    _eb_mode="$(read_u16le "${_eb_dev}" "${_eb_inode_off}")" || return 1
+    [ $((_eb_mode & 61440)) -eq 32768 ] || return 1
+    _eb_size_lo="$(read_u32le "${_eb_dev}" $((_eb_inode_off + 4)))" || return 1
+    _eb_size_hi=0
+    if [ "${_eb_inode_size}" -gt 108 ]; then
+        _eb_size_hi="$(read_u32le "${_eb_dev}" $((_eb_inode_off + 108)))" \
+            || return 1
+    fi
+    [ $((_eb_size_lo + _eb_size_hi * 4294967296)) -eq "${_eb_size}" ] \
+        || return 1
+    _eb_flags="$(read_u32le "${_eb_dev}" $((_eb_inode_off + 32)))" || return 1
+    if [ $((_eb_flags & 524288)) -ne 0 ]; then
+        # Extent tree rooted in the inode i_block area (60 bytes).
+        _eb_depth="$(read_u16le "${_eb_dev}" $((_eb_inode_off + 40 + 6)))" \
+            || return 1
+        is_uint "${_eb_depth}" && [ "${_eb_depth}" -le 5 ] || return 1
+        EXT_LOGICAL=0
+        parse_extent_node "${_eb_dev}" $((_eb_inode_off + 40)) 60 \
+            "${_eb_depth}" || return 1
+        [ "${EXT_LOGICAL}" -eq "${_eb_expected}" ] || return 1
+    else
+        emit_indirect_pointers "${_eb_dev}" "${_eb_inode_off}" \
+            "${_eb_expected}" || return 1
+    fi
+    rm -f "${POINTERS_FILE}"
+    [ -s "${RUNS_FILE}" ] || return 1
+    return 0
+}
+
+# build_linear_table RUNS_FILE DEVICE_SECTORS RAW_DEV VERITY_DEV
+# Prints the dm-linear table on stdout. Validates coverage, bounds
+# and overlap; squashfs blocks map to the verity device at their
+# logical offset, everything else maps 1:1 to the raw SYSTEM fs.
+build_linear_table() {
+    _bt_runs="$1"; _bt_sectors="$2"; _bt_raw="$3"; _bt_verity="$4"
+    is_uint "${_bt_sectors}" && [ "${_bt_sectors}" -ge 8 ] || return 1
+    _bt_sorted="${_bt_runs}.sorted"
+    sort -n -k 1,1 "${_bt_runs}" > "${_bt_sorted}" || return 1
+    _bt_table=""
+    _bt_cursor=0
+    _bt_total=0
+    while read -r _bt_phys _bt_len _bt_logical; do
+        is_uint "${_bt_phys}" && is_uint "${_bt_len}" \
+            && is_uint "${_bt_logical}" || return 1
+        [ "${_bt_phys}" -ge 1 ] && [ "${_bt_len}" -ge 1 ] || return 1
+        _bt_phys_sector=$((_bt_phys * 8))
+        _bt_len_sector=$((_bt_len * 8))
+        # Sorted by physical start: overlap shows up as a start
+        # behind the cursor.
+        [ "${_bt_phys_sector}" -ge "${_bt_cursor}" ] || return 1
+        [ $((_bt_phys_sector + _bt_len_sector)) -le "${_bt_sectors}" ] \
+            || return 1
+        if [ "${_bt_phys_sector}" -gt "${_bt_cursor}" ]; then
+            _bt_table="${_bt_table}${_bt_cursor} $((_bt_phys_sector - _bt_cursor)) linear ${_bt_raw} ${_bt_cursor}
+"
+        fi
+        _bt_table="${_bt_table}${_bt_phys_sector} ${_bt_len_sector} linear ${_bt_verity} $((_bt_logical * 8))
+"
+        _bt_cursor=$((_bt_phys_sector + _bt_len_sector))
+        _bt_total=$((_bt_total + _bt_len))
+    done < "${_bt_sorted}"
+    rm -f "${_bt_sorted}"
+    [ "${_bt_total}" -eq "${M_DATA_BLOCKS}" ] || return 1
+    if [ "${_bt_cursor}" -lt "${_bt_sectors}" ]; then
+        _bt_table="${_bt_table}${_bt_cursor} $((_bt_sectors - _bt_cursor)) linear ${_bt_raw} ${_bt_cursor}
+"
+    fi
+    printf '%s' "${_bt_table}"
+    return 0
+}
+
+# Mark the unverified installer medium as already tried so live-boot's
+# device scan can never fall back to it (check_dev skips UUIDs listed
+# in devices-already-tried-to-mount). Absent label is fine (different
+# layout); present-but-unblockable is fatal.
+block_installer_fallback() {
+    _bf_devs="$(blkid -t LABEL=MAROCKLIVE -o device 2>/dev/null)"
+    [ -n "${_bf_devs}" ] || return 0
+    # Block EVERY MAROCKLIVE medium, not just the first blkid hit: a
+    # second installer partition must not remain a live-boot fallback.
+    # MAROCKLIVE is FAT32, so its blkid UUID is the short XXXX-XXXX
+    # volume serial (4D41-524C); accept that (and, defensively, a long
+    # UUID if the medium is ever reformatted) and write it verbatim,
+    # exactly as live-boot's blkid comparison will see it. Anything
+    # else present-but-unblockable stays fatal (fail-closed).
+    mkdir -p "$(dirname "${TRIED_FILE}")" 2>/dev/null || return 1
+    [ ! -L "${TRIED_FILE}" ] || return 1
+    # shellcheck disable=SC2086 # device paths are validated below
+    for _bf_dev in ${_bf_devs}; do
+        case "${_bf_dev}" in /dev/*) ;; *) return 1 ;; esac
+        case "${_bf_dev}" in *[!A-Za-z0-9/._-]*) return 1 ;; esac
+        _bf_uuid="$(blkid -o value -s UUID "${_bf_dev}" 2>/dev/null \
+            | head -n 1)"
+        is_fat_uuid "${_bf_uuid}" || is_uuid "${_bf_uuid}" || return 1
+        printf '%s\n' "${_bf_uuid}" >> "${TRIED_FILE}" || return 1
+    done
+    return 0
+}
+
+load_modules() {
+    for _lm_m in dm-crypt aes xts sha512 ext4 loop squashfs dm-bufio \
+        dm-verity; do
+        modprobe "${_lm_m}" 2>/dev/null || true
+    done
+    # dm-crypt/aes/xts/dm-verity are not in the Tails initrd; the
+    # overlay bundles the signed Debian modules from the verified
+    # squashfs (same pattern for every module below).
+    modprobe dm-mod 2>/dev/null || true
+    _lm_kver="$(uname -r 2>/dev/null)"
+    case "${_lm_kver}" in *[!A-Za-z0-9._+-]* | '') _lm_kver="invalid" ;; esac
+    for _lm_mod in \
+        "kernel/lib/crypto/gf128mul.ko" \
+        "kernel/crypto/crypto_simd.ko" \
+        "kernel/crypto/cryptd.ko" \
+        "kernel/arch/x86/crypto/aesni-intel.ko" \
+        "kernel/crypto/xts.ko" \
+        "kernel/drivers/md/dm-bufio.ko" \
+        "kernel/drivers/md/dm-crypt.ko" \
+        "kernel/drivers/md/dm-verity.ko"; do
+        insmod "/usr/lib/modules/${_lm_kver}/${_lm_mod}" \
+            2>/dev/null || true
+    done
+}
+
+main() {
+    # --- cmdline: strict, no duplicates, verification mandatory -------
+    _mode=""; _system_uuid=""; _require_verity=""; _require_manifest=""
+    # shellcheck disable=SC2013 # cmdline is space-separated words
+    for _param in $(cat "${CMDLINE_FILE}" 2>/dev/null); do
+        case "${_param}" in
+            marock.mode=*)
+                [ -z "${_mode}" ] || die "duplicate marock.mode on cmdline"
+                _mode="${_param#marock.mode=}" ;;
+            marock.system_uuid=*)
+                [ -z "${_system_uuid}" ] \
+                    || die "duplicate marock.system_uuid on cmdline"
+                _system_uuid="${_param#marock.system_uuid=}" ;;
+            marock.require_verity=*)
+                [ -z "${_require_verity}" ] \
+                    || die "duplicate marock.require_verity on cmdline"
+                _require_verity="${_param#marock.require_verity=}" ;;
+            marock.require_manifest=*)
+                [ -z "${_require_manifest}" ] \
+                    || die "duplicate marock.require_manifest on cmdline"
+                _require_manifest="${_param#marock.require_manifest=}" ;;
+        esac
+    done
+    [ "${_mode}" = "secure" ] || die "marock.mode=secure missing on cmdline"
+    is_uuid "${_system_uuid}" || die "marock.system_uuid missing/malformed"
+    [ "${_require_verity}" = "1" ] \
+        || die "marock.require_verity=1 missing; refusing unverified Secure boot"
+    [ "${_require_manifest}" = "1" ] \
+        || die "marock.require_manifest=1 missing; refusing unverified Secure boot"
+
+    for _tool in cryptsetup veritysetup openssl dmsetup losetup mount \
+        umount blkid blockdev dd od awk sort stat head tail tr wc; do
+        command -v "${_tool}" >/dev/null 2>&1 \
+            || die "required tool missing from initramfs: ${_tool}"
+    done
+    regular_file "${KEYFILE}" \
+        || die "system keyfile not loaded from encrypted BOOT"
+    [ "$(file_size "${KEYFILE}")" = "64" ] \
+        || die "system keyfile has wrong size"
+    regular_file "${PUBKEY}" \
+        || die "verity public key not loaded from encrypted BOOT"
+    private_dir "${STATE_DIR}" || die "state dir unsafe: ${STATE_DIR}"
+
+    load_modules
+
+    _i=0
+    _system_dev=""
+    while [ "${_i}" -lt 30 ]; do
+        _system_dev="$(blkid -t UUID="${_system_uuid}" -o device \
+            2>/dev/null | head -n 1)"
+        [ -n "${_system_dev}" ] && break
+        sleep 1; _i=$((_i + 1))
+    done
+    [ -n "${_system_dev}" ] \
+        || die "SYSTEM partition ${_system_uuid} not found"
+
+    say "Marock Secure: unlocking SYSTEM partition..."
+    cryptsetup open --key-file "${KEYFILE}" --keyfile-size 64 \
+        "${_system_dev}" marock-system || die "SYSTEM unlock failed"
+    shred -u "${KEYFILE}" 2>/dev/null || rm -f "${KEYFILE}"
+    if [ "${TEST_MODE}" = "0" ]; then
+        [ -b "${MAPPER_DIR}/marock-system" ] \
+            || die "SYSTEM mapper device did not appear"
+    fi
+
+    # --- mount decrypted SYSTEM read-only, verify signed manifest -----
+    if grep -q " ${SYSTEM_MOUNT} " /proc/mounts 2>/dev/null; then
+        die "SYSTEM mountpoint already mounted: ${SYSTEM_MOUNT}"
+    fi
+    private_dir "${SYSTEM_MOUNT}" || die "mountpoint unsafe: ${SYSTEM_MOUNT}"
+    mount -o ro,nosuid,nodev,noexec "${MAPPER_DIR}/marock-system" \
+        "${SYSTEM_MOUNT}" || die "cannot mount decrypted SYSTEM read-only"
+    _fs_uuid="$(blkid -o value -s UUID "${MAPPER_DIR}/marock-system" \
+        2>/dev/null | head -n 1)"
+    is_uuid "${_fs_uuid}" || die "SYSTEM filesystem UUID unreadable"
+    _fs_type="$(blkid -o value -s TYPE "${MAPPER_DIR}/marock-system" \
+        2>/dev/null | head -n 1)"
+    case "${_fs_type}" in ext2 | ext4) ;; *)
+        die "SYSTEM filesystem type unexpected: ${_fs_type}" ;; esac
+
+    say "Marock Secure: verifying signed manifest (key from encrypted BOOT)..."
+    parse_manifest "${SYSTEM_MOUNT}/manifest" \
+        "${SYSTEM_MOUNT}/manifest.sig" "${PUBKEY}" "${SYSTEM_MOUNT}" \
+        || die "manifest signature/validation failed; SYSTEM not trusted"
+
+    _squashfs="${SYSTEM_MOUNT}/live/filesystem.squashfs"
+    _tree="${SYSTEM_MOUNT}/live/filesystem.verity"
+    _inode="$(stat -c %i "${_squashfs}" 2>/dev/null)"
+    # shellcheck disable=SC2015 # either failure must die; not if-then-else
+    is_uint "${_inode}" && [ "${_inode}" -ge 1 ] \
+        || die "squashfs inode unreadable"
+
+    # --- dm-verity: full verify first, then panic-on-corruption open --
+    _loop_data="$(losetup -r --find --show "${_squashfs}" 2>/dev/null)"
+    case "${_loop_data}" in /dev/loop[0-9]*) ;; *)
+        die "cannot set up read-only loop device for squashfs" ;; esac
+    case "${_loop_data#/dev/loop}" in *[!0-9]*)
+        die "cannot set up read-only loop device for squashfs" ;; esac
+    _loop_hash="$(losetup -r --find --show "${_tree}" 2>/dev/null)"
+    case "${_loop_hash}" in /dev/loop[0-9]*) ;; *)
+        die "cannot set up read-only loop device for verity tree" ;; esac
+    case "${_loop_hash#/dev/loop}" in *[!0-9]*)
+        die "cannot set up read-only loop device for verity tree" ;; esac
+    say "Marock Secure: full dm-verity verification of root filesystem..."
+    veritysetup verify --hash=sha256 \
+        --data-block-size=4096 --hash-block-size=4096 \
+        --data-blocks="${M_DATA_BLOCKS}" --salt="${M_SALT}" \
+        --no-superblock "${_loop_data}" "${_loop_hash}" "${M_ROOT_HASH}" \
+        >/dev/null 2>&1 \
+        || die "dm-verity verification failed (root hash mismatch or corrupt squashfs/tree)"
+    veritysetup open --hash=sha256 --panic-on-corruption \
+        --data-block-size=4096 --hash-block-size=4096 \
+        --data-blocks="${M_DATA_BLOCKS}" --salt="${M_SALT}" \
+        --no-superblock "${_loop_data}" marock-verity "${_loop_hash}" \
+        "${M_ROOT_HASH}" >/dev/null 2>&1 \
+        || die "dm-verity open failed"
+    if [ "${TEST_MODE}" = "0" ]; then
+        [ -b "${MAPPER_DIR}/marock-verity" ] \
+            || die "dm-verity mapper device did not appear"
+    fi
+    say "Marock Secure: dm-verity root verified (${M_RELEASE})."
+
+    # --- remap live-media device so live-boot reads through verity ----
+    _runs="${STATE_DIR}/squashfs-runs"
+    ext_block_runs "${MAPPER_DIR}/marock-system" "${_inode}" \
+        "${M_DATA_BLOCKS}" "${M_SQUASHFS_SIZE}" "${_runs}" \
+        || die "cannot map squashfs blocks on SYSTEM filesystem"
+    _device_bytes="$(blockdev --getsize64 "${MAPPER_DIR}/marock-system" \
+        2>/dev/null)"
+    # shellcheck disable=SC2015 # any failure must die; not if-then-else
+    is_uint "${_device_bytes}" && [ "${_device_bytes}" -ge 4096 ] \
+        && [ $((_device_bytes % 512)) -eq 0 ] \
+        || die "SYSTEM device size unreadable"
+    _table="$(build_linear_table "${_runs}" $((_device_bytes / 512)) \
+        "${MAPPER_DIR}/marock-system-raw" "${MAPPER_DIR}/marock-verity")" \
+        || die "cannot build verified-medium dm-linear table"
+    rm -f "${_runs}"
+    block_installer_fallback \
+        || die "cannot block unverified installer-medium fallback"
+    dmsetup rename marock-system marock-system-raw \
+        || die "cannot rename SYSTEM mapper for verified medium"
+    # From here the live-media name must only ever be the verified
+    # device; any failure powers off instead of restoring the raw one.
+    dmsetup create --readonly marock-system --table "${_table}" \
+        || die "cannot create verified medium device"
+    udevadm settle --timeout=5 >/dev/null 2>&1 || true
+    if [ ! -e "${MAPPER_DIR}/marock-system" ]; then
+        _majmin="$(dmsetup info -c --noheadings -o major,minor \
+            marock-system 2>/dev/null | tr -d ' ')"
+        case "${_majmin}" in [0-9]*,[0-9]*)
+            mknod "${MAPPER_DIR}/marock-system" b \
+                "${_majmin%,*}" "${_majmin#*,}" 2>/dev/null || true ;;
+        esac
+    fi
+    if [ "${TEST_MODE}" = "0" ]; then
+        [ -b "${MAPPER_DIR}/marock-system" ] \
+            || die "verified medium device did not appear"
+    else
+        [ -e "${MAPPER_DIR}/marock-system" ] \
+            || die "verified medium device did not appear"
+    fi
+    _check_uuid="$(blkid -o value -s UUID "${MAPPER_DIR}/marock-system" \
+        2>/dev/null | head -n 1)"
+    [ "${_check_uuid}" = "${_fs_uuid}" ] \
+        || die "verified medium does not carry the SYSTEM filesystem"
+
+    # Self-test: mount the verified medium exactly as live-boot will
+    # and prove the squashfs path/size/magic and last block read back
+    # through dm-verity before returning to init.
+    private_dir "${CHECK_MOUNT}" || die "check mountpoint unsafe"
+    mount -t "${_fs_type}" -o ro,noatime,nosuid,nodev,noexec \
+        "${MAPPER_DIR}/marock-system" "${CHECK_MOUNT}" \
+        || die "verified medium self-test mount failed"
+    regular_file "${CHECK_MOUNT}/live/filesystem.squashfs" \
+        || die "verified medium has no live/filesystem.squashfs"
+    [ "$(file_size "${CHECK_MOUNT}/live/filesystem.squashfs")" \
+        = "${M_SQUASHFS_SIZE}" ] \
+        || die "verified medium squashfs size mismatch"
+    [ "$(head -c 4 "${CHECK_MOUNT}/live/filesystem.squashfs" 2>/dev/null)" \
+        = "hsqs" ] || die "verified medium squashfs magic mismatch"
+    dd if="${CHECK_MOUNT}/live/filesystem.squashfs" bs=4096 \
+        skip=$((M_DATA_BLOCKS - 1)) count=1 of=/dev/null 2>/dev/null \
+        || die "verified medium last-block read failed"
+    umount "${CHECK_MOUNT}" || die "verified medium self-test umount failed"
+
+    {
+        printf 'mode=secure\n'
+        printf 'verity=dm-verity\n'
+        printf 'manifest_version=2\n'
+        printf 'security_version=%s\n' "${M_SECURITY_VERSION}"
+        printf 'release=%s\n' "${M_RELEASE}"
+        printf 'verity_root_hash=%s\n' "${M_ROOT_HASH}"
+    } > "${STATE_DIR}/state" 2>/dev/null || true
+    say "Marock Secure: SYSTEM unlocked and dm-verity verified at ${MAPPER_DIR}/marock-system."
+    return 0
+}
+
+if [ "${SOURCE_ONLY}" = "1" ]; then
+    : # host-side unit tests: functions defined, main not run
+else
+    main "$@"
+fi

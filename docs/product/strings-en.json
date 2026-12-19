@@ -51,7 +51,7 @@
     "Error desconocido del agente": "Unknown agent error",
     "Sin recomendaciones urgentes: la postura es buena.": "No urgent recommendations: posture is good.",
     "La frase de paso no coincide con su confirmación.": "The passphrase does not match its confirmation.",
-    "El PIN debe tener entre 4 y 12 dígitos.": "The PIN must be 4 to 12 digits.",
+    "El PIN debe tener entre 6 y 12 dígitos.": "The PIN must be 6 to 12 digits.",
     "La frase de paso debe tener al menos %d caracteres.": "The passphrase must be at least %d characters.",
     "Respuesta inválida del agente: no es un objeto": "Invalid agent reply: not an object",
     "Blindado": "Armored",

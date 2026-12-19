@@ -9,8 +9,12 @@
 #
 # Usage: qemu_boot_recovery.sh --iso PATH [--timeout SECONDS]
 #          [--expect REGEX] [--secure-boot] [--dry-run]
-# Exit: 0 marker seen (or clean timeout with no --expect), 1 marker absent,
-#       2 usage / missing prerequisite.
+# Exit: 0 marker seen (or, with no --expect, the guest was still
+#       running at timeout -- a live system that stays up), 1 marker
+#       absent or QEMU exited early/crashed, 2 usage / prerequisite.
+# An early QEMU exit is never a pass: the old script exited 0 for
+# any rc when no --expect was given, including QEMU rejecting the
+# ISO in the first second.
 set -euo pipefail
 
 iso=""
@@ -36,11 +40,24 @@ if [[ "$secure_boot" -eq 1 ]]; then
   ovmf_vars=/usr/share/OVMF/OVMF_VARS_4M.ms.fd
 fi
 
+case "$timeout_s" in
+  ''|*[!0-9]*) echo "error: --timeout must be a positive integer" >&2; exit 2 ;;
+esac
+if [[ "$timeout_s" -lt 1 || "$timeout_s" -gt 86400 ]]; then
+  echo "error: --timeout must be between 1 and 86400 seconds" >&2; exit 2
+fi
+if [[ -n "$expect" ]]; then
+  # Reject an invalid regex up front instead of grep rc=2 later
+  # masquerading as "marker absent".
+  [[ "" =~ $expect ]] 2>/dev/null; _rc=$?
+  [[ $_rc -eq 0 || $_rc -eq 1 ]] || {
+    echo "error: --expect is not a valid regex: $expect" >&2; exit 2; }
+fi
 if [[ "$dry_run" -eq 1 ]]; then
   echo "DRY-RUN: would boot '${iso:-<no iso given>}' under OVMF"
   echo "  code=$ovmf_code vars=$ovmf_vars secure_boot=$secure_boot"
   echo "  timeout=${timeout_s}s expect='${expect}'"
-  echo "  qemu-system-x86_64 -machine q35 -m 2048 -cdrom <iso> -serial file:<log>"
+  echo "  qemu-system-x86_64 -machine q35 -m 2048 -drive media=cdrom,...,file=<iso> -serial file:<log>"
   echo "  note: no /dev/kvm in this VM -> TCG emulation, slow; Secure Boot"
   echo "  only proves anything with an enrolled Marock MOK (see BASELINE.md)."
   exit 0
@@ -56,12 +73,17 @@ trap 'rm -rf "$work"' EXIT
 cp "$ovmf_vars" "$work/vars.fd"
 log="$work/serial.log"
 
+# Escape commas in the ISO path: QEMU drive options are comma-
+# separated, so an unescaped path like "x.iso,file=/dev/sda" would
+# inject extra drive options. -drive with media=cdrom replaces the
+# -cdrom shorthand for the same reason.
+iso_escaped="${iso//,/,\,}"
 set +e
 timeout "$timeout_s" qemu-system-x86_64 \
   -machine q35 -m 2048 -smp 2 \
   -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
   -drive "if=pflash,format=raw,file=$work/vars.fd" \
-  -cdrom "$iso" -boot d \
+  -drive "media=cdrom,format=raw,readonly=on,file=$iso_escaped" -boot d \
   -serial "file:$log" -display none -no-reboot
 rc=$?
 set -e
@@ -74,7 +96,13 @@ if [[ -n "$expect" ]]; then
     echo "ok - expected marker matched: $expect"
     exit 0
   fi
-  echo "not ok - expected marker absent: $expect"
+  echo "not ok - expected marker absent: $expect (qemu rc=$rc)"
   exit 1
 fi
-exit 0
+if [[ "$rc" -eq 124 ]]; then
+  echo "ok - guest still running at ${timeout_s}s timeout (no --expect given)"
+  exit 0
+fi
+echo "not ok - QEMU exited early with rc=$rc before the ${timeout_s}s timeout;" \
+     "that is a failed/crashed boot, not a clean live system"
+exit 1

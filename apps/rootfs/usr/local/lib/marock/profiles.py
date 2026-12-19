@@ -49,8 +49,8 @@ TORRC_PATHS = ("/etc/tor/torrc",)
 FIREWALL_MODES = ("normal", "secure", "lockdown")
 BRIDGE_MODES = ("off", "obfs4", "snowflake", "meek")
 BOOL_KEYS = ("camera", "microphone", "gps", "bluetooth", "random_exit")
-NAME_RE = re.compile(r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 _\-]{0,39}$")
-CC_RE = re.compile(r"^[A-Z]{2}$")
+NAME_RE = re.compile(r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 _\-]{0,39}\Z")
+CC_RE = re.compile(r"^[A-Z]{2}\Z")
 
 DEFAULT_SETTINGS = {
     "firewall": "normal",

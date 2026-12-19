@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+[Unit]
+Description=Marock microphone muted at boot (privacy default)
+# USB mics never appear (static snd-usb-audio blacklist in
+# /etc/modprobe.d/marock-privacy.conf); the internal mic shares
+# snd_hda_intel with the speakers, so it cannot be module-killed
+# without killing audio output. Mute ALSA capture before the
+# graphical session starts; the Marock privacy toggle
+# (privacy.py mic_set) unmutes on explicit user action.
+# HONEST LIMIT: this is a boot default, not a lock -- PipeWire/
+# WirePlumber in the user session or any same-uid app with audio
+# access can unmute capture again, exactly like mic_set(False).
+After=systemd-udev-settle.service sound.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Fail-soft: no sound card / no Capture control must never block boot.
+# Every card, not just card 0: a second HDA/USB codec must not stay
+# live. Card numbers come from /proc/asound, digits only.
+ExecStart=-/bin/sh -c 'for d in /proc/asound/card[0-9]*; do [ -d "$d" ] || continue; n=${d##*/card}; case "$n" in *[!0-9]*|"") continue;; esac; /usr/bin/amixer -c "$n" set Capture nocap >/dev/null 2>&1 || true; done'
+StandardOutput=journal
+StandardError=journal
+
+# Marock hardening: amixer only talks to /dev/snd/controlC*; no
+# writes, no network, no capabilities. No PrivateDevices/DevicePolicy
+# closed: the snd control nodes are the whole point of the unit.
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+NoNewPrivileges=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+KeyringMode=private
+UMask=0077
+PrivateMounts=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @privileged @clock @cpu-emulation @debug @obsolete @raw-io @reboot @swap io_uring_setup io_uring_enter io_uring_register name_to_handle_at process_vm_readv process_vm_writev kcmp userfaultfd bpf perf_event_open ptrace
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

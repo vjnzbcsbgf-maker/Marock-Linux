@@ -23,7 +23,11 @@
 #             usable without unlocking any Marock-encrypted data.
 #   secure    MODE_FINAL/DNS/IPV6/LAN = 101. Default-deny egress: only
 #             loopback, established/related, DHCP client and the
-#             debian-tor uid may leave. Cleartext DNS/DoT (apps must
+#             debian-tor uid may leave. One narrow extra path: the
+#             Tor Browser netns veth (10.200.1.0/24) may reach the
+#             host Tor SOCKS at 10.200.1.1:9050 and get its replies;
+#             that is Tor traffic by construction, not clearnet, and
+#             forwarding stays dropped (no routing out of the netns). Cleartext DNS/DoT (apps must
 #             resolve through Tor), IPv6 and LAN destinations are
 #             dropped and counted. Caveat: captive portals that need
 #             LAN/DNS access will not work in secure/lockdown; switch
@@ -105,6 +109,16 @@ table inet marock_firewall {
 		# design; rogue-DHCP detection is Anti-Stingray's job.
 		meta skuid 0 udp sport 68 udp dport 67 counter accept
 
+		# Tor Browser netns replies: host Tor SOCKS (10.200.1.1:9050)
+		# answering the browser on its veth. Established only, pinned
+		# to the veth pair addresses, and BEFORE the LAN category --
+		# 10.200.1.0/24 is in lan_v4 and secure/lockdown would drop
+		# the replies, breaking Tor Browser exactly when it matters.
+		# This opens no egress: sport 9050 + established means only
+		# answers to a SOCKS connection the browser already opened
+		# (accepted on input below); nothing here can initiate out.
+		oifname "veth*" ip saddr 10.200.1.1 ip daddr 10.200.1.0/24 tcp sport 9050 ct state established counter accept
+
 		# Category checks run BEFORE established/related and the
 		# Tor-uid accept, so switching to secure/lockdown also
 		# cuts pre-existing direct flows and Tor cannot be used
@@ -177,6 +191,16 @@ table inet marock_firewall {
 		# DHCP replies (before established gating: unicast
 		# renewal replies match conntrack as established).
 		udp sport 67 udp dport 68 counter accept
+
+		# Tor Browser netns -> host Tor SOCKS, the one new-inbound
+		# accept in secure/lockdown: veth interface only, source in
+		# the netns subnet, destination exactly the host end of the
+		# pair, TCP 9050 only. Invalid already dropped above; every
+		# other veth packet (other ports, other destinations, spoofed
+		# sources off the veth) falls through to the mode gating and
+		# is dropped in secure/lockdown. Forward stays drop, so the
+		# netns cannot route anywhere through the host.
+		iifname "veth*" ip saddr 10.200.1.0/24 ip daddr 10.200.1.1 tcp dport 9050 counter accept
 
 		# Inbound for Tor-marked flows, plus related ICMP errors
 		# (path-MTU) for flows we initiated.

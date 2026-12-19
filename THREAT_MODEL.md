@@ -2,17 +2,21 @@
 
 | Field | Value |
 |---|---|
-| Version | 0.1 (initial, pre-release) |
-| Date | 2026-12-16 |
+| Version | 0.2 (audit-300 update; register R-01…R-24) |
+| Date | 2026-12-18 |
 | Owner | Agent 24 — Security Auditor |
-| Baseline | `docs/BASELINE.md` (Tails 7.19, released 2026-12-08) |
-| Status | **Experimental. Not production-ready. Not independently audited.** |
+| Baseline | `docs/BASELINE.md` (Tails 7.19.1; Marock 0.3.0-experimental) |
+| Status | **Experimental. Not stable, not production-ready, not independently audited. No valuation is claimed as proven.** |
 
 > Privacy is architecture. Security is verification. Every claim in this
 > document is labelled by evidence level: **[upstream]** inherited from Tails
 > and only valid if unmodified, **[design]** specified but not yet proven by
 > test, **[verified]** proven by a named test, **[limitation]** explicitly
-> not protected. At version 0.1, **no Marock-specific claim is [verified]**.
+> not protected. Since 0.1 some Marock claims have local/QEMU test evidence
+> (dm-verity Secure enforcement, init-bottom fail-closed, whole-partition
+> wipe regression); **none has complete physical-Lenovo evidence yet**, and
+> the presence-confirmation gate G-04 was reopened by audit 300 (R-21).
+> Code presence is never, by itself, a [verified] claim.
 
 ## 1. Scope and method
 
@@ -35,18 +39,27 @@ user connects to. Those are real risks; Marock does not solve them.
 ## 2. System summary (per baseline)
 
 ```text
-Marock ISO (ISO9660, NOT encrypted, SHA-256 + signed release metadata)
+Marock ISO (ISO9660, NOT encrypted; SHA-256 sums currently UNSIGNED —
+  no Marock release key exists yet, signed metadata is target design)
   └─ Normal Mode ........ upstream Tails behaviour [upstream, if unmodified]
 
-Installed Marock USB
-  ├─ ESP (FAT32, plaintext): shim / GRUB / UKI      ← unauthenticated
+Installed Marock USB (single stick: ESP + MAROCKLIVE + BOOT + SYSTEM)
+  ├─ ESP (FAT32, plaintext): shim / GRUB            ← unauthenticated
   │                                                    unless Secure Boot
-  │                                                    + enrolled MOK key
-  ├─ LUKS2 system partition (user passphrase, Argon2id)
-  │    └─ squashfs (read-only) + dm-verity tree + signed manifest
-  │         verified in initramfs against pinned public key [design]
+  │                                                    + MOK-signed chain
+  │                                                    (protected=false today)
+  ├─ MAROCKLIVE (FAT32 installer medium, serial 4D41-524C): must stay
+  │    blocked as live-boot fallback in Secure (R-22)
+  ├─ LUKS2 BOOT (single boot password, GRUB PBKDF2 + Argon2id slot):
+  │    kernel/initrd + random SYSTEM keyfile + per-install Ed25519
+  │    manifest key — authenticates SYSTEM only against writers
+  │    without the boot password; proves no official origin
+  ├─ LUKS2 SYSTEM (keyfile from BOOT, Argon2id)
+  │    └─ squashfs (read-only) + dm-verity tree + signed manifest,
+  │         verified fail-closed in initramfs [code+local tests;
+  │         physical Lenovo proof pending]
   │    └─ tmpfs overlay (volatile, discarded at shutdown) [design]
-  └─ Optional LUKS2 persistence partition (separate passphrase) [design]
+  └─ Optional LUKS2 PERSIST (separate passphrase, off by default)
 
 Network: Tails Tor enforcement preserved untouched [upstream];
 Anti-Chupón adds default-deny nftables rules, byte accounting and
@@ -180,12 +193,35 @@ Two facts drive most of this model:
 - **V22 Social engineering (T9/T11):** fake Marock downloads, fake
   "Anti-Chupón free data" claims. Marock never circumvents carrier
   billing; any build claiming to is not Marock.
+- **V23 Session-bus eavesdropping of presence codes (T8):** any uid-1000
+  process can `BecomeMonitor`/eavesdrop the session bus under the default
+  `session.conf` policy; no rootfs bus policy restricts it. A presence
+  secret sent via `org.freedesktop.Notifications.Notify` is therefore
+  readable by the very process class it must exclude, and pid/params
+  binding does not help when the requester is the attacker. Secrets must
+  never travel on the session bus; notifications may only be code-free
+  notices (R-21 / G-04, reopened).
+- **V24 Installer-medium fallback misidentification (T5):** blocking the
+  live-boot fallback depends on matching MAROCKLIVE's blkid UUID, which
+  for FAT32 is the short serial form (`4D41-524C`), not a long UUID.
+  Validating the wrong format either kills Secure in the real layout
+  (availability, and pressure to bypass) or, if "fixed" by skipping the
+  block, lets live-boot fall back to the unverified installer medium
+  (integrity). Tests must use the real FAT serial form (R-22 / G-31).
+- **V25 Plaintext remanence inside encrypted partitions (T4/T6):**
+  `luksFormat` does not encrypt unwritten sectors. On a reused stick,
+  prior plaintext in the interior of BOOT/SYSTEM/PERSIST (beyond wiped
+  edges and copied payload; PERSIST worst, never formatted inside by
+  the wizard) stays raw-readable without any passphrase. Whole-partition
+  logical overwrite before `luksFormat` mitigates; flash wear-levelling
+  still prevents a physical-erasure guarantee, and unassigned space is
+  out of scope unless explicitly wiped (R-23 / G-32).
 
 ## 7. What Marock protects — and what it does not
 
 ### 7.1 Versus upstream Tails
 
-| Property | Tails 7.19 [upstream] | Marock Normal Mode | Marock Secure Mode |
+| Property | Tails 7.19.1 [upstream] | Marock Normal Mode | Marock Secure Mode |
 |---|---|---|---|
 | Tor-enforced networking, leak protection | Yes | Same, if unmodified | Same + Anti-Chupón accounting/default-deny [design] |
 | Amnesic session (RAM-only, no traces on host) | Yes | Same, if unmodified | Same [design] |
@@ -199,7 +235,7 @@ Two facts drive most of this model:
 | Traffic accounting / unexpected-traffic alerts | Basic | No | Yes [design], with metadata caveat (V15) |
 
 **Honest summary:** Secure Mode trades a large, audited anonymity set and
-a tested update path for at-rest encryption and verified-root properties
+a tested update path for at-rest encryption and (code-enforced, hardware-unproven) verified-root properties
 Tails does not offer. That trade is only worth it if V1 (boot-code
 authentication), V14 (distinguishability) and V18 (updates) are solved
 and tested. Until then Marock is an experiment, not a Tails replacement.
@@ -209,7 +245,8 @@ and tested. Until then Marock is an experiment, not a Tails replacement.
 - Compromised firmware, AMD PSP/management firmware, malicious hardware,
   hardware keyloggers/implants (T10).
 - Coercion of the user, including compelled passphrase disclosure (T7).
-  No duress/decoy volume is designed; do not imply one exists.
+  The duress PIN (minimum 6) is app-level only — not a LUKS decoy slot
+  and not plausible deniability; do not imply otherwise.
 - Global passive traffic correlation against Tor (T2/V13).
 - A passphrase that is weak, reused, observed, or stored with the device.
 - Data the user copies out of persistence, uploads, or reveals in-session.
@@ -236,8 +273,23 @@ and tested. Until then Marock is an experiment, not a Tails replacement.
    Test: leak suite (Agents 16/17/18).
 5. **Seizure minutes after shutdown (T6):** cold-boot/DMA attempt →
    residual RAM risk documented, not denied (Agent 13).
-6. **Fake download (T9):** user verifies SHA-256 + signed metadata →
-   mismatch must be obvious and blocking in instructions (Agents 28/29).
+6. **Fake download (T9):** today only unsigned SHA-256 sums exist, so a
+   replaced download can carry replaced hashes — Marock currently loses
+   this case until the offline release-key ceremony (G-03) is done;
+   then mismatch must be obvious and blocking (Agents 28/29).
+7. **Monitor on the session bus (T8):** uid-1000 process calls
+   `BecomeMonitor`, requests `camera_set`/`firewall_set normal`, and
+   tries to harvest the presence code → success = nothing capturable on
+   the bus; confirmation only via verified GUI/tty or fail-closed.
+   Test: real session bus + GNOME/Lenovo evidence (R-21).
+8. **Real-layout Secure boot (T5):** ESP+MAROCKLIVE(FAT `4D41-524C`)+
+   BOOT+SYSTEM on one stick → Secure must boot verified *and* the
+   installer-medium fallback must stay blocked. Test: corrected blkid
+   stub, QEMU, physical Lenovo (R-22).
+9. **Reused stick provisioning (T4/T6):** seed a plaintext pattern in
+   the interior/free space of future BOOT/SYSTEM/PERSIST, provision,
+   raw-scan → pattern must not appear outside LUKS headers; unassigned
+   space and wear-levelling limits stated, not promised away (R-23).
 
 ## 9. Security requirements traceability
 
@@ -254,6 +306,10 @@ and tested. Until then Marock is an experiment, not a Tails replacement.
 | SR-9 | Working update path with anti-rollback | 01, 29 | Upgrade test from previous release |
 | SR-10 | Key rotation/revocation + recovery procedures tested | 08, 10, 28 | Tabletop + restore drill |
 | SR-11 | Independent audit sign-off (Agent 30) | 30 | `audits/final-audit.md` approving release |
+| SR-12 | Presence secret never on session bus; de-protecting actions need verified GUI/tty or fail closed (R-21) | agentd | Real-bus `BecomeMonitor` test as uid 1000 + GNOME/Lenovo evidence |
+| SR-13 | Secure boots in real layout and installer fallback stays blocked with FAT serial `4D41-524C` (R-22) | installer | Corrected stub (done) + QEMU + physical Lenovo Secure boot |
+| SR-14 | No prior plaintext raw-readable inside BOOT/SYSTEM/PERSIST after provisioning a reused stick (R-23) | wizard | Seeded-pattern QEMU provisioning test + Kingston timing; wear-levelling limit stated |
+| SR-15 | Interrupted-install recovery refuses unsafe disks and only deletes on exact `BORRAR` (G-33) | wizard | PATH-stub tests (done) + QEMU `wizard-interrupted` + recovery/persistence branches + Lenovo |
 
 ## 10. Open vulnerability & risk register (initial, 2026-12-16)
 
@@ -264,7 +320,7 @@ surprise to be discovered later — they are the starting backlog.
 | ID | Finding | Sev | Status | Owner |
 |---|---|---|---|---|
 | R-01 | ESP/GRUB/initramfs unauthenticated without enrolled MOK; remaster breaks upstream Secure Boot signatures → evil-maid passphrase capture (V1) | Critical | Open — accepted only if documented in UI/docs (SR-3) | 05, 06, 09 |
-| R-02 | No Marock-specific property is test-verified yet; all Secure Mode claims are [design] | Critical | Open | 25, 27, 30 |
+| R-02 | Marock properties have code+local/QEMU evidence only; no complete physical-Lenovo Secure/GUI evidence, so no claim is hardware-[verified] | Critical | Open | 25, 27, 30 |
 | R-03 | Full from-source build impossible in this VM (no `/dev/kvm`); prototype is an ISO remaster, reproducibility unproven (V20) | High | Open | 03, 04 |
 | R-04 | Signing/manifest key management, rotation, revocation, anti-rollback undefined (V4, V19) | High | Open | 08, 29 |
 | R-05 | Update path for remastered/LUKS2 layout undesigned → stale vulnerable installs (V18) | High | Open | 01, 29 |
@@ -281,8 +337,12 @@ surprise to be discovered later — they are the starting backlog.
 | R-16 | Anti-Chupón default-deny could break Tor/updates or cause alert fatigue → users disable it | Medium | Open | 16, 18 |
 | R-17 | Recovery/header-backup procedures could become an encryption bypass if stored with device (V21) | Medium | Open | 10, 28 |
 | R-18 | Fork patch lag vs Tails/Debian/Tor security advisories; no monitoring process yet (T12) | High | Open | 02, 24 |
-| R-19 | Flash wear-levelling remanence during provisioning (V6) | Low | Accepted limitation, procedural mitigation | 10 |
+| R-19 | Flash wear-levelling remanence: logical overwrite cannot guarantee physical erasure of a reused stick; unassigned space not wiped by default (V6, see R-23) | Medium | Accepted limitation only if stated before CREATE; never promise physical erasure | 10 |
 | R-20 | Clock manipulation via LAN/NTP affecting Tor/certificates (V16) | Low | Open | 15, 17 |
+| R-21 | Presence code capturable via session-bus `BecomeMonitor`/eavesdrop by any uid-1000 process → de-protection/de-anonymisation with no human present (V23, G-04 reopened). Code now: verified GUI → tty, notification code-free, fail-closed if undeliverable | Critical | Open — needs real-bus monitor test, tests purged of the old insecure channel expectation, GNOME/Lenovo evidence | agentd |
+| R-22 | Secure died in the real provisioned layout: FAT32 MAROCKLIVE short UUID (`4D41-524C`) rejected by long-UUID validation; test stub masked it with an impossible long UUID (V24, G-31). Code accepts FAT form verbatim, blocks all MAROCKLIVE | Critical | Open — code-fixed, stub corrected (installer suite 38 OK/1 skipped); needs QEMU + physical Secure boot | installer |
+| R-23 | Prior plaintext survived raw-readable inside BOOT/SYSTEM/PERSIST on reused sticks (edge-only wipe; PERSIST unformatted inside) despite an overwrite claim (V25, G-32). Code overwrites whole partitions pre-`luksFormat` with readback; summary states time cost + wear-levelling limit | High | Open — local seeded-pattern regression passes; needs QEMU provisioning pattern test, Kingston timing, explicit unassigned-space decision | wizard |
+| R-24 | Interrupted-install recovery (`BORRAR`) and disk validation were text-assert-only; recovery/persistence wizard branches unexercised (G-33). PATH-stub behavioural tests now cover deletion order and refusal cases | High | Open — needs QEMU `wizard-interrupted`, real-answer recovery/persistence branches, physical Lenovo | wizard |
 
 Release is blocked while any Critical/High item lacks either a tested
 mitigation or an explicit, user-visible accepted-limitation statement

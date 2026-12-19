@@ -57,12 +57,19 @@ class TestFirewallStructure(unittest.TestCase):
 
     def test_categories_before_established_and_tor(self):
         out = self.fw[self.fw.index("chain output"):]
-        self.assertLess(out.index("fw_dns"),
-                        out.index("ct state established"))
+        # Category checks precede the Tor-marked established accept
+        # (switching to secure cuts pre-existing direct flows). The
+        # one established accept before the categories is the
+        # pinned Tor Browser veth SOCKS reply rule, which must sit
+        # before the LAN category or secure would drop the replies.
+        tor_est = "ct state established,related ct mark 0x4d52"
+        self.assertLess(out.index("fw_dns"), out.index(tor_est))
         self.assertLess(out.index("fw_lan"),
                         out.index("meta skuid $TOR_UID"))
-        self.assertLess(out.index("ct state established"),
+        self.assertLess(out.index(tor_est),
                         out.index("meta skuid $TOR_UID"))
+        self.assertLess(out.index('oifname "veth*"'),
+                        out.index("fw_lan"))
 
     def test_lan_set_covers_multicast_broadcast(self):
         for text in (self.fw, self.ac):

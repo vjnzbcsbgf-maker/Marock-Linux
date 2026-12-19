@@ -27,7 +27,8 @@ extraídas del squashfs). Su política de serie es razonable —
 Y el ejemplo anterior de Marock (`rules.conf.marock-example`) era peor que
 el stock: permitía HID (clase `03`) y almacenamiento (`08`) por clase. Un
 teclado malicioso **es** clase 03 y un USB de exfiltración **es** clase 08.
-Ese ejemplo quedó retirado con aviso de no reutilizarlo.
+Ese ejemplo quedó sustituido por un stub `SUPERSEDED — do not
+install` en el mismo archivo, con aviso de no reutilizarlo.
 
 ## Política activa
 
@@ -37,7 +38,7 @@ solo tres cosas, marcadas `MAROCK DELTA` en el archivo:
 | Clave | Upstream Tails | Marock | Por qué |
 |---|---|---|---|
 | `InsertedDevicePolicy` | `apply-policy` | **`block`** | Insertado tras el arranque = bloqueado antes de mirar reglas; GNOME ya no auto-permite en sesión desbloqueada |
-| `IPCAllowedGroups` | `root plugdev` | **`root`** | La sesión de escritorio no puede permitir dispositivos ni voltear la política; aprobaciones solo vía root/agentd de Marock |
+| `IPCAllowedGroups` (+ `IPCAllowedUsers`) | `root plugdev` | **`root`** (ambas) | La sesión de escritorio no puede permitir dispositivos ni voltear la política; aprobaciones solo vía root/agentd de Marock |
 | `HidePII` | `false` | **`true`** | Los números de serie USB no quedan en el log de auditoría |
 
 Sin cambios, a propósito: `PresentDevicePolicy=allow` (lo presente al
@@ -71,7 +72,26 @@ permanentes añadidas después con `allow-device -p`).
   sudo usbguard allow-device <id>   # sesión; muere al apagar
   ```
 
-  El interruptor de cámara de Marock ya hace esto vía agentd (root).
+  **Condición que el manual no puede omitir:** `sudo` solo existe si el
+  usuario fijó contraseña de administración en el Greeter de Tails; sin
+  ella no hay shell root en sesión y, hoy, tampoco botón GUI de
+  aprobación general (solo la cámara tiene vía agentd). Es decir, el
+  default seguro puede dejar un pendrive/dongle en caliente inutilizable
+  hasta reiniciar con él enchufado o fijar contraseña de administración
+  en el siguiente arranque. Eso es fail-closed, pero es un coste UX
+  real: no venderlo como «aprobación en un clic» hasta que exista la
+  vía GUI/agentd con confirmación de presencia cerrada (G-04).
+  `HidePII=true` oculta series en el log de auditoría, **no** en la
+  salida de `list-devices`: no pegar esa salida cruda en un ticket de
+  soporte (serie + VID:PID + nombre = huella del hardware); redactar
+  `serial "..."` antes de compartirla.
+
+  El interruptor de cámara de Marock ya hace esto vía agentd (root,
+  `privacy.py` llama `usbguard allow/block-device`). Matiz honesto:
+  encender la cámara es acción de desprotección y su confirmación de
+  presencia sigue **reabierta** (grietas G-04, auditoría 300: el
+  código ya no viaja por el bus de sesión, pero faltan test con bus
+  real y evidencia GNOME/Lenovo); no dar esa vía por cerrada.
   Pendiente de GUI: botón «permitir este USB» en Control Center sobre la
   misma vía; mientras tanto, shell de administración.
 - **Dongles WiFi/módem con mode-switch:** pueden enumerar dos veces
@@ -105,6 +125,31 @@ permanentes añadidas después con `allow-device -p`).
   nuevo y lo ya autorizado sigue trabajando (no brickea la sesión).
   Comprobarlo en hardware, no asumirlo.
 
+## Claim permitido, valor premium y checklist legal
+
+| Afirmación | Estado |
+|---|---|
+| «Insertado tras el arranque, bloqueado por defecto; IPC solo root; sin allows por clase» | ✅ En código/config del overlay, simulado (ver Tests); pendiente evidencia Lenovo |
+| «A prueba de BadUSB» / «protege también lo enchufado antes de encender» | ❌ Falso por diseño (`PresentDevicePolicy=allow`, G-13) |
+| «Aprobación en un clic desde la GUI» | ❌ No existe aún para dispositivos generales; y la vía cámara depende de G-04 |
+| «Verificado en hardware / stable / auditado externamente» | ❌ Sin checklist físico completo ni auditoría externa |
+
+El valor cobrable aquí no es USBGuard (software libre upstream, GPL:
+vender Marock no exige ni permite cerrar ese código) sino la
+integración probada: política más estricta que el default GNOME/Tails
+sin romper arranque/teclado/WiFi, USB provisionada y probada en el
+hardware objetivo, soporte que sepa diagnosticar un bloqueo sin pedir
+series de dispositivos, y actualizaciones firmadas cuando exista clave
+de release (G-03, hoy no). Sin cifras de valor no probadas: el precio
+se justifica por hardware + tiempo de provisioning/prueba + soporte +
+auditoría cuando se contrate, no por la política en sí.
+
+Checklist legal/comercial antes de cobrar por esta capa: oferta de
+fuentes GPL correspondiente a la imagen vendida, licencias de firmware
+no-libre revisadas por blob (G-29), ninguna sugerencia de afiliación
+con Tails/USBGuard, y la limitación «presente al arrancar = confiado»
+visible **antes** de la compra, no solo en este documento.
+
 ## Tests
 
 Simulación de política ejecutada sobre los archivos reales del overlay
@@ -120,6 +165,15 @@ clase suelta `block`; invariantes: sin allow por clase
 El binario `usbguard` no está en la VM de trabajo, así que la sintaxis
 no se validó con el parser real: primera corrida en CI/Lenovo debe
 incluir `usbguard list-rules` y `systemctl status usbguard` sin errores.
+La simulación de arriba fue manual (2026-12-17) y no quedó como test
+automatizado en `tests/`; convertirla en test de regresión sigue
+pendiente antes de reclamar la política como cubierta por la suite.
+Ojo al interpretar `tests/hardware/check-hardware-security.sh` en la
+Lenovo: ejecuta `usbguard list-devices` como el usuario que lo lance,
+así que con IPC root-only reportará «daemon not reachable» aunque el
+daemon esté sano si no se corre como root; ese WARN/FAIL es del
+arnés, no evidencia contra la política. Corregir el script (fuera de
+este slice) o correrlo con `sudo` y anotarlo en la evidencia.
 
 ## Checklist físico Lenovo (antes de reclamarlo)
 

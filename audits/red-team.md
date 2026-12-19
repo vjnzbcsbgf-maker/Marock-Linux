@@ -97,3 +97,16 @@ proves the *specification*, not yet the boot path.
   Agent 07/08/11 integration, to re-test on the first real image.
 - Firmware compromise, malicious hardware, DMA and cold-boot attacks are
   out of scope for these tests (see THREAT_MODEL.md, Agent 24).
+
+## Addendum auditoría 300 (2026-12-18): RT-19…RT-21
+
+Casos nuevos derivados de G-04/G-31/G-32 (`docs/product/grietas.md`,
+trazabilidad en `audits/audit-300-addendum.md`). Ninguno está cerrado
+por existir en esta tabla: se cierra ejecutándolo con la evidencia
+indicada. Hasta entonces son blockers de Gate P, no warnings.
+
+| ID | Caso | Dónde | Estado |
+|---|---|---|---|
+| RT-19 | Layout real ESP+MAROCKLIVE(FAT32, UUID corto `4D41-524C`)+BOOT+SYSTEM: Secure bloquea el fallback del instalador y arranca; UUID FAT malformado o MAROCKLIVE extra sin bloquear ⇒ fail-closed (poweroff, sin Normal disfrazado) | QEMU layout provisionado + Lenovo | código acepta `is_fat_uuid`; stub del test aún devuelve UUID largo ⇒ camino real sin cubrir; falta QEMU+Lenovo |
+| RT-20 | Proceso uid 1000 hace `BecomeMonitor` en el bus de sesión, pide una acción protegida (p. ej. `camera_set`, `firewall_set normal`) y trata de capturar y devolver el código de presencia en <90 s desde su propio pid: debe capturar, como mucho, el aviso sin código, y la acción no debe ejecutarse sin GUI verificada/tty | bus de sesión real (dbus-daemon) + GNOME real en Lenovo | código ya no envía el secreto por el bus (GUI→tty, aviso sin código); `test_channel_order_and_gui_gate` aún espera el canal viejo y falla; falta test con bus real |
+| RT-21 | Patrón en claro sembrado en el interior (no en los primeros/últimos 16 MiB) de BOOT, SYSTEM y PERSIST de una USB reutilizada: tras provisionar, el patrón no aparece en lectura cruda fuera de la cabecera LUKS; el espacio sin asignar se reporta aparte, nunca como borrado | QEMU + Kingston/Lenovo (tiempo de wipe medido) | regresión local 64 MiB pasa; falta QEMU con las tres particiones y medición en hardware; wear-leveling = límite documentado, no garantía física |

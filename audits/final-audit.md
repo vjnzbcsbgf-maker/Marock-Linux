@@ -254,3 +254,22 @@ with evidence links; build the I1 claim table from README/docs/release
 notes; confirm FA-01…FA-10 disposition; and issue GO (Gate E or P, named
 explicitly) or NO-GO with blocking IDs. Until then: **NO-GO for any release
 claim; prototype work may proceed.**
+
+## 7. Addendum auditoría 300 (2026-12-18)
+
+Se añade sin editar ni retirar ningún hallazgo anterior. Detalle y
+trazabilidad en `audits/audit-300-addendum.md`; casos en
+`audits/red-team.md` RT-19…RT-21; registro en
+`docs/product/grietas.md` G-04/G-31/G-32.
+
+| ID | Sev | Criterion | Evidence required |
+|---|---|---|---|
+| A300-1 (G-31) | B | Secure arranca en el layout real provisionado con MAROCKLIVE FAT32 (UUID corto `XXXX-XXXX`) y bloquea toda MAROCKLIVE presente; UUID malformado ⇒ fail-closed | Test con stub `4D41-524C` (éxito exigido + negativo), QEMU layout real, arranque Secure físico en Lenovo. Un stub con UUID largo no es evidencia: enmascaró el bug original |
+| A300-2 (G-04) | B | El código de presencia nunca viaja por el bus de sesión; un monitor `BecomeMonitor` uid 1000 no puede capturarlo ni auto-confirmar una acción protegida | Test con bus de sesión real intentando la captura, suite actualizada al orden GUI verificada→tty (aviso sin código), evidencia en GNOME real; sin canal disponible ⇒ fail-closed |
+| A300-3 (G-32) | B for any sanitization claim | Ningún plaintext previo sobrevive en crudo dentro de BOOT/SYSTEM/PERSIST tras provisionar; el texto previo a CREATE no promete más que la sobrescritura lógica (wear-leveling declarado) | Patrón sembrado en el interior de las tres particiones, ausente en crudo tras provisionar (QEMU), tiempo de wipe medido en la Kingston; espacio sin asignar tratado como decisión explícita, no como borrado |
+
+Mientras A300-1 o A300-2 no pasen con esa evidencia, Gate P sigue
+**NO-GO** aunque el código en árbol ya contenga la corrección: código
+sin test que lo fije y sin prueba en hardware no cierra un BLOCKER.
+Esto no autoriza «stable», «10/10», valor probado alguno ni
+«auditado externo»; Marock sigue 0.3.0-experimental.

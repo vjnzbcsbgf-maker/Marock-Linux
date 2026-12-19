@@ -224,8 +224,10 @@ class RateLimitRaceTests(DaemonTestCase):
 
     def test_mutation_flood_limited_readonly_unaffected(self):
         agentd.MUTATION_LIMITER = agentd.RateLimiter(3, 60.0)
-        agentd.ACTIONS["camera_set"] = lambda p: {"enabled": True}
-        oks = [self.call("camera_set", {"enabled": True})["ok"]
+        # Protecting direction (camera off): enabling it would need
+        # interactive confirmation before the mutation limiter.
+        agentd.ACTIONS["camera_set"] = lambda p: {"enabled": False}
+        oks = [self.call("camera_set", {"enabled": False})["ok"]
                for _ in range(6)]
         self.assertEqual(oks, [True, True, True, False, False, False])
         self.assertTrue(self.call("status")["ok"])
@@ -367,7 +369,9 @@ class ArtifactVerifyTests(DaemonTestCase):
         resp = self.call("update_verify_artifact",
                          {"path": path, "sha256": "0" * 64})
         self.assertFalse(resp["ok"])
-        self.assertIn(good, resp["error"])
+        # The computed hash is never returned: that was a root
+        # hash oracle for offline cracking.
+        self.assertNotIn(good, resp["error"])
 
     def test_symlink_escape_and_fifo_refused(self):
         outside = os.path.join(_TMP, "outside-secret")
@@ -377,6 +381,14 @@ class ArtifactVerifyTests(DaemonTestCase):
         os.symlink(outside, link)
         resp = self.call("update_verify_artifact",
                          {"path": link, "sha256": "a" * 64})
+        self.assertFalse(resp["ok"])
+        # Intermediate symlink component must not be followed either.
+        dir_link = os.path.join(self.dir, "dirlink")
+        os.symlink(_TMP, dir_link)
+        resp = self.call(
+            "update_verify_artifact",
+            {"path": os.path.join(dir_link, "outside-secret"),
+             "sha256": "a" * 64})
         self.assertFalse(resp["ok"])
         fifo = os.path.join(self.dir, "fifo.img")
         os.mkfifo(fifo)
@@ -423,16 +435,17 @@ class SocketAndSubprocessTests(DaemonTestCase):
                 b'{"action": "status", "params": {"x": NaN}}\n'
                 b'{"action": "status", "params": {}}\n')
             data = b""
-            while data.count(b"\n") < 3:
+            while True:
                 chunk = client.recv(65536)
                 if not chunk:
                     break
                 data += chunk
             lines = [json.loads(x) for x in data.splitlines()]
-            self.assertEqual(len(lines), 3)
+            # One request per connection: SO_PEERCRED must identify
+            # the process making THIS request, so pipelined lines
+            # after the first are never dispatched.
+            self.assertEqual(len(lines), 1)
             self.assertFalse(lines[0]["ok"])   # duplicate key
-            self.assertFalse(lines[1]["ok"])   # NaN
-            self.assertTrue(lines[2]["ok"])    # legit status
         finally:
             client.close()
 

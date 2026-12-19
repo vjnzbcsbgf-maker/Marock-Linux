@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Marock Linux contributors
 """Marock Control Center — GUI de privacidad y cifrado de Marock Linux.
@@ -35,42 +35,33 @@ except Exception:  # nunca romper la GUI por i18n
     def _(text):
         return text
 PAGES = ["dashboard", "firewall", "appnet", "privacy",
-         "encryption", "persistence", "duress", "updates"]
+         "encryption", "persistence", "duress", "backup", "updates"]
 
 
 # ---------------------------------------------------------------- daemon
-class AgentError(Exception):
-    pass
+# Cliente del daemon compartido (marock.confirm): una sola
+# implementación del protocolo y del reto de presencia. Si el
+# daemon exige confirmación, agent_call pide el código a la persona
+# (prompt registrado al crear la ventana) y reintenta una vez desde
+# este mismo proceso; sin código tecleado no se ejecuta la acción.
+for _p in ("/usr/local/lib",
+           os.path.join(os.getcwd(), "apps", "rootfs", "usr",
+                        "local", "lib"),
+           os.path.join(os.path.dirname(os.path.abspath(
+                        globals().get("__file__",
+                                      "/usr/local/bin/marock"))),
+                        "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "marock")) and _p not in sys.path:
+        sys.path.insert(0, os.path.normpath(_p))
+from marock import confirm as _confirm  # noqa: E402
+
+AgentError = _confirm.AgentError
 
 
 def agent_call(action, params=None, timeout=30):
     """Send one JSON-line request to marock-agentd; return data dict."""
-    req = json.dumps({"action": action, "params": params or {}}) + "\n"
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect(SOCKET_PATH)
-            sock.sendall(req.encode("utf-8"))
-            buf = b""
-            while not buf.endswith(b"\n"):
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                buf += chunk
-    except (OSError, socket.timeout) as exc:
-        raise AgentError(
-            "No se pudo contactar al agente de Marock (%s): %s. "
-            "¿Está corriendo marock-agentd?" % (SOCKET_PATH, exc))
-    try:
-        resp = json.loads(buf.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise AgentError("Respuesta inválida del agente: %s" % exc)
-    if not isinstance(resp, dict):
-        raise AgentError("Respuesta inválida del agente: no es un objeto")
-    if not resp.get("ok"):
-        raise AgentError(resp.get("error") or "Error desconocido del agente")
-    data = resp.get("data")
-    return data if isinstance(data, dict) else {}
+    return _confirm.agent_call(action, params, timeout=timeout,
+                               socket_path=SOCKET_PATH)
 
 
 def boot_mode():
@@ -135,6 +126,45 @@ def encryption_lines(st):
     return lines
 
 
+def boot_slots_lines(st):
+    """Inventario de slots LUKS de BOOT (solo metadatos, sin secretos).
+
+    No desbloquea nada: el daemon lee la cabecera LUKS2 en claro.
+    La metadata no dice qué slot es el de recuperación.
+    """
+    st = st if isinstance(st, dict) else {}
+    if not st.get("ok"):
+        errors = st.get("errors") or []
+        return [_("Slots de BOOT: sin datos (%s)")
+                % ("; ".join(str(e) for e in errors)
+                   or _("no se encontró BOOT"))]
+    lines = [_("Slots de BOOT: %s usados, %s libres · PBKDF2 (GRUB): "
+               "%s · Argon2id: %s") % (
+                   st.get("slots_used"), st.get("slots_free"),
+                   _("sí") if st.get("has_pbkdf2_slot") else _("NO"),
+                   _("sí") if st.get("has_argon2id_slot") else _("no"))]
+    for slot in st.get("slots") or []:
+        if not isinstance(slot, dict):
+            continue
+        if slot.get("kdf") == "pbkdf2":
+            detail = "PBKDF2-%s, %s iteraciones" % (
+                slot.get("hash") or "?", slot.get("iterations"))
+        elif slot.get("kdf") in ("argon2id", "argon2i"):
+            detail = "%s, %s KiB, t=%s, p=%s" % (
+                slot.get("kdf"), slot.get("memory_kib"),
+                slot.get("time"), slot.get("cpus"))
+        else:
+            detail = _("KDF desconocido")
+        lines.append("  slot %s: %s%s" % (
+            slot.get("slot"), detail,
+            "" if slot.get("kdf_ok") else _("  ⚠ bajo el mínimo")))
+    for warning in st.get("warnings") or []:
+        lines.append("⚠ %s" % warning)
+    lines.append(_("Solo metadatos: no se desbloqueó nada y no se "
+                   "sabe qué slot es el de recuperación."))
+    return lines
+
+
 def passphrase_error(new, confirm=None, min_len=14):
     """Validación local en español; el daemon revalida siempre."""
     if len(new or "") < min_len:
@@ -146,8 +176,9 @@ def passphrase_error(new, confirm=None, min_len=14):
 
 
 def pin_error(pin):
-    if not (pin or "").isdigit() or not 4 <= len(pin) <= 12:
-        return _("El PIN debe tener entre 4 y 12 dígitos.")
+    if not (pin or "").isascii() or not (pin or "").isdigit() \
+            or not 6 <= len(pin) <= 12:
+        return _("El PIN debe tener entre 6 y 12 dígitos.")
     return None
 
 
@@ -435,6 +466,8 @@ def run_gui(start_page):
     class App(Gtk.Window):
         def __init__(self):
             super().__init__(title="ML · Marock Control Center")
+            _confirm.set_confirmation_prompt(
+                _confirm.gtk_confirmation_prompt(self))
             self.set_default_size(920, 640)
             self.set_position(Gtk.WindowPosition.CENTER)
             self.set_icon_name("security-high")
@@ -470,7 +503,7 @@ def run_gui(start_page):
             status_bar.pack_start(self.status_label, True, True, 0)
             root.pack_start(status_bar, False, False, 0)
 
-            # Mnemónicos de pestaña únicos: P, F, e, C, i, s, D, A.
+            # Mnemónicos de pestaña únicos: P, F, e, C, i, s, D, B, A.
             self.builders = {
                 "dashboard": (_("_Panel"), self.page_dashboard),
                 "firewall": (_("_Firewall y Anti-Chupón"),
@@ -480,6 +513,7 @@ def run_gui(start_page):
                 "encryption": (_("C_ifrado"), self.page_encryption),
                 "persistence": (_("Persi_stencia"), self.page_persistence),
                 "duress": (_("_Duress PIN"), self.page_duress),
+                "backup": (_("_Backup cifrado"), self.page_backup),
                 "updates": (_("_Actualizaciones"), self.page_updates),
             }
             self.boxes = {}
@@ -507,17 +541,18 @@ def run_gui(start_page):
             GLib.idle_add(self.maybe_show_welcome)
 
         def on_key_press(self, _widget, event):
-            """Ctrl+1..8 cambia de página; F5 refresca la actual."""
+            """Ctrl+1..9 cambia de página; F5 refresca la actual."""
             if event.keyval == Gdk.KEY_F5:
                 refreshers = (self.refresh_dashboard, self.refresh_fw,
                               self.refresh_appnet, self.refresh_privacy,
                               self.refresh_enc, self.refresh_per,
-                              self.refresh_duress, self.refresh_updates)
+                              self.refresh_duress, self.refresh_backup,
+                              self.refresh_updates)
                 refreshers[self.notebook.get_current_page()]()
                 return True
             if event.state & Gdk.ModifierType.CONTROL_MASK:
                 digit = Gdk.keyval_to_unicode(event.keyval)
-                if 49 <= digit <= 48 + len(PAGES):  # '1'..'8'
+                if 49 <= digit <= 48 + len(PAGES):  # '1'..'9'
                     self.notebook.set_current_page(digit - 49)
                     return True
             return False
@@ -589,15 +624,26 @@ def run_gui(start_page):
             dlg.run()
             dlg.destroy()
 
-        def confirm_dialog(self, msg):
+        def confirm_dialog(self, msg, verb="Confirmar"):
+            # Default seguro: Cancelar con foco y respuesta por
+            # defecto; Enter/Espacio nunca confirman por accidente.
             dlg = Gtk.MessageDialog(
                 transient_for=self, modal=True,
                 message_type=Gtk.MessageType.WARNING,
-                buttons=Gtk.ButtonsType.YES_NO, text="Marock — Confirmar")
+                text="Marock — Confirmar")
             dlg.format_secondary_text(str(msg))
+            cancel = dlg.add_button("_Cancelar",
+                                    Gtk.ResponseType.CANCEL)
+            ok = dlg.add_button(verb, Gtk.ResponseType.OK)
+            try:
+                ok.get_style_context().add_class("destructive-action")
+            except Exception:
+                pass
+            dlg.set_default_response(Gtk.ResponseType.CANCEL)
+            cancel.grab_focus()
             response = dlg.run()
             dlg.destroy()
-            return response == Gtk.ResponseType.YES
+            return response == Gtk.ResponseType.OK
 
         # ---------- llamadas asíncronas al daemon ----------
         def call_async(self, action, params, on_done, widget=None,
@@ -1134,6 +1180,7 @@ def run_gui(start_page):
         def page_encryption(self, box):
             self.label(box, "Cifrado", "title")
             self.enc_status = self.label(box, "")
+            self.enc_slots = self.label(box, "", selectable=True)
             self.button(box, "_Actualizar estado",
                         lambda *_: self.refresh_enc())
             self.label(box, "Cambiar contraseña de arranque", "subtitle")
@@ -1165,7 +1212,16 @@ def run_gui(start_page):
                         "En Normal Mode no se tocan.")
                 self._refresh_end("encryption", self.refresh_enc)
 
+            def slots_done(st, error):
+                if error is not None:
+                    self.enc_slots.set_text(
+                        "Slots de BOOT: sin datos (%s)" % error)
+                else:
+                    self.enc_slots.set_text(
+                        "\n".join(boot_slots_lines(st or {})))
+
             self.call_async("encryption_status", None, done)
+            self.call_async("boot_slots", None, slots_done)
 
         def on_pw_change(self, btn):
             if not self.enc_old.get_text():
@@ -1257,7 +1313,7 @@ def run_gui(start_page):
                             "siempre, ni con la passphrase. Escribe BORRAR "
                             "para confirmar.", "danger")
             self.per_erase = self.entry(box, "Escribe BORRAR")
-            self.button(box, "_Borrar persistencia para siempre",
+            self.button(box, "Borrar persistencia para siempre",
                         self.on_per_erase)
             self.refresh_per()
 
@@ -1343,17 +1399,24 @@ def run_gui(start_page):
                 status_text="Cambiando passphrase…")
 
         def on_per_erase(self, btn):
-            if self.per_erase.get_text() != "BORRAR":
+            typed = self.per_erase.get_text()
+            # Limpiar siempre: un BORRAR armado no queda en el entry
+            # tras un fallo ni tras cancelar el código de presencia.
+            self.per_erase.set_text("")
+            if typed != "BORRAR":
                 self.error_dialog("Escribe BORRAR exactamente para confirmar.")
                 return
 
-            def ok(_data):
-                self.info_dialog("Persistencia borrada criptográficamente.")
-                self.per_erase.set_text("")
-                self.refresh_per()
+            def done(_data, error):
+                if error is not None:
+                    self.error_dialog(error)
+                else:
+                    self.info_dialog(
+                        "Persistencia borrada criptográficamente.")
+                    self.refresh_per()
 
-            self.call_or_dialog(
-                "persistence_erase", {"confirm": "BORRAR"}, ok, widget=btn,
+            self.call_async(
+                "persistence_erase", {"confirm": typed}, done, widget=btn,
                 status_text="Borrando persistencia…")
 
         # ---------- duress ----------
@@ -1470,6 +1533,200 @@ def run_gui(start_page):
             self.call_or_dialog(
                 "duress_trigger", {"pin": self.dur_trigger_pin.get_text()},
                 ok, widget=btn, status_text="Disparando Duress PIN…")
+
+
+        # ---------- backup cifrado ----------
+        def page_backup(self, box):
+            self.label(box, "Backup cifrado", "title")
+            self.label(box, "Copia cifrada de la persistencia en un "
+                            "segundo USB montado en /media/amnesia/<volumen>. "
+                            "Reflashear el USB de Marock destruye el acceso "
+                            "a BOOT/SYSTEM/persistencia: sin una copia "
+                            "verificada fuera del USB no hay recuperación. "
+                            "El daemon confina las rutas a ese volumen y "
+                            "restaurar/podar exigen escribir RESTAURAR/PODAR "
+                            "más el código de presencia.", "subtitle")
+            self.bak_status = self.label(box, "", selectable=True)
+            self.button(box, "_Actualizar estado",
+                        lambda *_: self.refresh_backup())
+            self.label(box, "Crear copia", "subtitle")
+            self.bak_dest = self.entry(
+                box, "Destino /media/amnesia/<volumen>")
+            self.bak_pass = self.entry(
+                box, "Passphrase de la copia (o deja vacía y usa age)",
+                secret=True)
+            self.bak_pass2 = self.entry(box, "Repite la passphrase",
+                                        secret=True)
+            self.bak_recipient = self.entry(
+                box, "Destinatario age (age1…, alternativo)")
+            self.button(box, "_Crear copia cifrada", self.on_backup_create)
+            self.label(box, "Verificar / listar / restaurar", "subtitle")
+            self.bak_path = self.entry(
+                box, "Archivo /media/amnesia/<volumen>/marock-backup-….tar.gpg")
+            self.bak_open_pass = self.entry(
+                box, "Passphrase de la copia (.tar.gpg)", secret=True)
+            self.bak_identity = self.entry(
+                box, "Identidad age /media/amnesia/<volumen>/marock-….txt")
+            self.button(box, "_Verificar copia", self.on_backup_verify)
+            self.button(box, "_Listar contenido", self.on_backup_list)
+            self.label(box, "⚠ Restaurar escribe sobre la persistencia "
+                            "cifrada actual. Escribe RESTAURAR para "
+                            "confirmar.", "danger")
+            self.bak_restore_confirm = self.entry(box, "Escribe RESTAURAR")
+            self.button(box, "Restaurar copia", self.on_backup_restore)
+            self.label(box, "Podar copias antiguas", "subtitle")
+            self.bak_keep = self.entry(box, "Conservar cuántas (1-100)")
+            self.bak_keep.set_text("3")
+            self.label(box, "⚠ Se borran las copias más antiguas del "
+                            "destino. Escribe PODAR para confirmar.",
+                       "danger")
+            self.bak_prune_confirm = self.entry(box, "Escribe PODAR")
+            self.button(box, "Podar copias", self.on_backup_prune)
+            self.bak_result = self.label(box, "", selectable=True)
+            self.refresh_backup()
+
+        def refresh_backup(self):
+            if not self._refresh_begin("backup"):
+                return
+
+            def done(st, error):
+                if error is not None:
+                    self.bak_status.set_text(error)
+                else:
+                    st = st or {}
+                    tools = st.get("tools") or {}
+                    self.bak_status.set_text(
+                        "Persistencia montada: %s · age: %s · gpg: %s · "
+                        "backend preferido: %s" % (
+                            "sí" if st.get("source_nonempty") else "no",
+                            "sí" if tools.get("age") else "no",
+                            "sí" if tools.get("gpg") else "no",
+                            st.get("preferred_backend") or "ninguno"))
+                self._refresh_end("backup", self.refresh_backup)
+
+            self.call_async("backup_status", None, done)
+
+        def _backup_done(self, ok_text, clear=()):
+            def done(data, error):
+                for ent in clear:
+                    ent.set_text("")
+                if error is not None:
+                    self.error_dialog(error)
+                else:
+                    self.bak_result.set_text(
+                        "%s\n%s" % (ok_text, data or ""))
+                    self.info_dialog(ok_text)
+            return done
+
+        def on_backup_create(self, btn):
+            dest = self.bak_dest.get_text().strip()
+            recipient = self.bak_recipient.get_text().strip()
+            passphrase = self.bak_pass.get_text()
+            if not dest:
+                self.error_dialog("Escribe el destino /media/amnesia/<volumen>.")
+                return
+            if bool(passphrase) == bool(recipient):
+                self.error_dialog(
+                    "Usa passphrase O destinatario age, no ambos ni ninguno.")
+                return
+            if passphrase:
+                err = passphrase_error(passphrase,
+                                       self.bak_pass2.get_text())
+                if err:
+                    self.error_dialog(err)
+                    return
+            params = {"dest_dir": dest}
+            if passphrase:
+                params["passphrase"] = passphrase
+            else:
+                params["recipient"] = recipient
+            self.call_async(
+                "backup_create", params,
+                self._backup_done("Copia cifrada creada.",
+                                  (self.bak_pass, self.bak_pass2)),
+                widget=btn, status_text="Creando copia cifrada…",
+                timeout=3600)
+
+        def _backup_open_params(self):
+            path = self.bak_path.get_text().strip()
+            identity = self.bak_identity.get_text().strip()
+            passphrase = self.bak_open_pass.get_text()
+            if not path:
+                self.error_dialog("Escribe la ruta de la copia.")
+                return None
+            if bool(passphrase) == bool(identity):
+                self.error_dialog(
+                    "Usa passphrase (.tar.gpg) O identidad age "
+                    "(.tar.age), no ambas ni ninguna.")
+                return None
+            params = {"path": path}
+            if passphrase:
+                params["passphrase"] = passphrase
+            else:
+                params["identity_path"] = identity
+            return params
+
+        def on_backup_verify(self, btn):
+            params = self._backup_open_params()
+            if params is None:
+                return
+            self.call_async(
+                "backup_verify", params,
+                self._backup_done("Copia verificada.",
+                                  (self.bak_open_pass,)),
+                widget=btn, status_text="Verificando copia…",
+                timeout=3600)
+
+        def on_backup_list(self, btn):
+            params = self._backup_open_params()
+            if params is None:
+                return
+            self.call_async(
+                "backup_list", params,
+                self._backup_done("Contenido de la copia.",
+                                  (self.bak_open_pass,)),
+                widget=btn, status_text="Listando copia…",
+                timeout=3600)
+
+        def on_backup_restore(self, btn):
+            typed = self.bak_restore_confirm.get_text()
+            self.bak_restore_confirm.set_text("")
+            if typed != "RESTAURAR":
+                self.error_dialog(
+                    "Escribe RESTAURAR exactamente para confirmar.")
+                return
+            params = self._backup_open_params()
+            if params is None:
+                return
+            params["confirm"] = typed
+            self.call_async(
+                "backup_restore", params,
+                self._backup_done("Copia restaurada.",
+                                  (self.bak_open_pass,)),
+                widget=btn, status_text="Restaurando copia…",
+                timeout=3600)
+
+        def on_backup_prune(self, btn):
+            typed = self.bak_prune_confirm.get_text()
+            self.bak_prune_confirm.set_text("")
+            if typed != "PODAR":
+                self.error_dialog("Escribe PODAR exactamente para confirmar.")
+                return
+            dest = self.bak_dest.get_text().strip()
+            try:
+                keep = int(self.bak_keep.get_text().strip())
+            except ValueError:
+                keep = 0
+            if not dest or not 1 <= keep <= 100:
+                self.error_dialog(
+                    "Destino /media/amnesia/<volumen> y conservar "
+                    "entre 1 y 100 copias.")
+                return
+            self.call_async(
+                "backup_prune",
+                {"dest_dir": dest, "keep": keep, "confirm": typed},
+                self._backup_done("Copias podadas."),
+                widget=btn, status_text="Podando copias…", timeout=600)
 
         # ---------- actualizaciones firmadas ----------
         def page_updates(self, box):

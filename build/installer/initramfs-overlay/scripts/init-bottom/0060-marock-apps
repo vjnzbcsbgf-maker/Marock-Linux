@@ -16,8 +16,33 @@
 # SYSTEM / persistence partitions stay sealed and untouched, and the
 # session simply has no access to that data (Mario requirement).
 #
-# Fail-soft by design: any error is logged and boot continues. A broken
-# apps tree must never stop Normal Mode from booting.
+# marock.mode is counted and validated BEFORE anything is copied:
+# no token at all = Normal/upstream; exactly one of
+# normal|setup|secure = that mode; a duplicate token, an unknown or
+# empty value, or a bare `marock.mode` without `=` powers off in a
+# loop (marker left, nothing installed) -- a tampered cmdline must
+# never degrade Secure to the Normal fail-soft path below.
+#
+# Failure policy (armor must never fail silently):
+#   * Secure Mode is FAIL-CLOSED. If the overlay is missing, any
+#     top-level tree fails to copy, a critical armor unit/policy file
+#     is absent after the copy, or a unit/tmpfs-mount enablement link
+#     cannot be created and verified, the boot does NOT continue into
+#     a session without armor: a banner is printed, a marker is left
+#     in the (never reached) rootfs, and the machine powers off,
+#     mirroring the Secure-unlock failure path in 0050-marock.
+#     initramfs-tools ignores init-bottom exit codes, so merely
+#     exiting nonzero would still switch_root; blocking in the
+#     poweroff loop is what makes this fail-closed.
+#   * Normal Mode stays usable (fail-soft): the same failures are
+#     logged loudly and recorded in a persistent-for-the-session
+#     marker, ${rootmnt}/etc/marock/ARMOR-DEGRADED (the live rootfs
+#     is RAM-only, so the marker lasts exactly this session), and
+#     boot continues.
+#   * Cosmetic failures are non-fatal in both modes: dconf defaults
+#     (wallpaper/GNOME defaults) only. ldconfig failure counts as an
+#     armor failure only when the tree actually shipped shared libs
+#     the armor binaries may need to load.
 #
 # Boot-speed: the build staging normalizes the tree to the usrmerge
 # layout (lib/ -> usr/lib/ etc.), so the whole install is one recursive
@@ -39,15 +64,129 @@ log() { echo "marock-apps: $*" >&2; }
 
 rootmnt=${rootmnt:-/root}
 src=/marock-rootfs
-copy_errors=0
+cmdline_file=/proc/cmdline
+marker="${rootmnt}/etc/marock/ARMOR-DEGRADED"
+failures=0
+
+# Armor-critical units: present AND boot-enabled after the copy, or
+# the session would run without that guard. Keep in sync with
+# apps/rootfs/lib/systemd/system/ (tests cross-check every name).
+critical_units="marock-firewall.service marock-dns-guard.service
+marock-killswitch-guard.service marock-tor-hardening.service
+marock-amnesia.service marock-bluetooth-off.service
+marock-mic-mute.service
+marock-stingray-guard.service marock-antichupon.service"
+# Armor-critical policy files (relative to the live rootfs).
+critical_files="etc/nftables/marock-firewall.nft
+etc/nftables/marock-killswitch.nft
+etc/modprobe.d/marock-privacy.conf
+etc/sysctl.d/99-marock-hardening.conf"
+
+# Mode from the kernel cmdline, exact token match (same source as
+# 0050-marock; a substring match could be spoofed by a longer value).
+# Tokens are COUNTED first: last-wins parsing would let a second
+# marock.mode=normal silently downgrade a Secure boot to fail-soft.
+mode=""
+mode_count=0
+cmdline=""
+IFS= read -r cmdline < "${cmdline_file}" 2>/dev/null || true
+set -f
+# shellcheck disable=SC2086 # word splitting of the cmdline is intended
+for param in ${cmdline}; do
+    case "${param}" in
+        marock.mode)
+            mode=""
+            mode_count=$((mode_count + 1))
+            ;;
+        marock.mode=*)
+            mode="${param#marock.mode=}"
+            mode_count=$((mode_count + 1))
+            ;;
+    esac
+done
+set +f
+
+armor_fail() {
+    failures=$((failures + 1))
+    log "ARMOR FAILURE: $*"
+}
+
+write_marker() {
+    [ -d "${rootmnt}" ] || return 0
+    mkdir -p "${rootmnt}/etc/marock" 2>/dev/null || return 0
+    {
+        echo "MAROCK ARMOR DEGRADED - DO NOT TRUST THIS SESSION"
+        echo "mode=${mode:-normal} failures=${failures}"
+        echo "The Marock apps/armor overlay did not install cleanly;"
+        echo "see the boot log (marock-apps: ARMOR FAILURE lines)."
+    } > "${marker}" 2>/dev/null || true
+    chmod 0444 "${marker}" 2>/dev/null || true
+}
+
+# Secure armor failure or invalid marock.mode: never hand over to
+# a session. $1 = banner reason (default: Secure armor failure).
+fail_closed() {
+    write_marker
+    {
+        echo ""
+        echo "=================================================="
+        echo "MAROCK FAIL-CLOSED: ${1:-SECURE MODE ARMOR INSTALL FAILED}"
+        echo "${failures} failure(s); refusing to boot."
+        echo "Powering off in 10 seconds."
+        echo "=================================================="
+    } > /dev/console 2>/dev/null || true
+    log "FAIL-CLOSED: ${1:-SECURE MODE ARMOR INSTALL FAILED};" \
+        "${failures} failure(s); powering off"
+    sleep 10
+    # Never fall through to switch_root after a Secure armor failure.
+    while true; do
+        poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+        sleep 5
+    done
+}
+
+# Single exit gate: success, Normal degraded-but-usable, or Secure
+# fail-closed. Every failure path above funnels through here.
+finish() {
+    if [ "${failures}" -eq 0 ]; then
+        rm -f "${marker}" 2>/dev/null || true
+        log "Marock apps rootfs installed into live session"
+        exit 0
+    fi
+    if [ "${mode}" = "secure" ]; then
+        fail_closed
+    fi
+    write_marker
+    log "WARNING: ${failures} armor failure(s) in Normal Mode;" \
+        "continuing boot, marker left at /etc/marock/ARMOR-DEGRADED"
+    exit 0
+}
+
+# Validate the counted marock.mode before installing anything: no
+# token = Normal/upstream; one known value = that mode; duplicate,
+# unknown, empty or bare token = tampered cmdline, power off. The
+# raw value is not trusted into the marker (mode=invalid instead).
+if [ "${mode_count}" -gt 1 ]; then
+    mode="invalid"
+    armor_fail "duplicate marock.mode on cmdline"
+    fail_closed "DUPLICATE marock.mode ON CMDLINE"
+fi
+case "${mode_count}:${mode}" in
+    0: | 1:normal | 1:setup | 1:secure) ;;
+    *)
+        mode="invalid"
+        armor_fail "unknown or empty marock.mode on cmdline"
+        fail_closed "UNKNOWN OR EMPTY marock.mode ON CMDLINE"
+        ;;
+esac
 
 if [ ! -d "${src}" ]; then
-    log "no /marock-rootfs embedded in initrd; skipping (stock session)"
-    exit 0
+    armor_fail "no /marock-rootfs embedded in initrd; no Marock armor"
+    finish
 fi
 if [ ! -d "${rootmnt}" ]; then
-    log "rootmnt ${rootmnt} not mounted; skipping Marock apps"
-    exit 0
+    armor_fail "rootmnt ${rootmnt} not mounted; cannot install armor"
+    finish
 fi
 
 # One recursive cp -a per top-level entry. cp -a merges into existing
@@ -62,33 +201,51 @@ for entry in "${src}"/* "${src}"/.[!.]*; do
         # usrmerge collision (lib/ vs lib -> usr/lib): merge through
         # the destination symlink instead of replacing it.
         cp -a "${entry}/." "${rootmnt}/${name}/" 2>/dev/null \
-            || copy_errors=$((copy_errors + 1))
+            || armor_fail "failed to copy ${name}/ into live rootfs"
     else
         cp -a "${entry}" "${rootmnt}/" 2>/dev/null \
-            || copy_errors=$((copy_errors + 1))
+            || armor_fail "failed to copy ${name} into live rootfs"
     fi
 done
-if [ "${copy_errors}" -eq 0 ]; then
-    log "Marock apps rootfs installed into live session"
-else
-    log "WARNING: ${copy_errors} top-level tree(s) failed to copy; continuing boot"
-fi
 
 # Compile dconf system databases (wallpaper + GNOME defaults) so the
-# first login already sees them. Non-fatal: a stale db only loses defaults.
+# first login already sees them. Non-fatal in both modes: a stale db
+# only loses defaults, never armor.
 if [ -x "${rootmnt}/usr/bin/dconf" ] && [ -d "${rootmnt}/etc/dconf/db" ]; then
     chroot "${rootmnt}" /usr/bin/dconf update >/dev/null 2>&1 \
         || log "dconf update failed (non-fatal; defaults may not apply)"
 fi
 
 # Refresh the linker cache only if the apps tree shipped shared libs.
+# If it did and ldconfig cannot run, armor binaries may not load:
+# that is an armor failure, not a cosmetic one.
 for lib in "${src}"/usr/local/lib/*.so*; do
     [ -e "${lib}" ] || break
     if [ -x "${rootmnt}/sbin/ldconfig" ]; then
         chroot "${rootmnt}" /sbin/ldconfig >/dev/null 2>&1 \
-            || log "ldconfig failed (non-fatal)"
+            || armor_fail "ldconfig failed with shipped shared libs"
+    else
+        armor_fail "shared libs shipped but no ldconfig in live rootfs"
     fi
     break
+done
+
+# GPS/location OFF at boot: mask geoclue + iio-sensor-proxy before
+# systemd ever starts (mask symlink in /etc/systemd/system, created
+# here because snapshot uploads cannot carry symlinks in the repo
+# tree). D-Bus activation cannot start a masked unit, so no
+# Wi-Fi/IP geolocation or sensor proxy runs until the user turns
+# the Marock GPS toggle on (privacy.py gps_set(True) unmasks).
+# Verified like the wants links: a silently un-masked geoclue is
+# exactly the default this hook must not hide.
+mkdir -p "${rootmnt}/etc/systemd/system" 2>/dev/null
+for unit in geoclue.service iio-sensor-proxy.service; do
+    ln -sf /dev/null "${rootmnt}/etc/systemd/system/${unit}" 2>/dev/null
+    if [ ! -L "${rootmnt}/etc/systemd/system/${unit}" ] \
+        || [ "$(readlink "${rootmnt}/etc/systemd/system/${unit}" \
+            2>/dev/null)" != "/dev/null" ]; then
+        armor_fail "could not mask ${unit} (GPS default-off)"
+    fi
 done
 
 # Enable Marock systemd units. Wants symlinks are created here instead of
@@ -96,23 +253,56 @@ done
 # checkout has none). Only units declaring WantedBy=multi-user.target
 # are linked: timer-driven oneshots (marock-tor-rotate.service) must
 # not be boot-enabled. Link contents stay "../<unit>".
+# Every link is verified after creation: a silently un-enabled guard
+# unit is exactly the failure this hook must not hide.
 sysdir="${rootmnt}/lib/systemd/system"
 for unit_path in "${sysdir}"/marock-*.service; do
     [ -e "${unit_path}" ] || continue
     grep -q '^WantedBy=multi-user\.target' "${unit_path}" 2>/dev/null \
         || continue
-    mkdir -p "${sysdir}/multi-user.target.wants" 2>/dev/null || true
-    ln -sf "../$(basename "${unit_path}")" \
-        "${sysdir}/multi-user.target.wants/" 2>/dev/null || true
+    unit=${unit_path##*/}
+    mkdir -p "${sysdir}/multi-user.target.wants" 2>/dev/null
+    ln -sf "../${unit}" \
+        "${sysdir}/multi-user.target.wants/${unit}" 2>/dev/null
+    if [ ! -L "${sysdir}/multi-user.target.wants/${unit}" ] \
+        || [ "$(readlink "${sysdir}/multi-user.target.wants/${unit}" \
+            2>/dev/null)" != "../${unit}" ]; then
+        armor_fail "could not enable ${unit} (wants link missing/wrong)"
+    fi
 done
 
 # Enable Marock amnesia tmpfs mounts (/tmp, /var/tmp: RAM-only,
 # nosuid/nodev/noexec, size-capped). Same symlink workaround as above.
+# A missing mount unit or link means /tmp would fall back to the
+# overlay: an armor failure, not a skip.
 mount_wants="${rootmnt}/etc/systemd/system/local-fs.target.wants"
 for unit in tmp.mount var-tmp.mount; do
-    [ -e "${rootmnt}/etc/systemd/system/${unit}" ] || continue
-    mkdir -p "${mount_wants}" 2>/dev/null || true
-    ln -sf "../${unit}" "${mount_wants}/${unit}" 2>/dev/null || true
+    if [ ! -e "${rootmnt}/etc/systemd/system/${unit}" ]; then
+        armor_fail "amnesia mount unit ${unit} missing after copy"
+        continue
+    fi
+    mkdir -p "${mount_wants}" 2>/dev/null
+    ln -sf "../${unit}" "${mount_wants}/${unit}" 2>/dev/null
+    if [ ! -L "${mount_wants}/${unit}" ] \
+        || [ "$(readlink "${mount_wants}/${unit}" 2>/dev/null)" \
+            != "../${unit}" ]; then
+        armor_fail "could not enable ${unit} (wants link missing/wrong)"
+    fi
 done
 
-exit 0
+# Post-copy armor verification: a tree that copied "successfully" but
+# was built without a critical guard unit or policy file must not
+# boot Secure (and must be marked in Normal).
+for unit in ${critical_units}; do
+    if [ ! -f "${sysdir}/${unit}" ]; then
+        armor_fail "critical unit ${unit} missing after copy"
+    elif [ ! -L "${sysdir}/multi-user.target.wants/${unit}" ]; then
+        armor_fail "critical unit ${unit} not boot-enabled"
+    fi
+done
+for file in ${critical_files}; do
+    [ -f "${rootmnt}/${file}" ] \
+        || armor_fail "critical policy file ${file} missing after copy"
+done
+
+finish

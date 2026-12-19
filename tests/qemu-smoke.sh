@@ -262,7 +262,7 @@ KEYMAP.update({"-": "minus", ".": "dot", "_": "shift-minus",
                ")": "shift-0"})
 
 
-def type_text(sock_path, text, delay=0.04):
+def type_text(sock_path, text, delay=0.12):
     for ch in text:
         if ch.isupper():
             key = "shift-" + ch.lower()
@@ -655,7 +655,7 @@ start_qemu() { # start_qemu DISK_IMAGE SNAPSHOT(0|1)
     "${cmd[@]}" >"${QEMU_LOG}" 2>&1 &
     QPID=$!
     local i=0
-    while [ ! -S "${MONITOR_SOCK}" ] && [ "${i}" -lt 50 ]; do
+    while [ ! -S "${MONITOR_SOCK}" ] && [ "${i}" -lt 300 ]; do
         qemu_alive || break
         sleep 0.2; i=$((i + 1))
     done
@@ -892,10 +892,28 @@ fi
 
 # ------------------------------------------------------------ wizard-full
 log "typing test passphrase and answers (recovery=n, persistence=n, CREATE)"
-type_text "${TEST_PASSPHRASE}"; send_keys ret; sleep 3
-type_text "${TEST_PASSPHRASE}"; send_keys ret; sleep 3
-type_text "n"; send_keys ret; sleep 3
-type_text "n"; send_keys ret; sleep 3
+# Verify the first passphrase actually landed (screen must change):
+# under TCG load sendkey bursts can be dropped, and typing the rest
+# into the first prompt would hang provisioning forever.
+probe wizard-before-type >/dev/null 2>&1 || true
+WIZARD_SHA_BEFORE="${P_SHA:-}"
+type_text "${TEST_PASSPHRASE}"; send_keys ret
+landed=0
+for _try in 1 2 3 4 5 6; do
+    sleep 5
+    if probe wizard-after-type >/dev/null 2>&1 \
+            && [ -n "${P_SHA:-}" ] \
+            && [ "${P_SHA}" != "${WIZARD_SHA_BEFORE}" ]; then
+        landed=1; break
+    fi
+done
+if [ "${landed}" != "1" ]; then
+    log "first passphrase did not land; retyping once"
+    type_text "${TEST_PASSPHRASE}"; send_keys ret; sleep 5
+fi
+type_text "${TEST_PASSPHRASE}"; send_keys ret; sleep 5
+type_text "n"; send_keys ret; sleep 5
+type_text "n"; send_keys ret; sleep 5
 probe wizard-summary && add_screenshot "wizard-summary.ppm"
 type_text "CREATE"; send_keys ret
 log "provisioning started; waiting for ESP marker (up to ${PROVISION_TIMEOUT}s)"
@@ -905,6 +923,14 @@ provisioned=0
 last_log=0
 while [ "$(date +%s)" -lt "${deadline}" ]; do
     if ! qemu_alive; then
+        # The wizard may power off right after writing the marker
+        # (buffered Enter at SETUP COMPLETE) before our next poll:
+        # check the marker before declaring failure.
+        if python3 "${HELPER}" check-provisioned "${WORK_IMG}" \
+                > "${OUT_DIR}/provisioned-check.txt" 2>/dev/null; then
+            provisioned=1
+            break
+        fi
         probe after-exit >/dev/null 2>&1 || true
         finish 1 fail marker "guest powered off before ESP marker appeared (wizard failure path); see screenshots"
     fi
@@ -930,8 +956,12 @@ if ocr_check "${OUT_DIR}/setup-complete.ppm" 'SETUP COMPLETE' "setup-complete"; 
 elif [ "${OCR_MODE}" = "require" ]; then
     finish 1 fail ocr "provisioned marker present but OCR found no SETUP COMPLETE"
 fi
-log "provisioning verified host-side; pressing Enter to power off"
-send_keys ret
+if qemu_alive; then
+    log "provisioning verified host-side; pressing Enter to power off"
+    send_keys ret
+else
+    log "provisioning verified host-side; guest already powered off"
+fi
 i=0
 while qemu_alive && [ "${i}" -lt 60 ]; do sleep 2; i=$((i + 1)); done
 if qemu_alive; then

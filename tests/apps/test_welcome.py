@@ -227,7 +227,8 @@ class TestDesktopAndCli(unittest.TestCase):
     def test_menu_entry(self):
         entry = read_desktop(DESKTOP)
         self.assertEqual(entry["Type"], "Application")
-        self.assertEqual(entry["Exec"], "marock-welcome")
+        self.assertEqual(entry["Exec"], "/usr/bin/python3 -I "
+                         "/usr/local/bin/marock-welcome")
         self.assertEqual(entry["Terminal"], "false")
         self.assertIn("Security", entry["Categories"])
         self.assertTrue(entry["Name[en]"].strip())
@@ -235,7 +236,9 @@ class TestDesktopAndCli(unittest.TestCase):
 
     def test_autostart_entry_once(self):
         entry = read_desktop(AUTOSTART)
-        self.assertEqual(entry["Exec"], "marock-welcome --autostart")
+        self.assertEqual(entry["Exec"], "/usr/bin/python3 -I "
+                         "/usr/local/bin/marock-welcome "
+                         "--autostart")
         self.assertEqual(entry["X-GNOME-Autostart-enabled"], "true")
         self.assertEqual(entry["OnlyShowIn"], "GNOME;")
 

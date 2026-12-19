@@ -69,11 +69,11 @@ check_deps() {
             echo "  MISSING $tool (required)"; missing=1
         fi
     done
-    for tool in sbsign sbverify mokutil; do
+    for tool in sbsign sbverify mokutil openssl; do
         if command -v "$tool" >/dev/null 2>&1; then
             echo "  ok      $tool ($(command -v "$tool"))"
         else
-            echo "  MISSING $tool (required to sign/verify/enroll; package: sbsigntool / mokutil)"
+            echo "  MISSING $tool (required to sign/verify/enroll; package: sbsigntool / mokutil / openssl)"
             missing=1
         fi
     done
@@ -115,7 +115,7 @@ while [[ $# -gt 0 ]]; do
         --force)        FORCE=1; shift ;;
         --check-deps)   CHECK_DEPS=1; shift ;;
         -h|--help)      usage; exit 0 ;;
-        *) die "unknown argument: $1 (see --help)" ;;
+        *) die "unknown argument (see --help)" ;;
     esac
 done
 
@@ -132,7 +132,11 @@ fi
 
 for f in "$KERNEL" "$INITRD" "$CMDLINE_FILE" "$OSREL_FILE" "$STUB"; do
     [[ -f $f ]] || die "input not found: $f"
+    [[ -s $f ]] || die "input is empty: $f (an empty section would still pass a presence check)"
 done
+if [[ -L $OUTPUT && $DRY_RUN -eq 0 ]]; then
+    die "output is a symlink: $OUTPUT (refusing to write through it)"
+fi
 # Never silently clobber a previously signed UKI: it may be the only
 # artifact matching an enrolled cert / published hash.
 if [[ -e $OUTPUT && $FORCE -eq 0 && $DRY_RUN -eq 0 ]]; then
@@ -146,8 +150,9 @@ if [[ -n $SIGN_KEY ]]; then
     command -v sbsign >/dev/null 2>&1 || die "sbsign not installed; cannot sign (see --check-deps)"
     # A group/world-readable signing key is already compromised for
     # Secure Boot purposes; refuse rather than warn.
-    key_perms=$(stat -c '%a' "$SIGN_KEY" 2>/dev/null || echo "")
-    if [[ -n $key_perms ]] && (( (8#$key_perms & 8#077) != 0 )); then
+    key_perms=$(stat -c '%a' "$SIGN_KEY" 2>/dev/null) \
+        || die "cannot stat signing key $SIGN_KEY; refusing to sign blind"
+    if (( (8#$key_perms & 8#077) != 0 )); then
         die "signing key $SIGN_KEY has permissions $key_perms; chmod 600 it (and treat prior copies as exposed)"
     fi
     if command -v openssl >/dev/null 2>&1; then
@@ -155,12 +160,29 @@ if [[ -n $SIGN_KEY ]]; then
             || die "signing cert is not a readable PEM X.509 certificate: $SIGN_CERT"
         echo "Signing cert $cert_fp"
         openssl x509 -in "$SIGN_CERT" -noout -checkend 0 >/dev/null 2>&1 \
-            || die "signing certificate is expired (or not yet valid)"
-        key_mod=$(openssl rsa -in "$SIGN_KEY" -noout -modulus 2>/dev/null || true)
-        cert_mod=$(openssl x509 -in "$SIGN_CERT" -noout -modulus 2>/dev/null || true)
-        if [[ -n $key_mod && -n $cert_mod && $key_mod != "$cert_mod" ]]; then
-            die "signing key does not match signing cert (modulus mismatch); signing would produce an unverifiable UKI"
-        fi
+            || die "signing certificate is expired"
+
+# -checkend only proves "not expired"; a not-yet-valid cert passes it.
+# Parse notBefore too (1 h skew tolerance for offline-machine clocks).
+cert_start=$(openssl x509 -in "$SIGN_CERT" -noout -startdate 2>/dev/null | cut -d= -f2-)
+cert_start_epoch=$(date -d "$cert_start" +%s 2>/dev/null) \
+    || die "cannot parse signing certificate start date"
+if (( cert_start_epoch > $(date +%s) + 3600 )); then
+    die "signing certificate is not yet valid (starts $cert_start)"
+fi
+        # Compare public keys (works for RSA and EC; an empty result on
+        # either side must fail closed, not skip the match check).
+        key_pub=$(openssl pkey -in "$SIGN_KEY" -pubout 2>/dev/null || true)
+        cert_pub=$(openssl x509 -in "$SIGN_CERT" -pubkey -noout 2>/dev/null || true)
+        [[ -n $key_pub && -n $cert_pub ]] \
+            || die "cannot read public key from signing key/cert; refusing to sign"
+        [[ $key_pub == "$cert_pub" ]] \
+            || die "signing key does not match signing cert; signing would produce an unverifiable UKI"
+    else
+        # Without openssl the expiry/not-yet-valid/key-match checks above
+        # silently vanished and sbsign alone would sign with an expired
+        # or mismatched cert. Fail closed instead.
+        die "openssl not installed; refusing to sign without cert expiry and key-match checks"
     fi
 fi
 
@@ -170,9 +192,39 @@ if grep -Eiq '(passphrase|password|passwd|secret|token|private[_-]?key|cryptkey|
     die "cmdline file appears to contain a secret; secrets must never be embedded in a UKI"
 fi
 
+# Secure Mode initramfs contract (marock-secure-unlock dies without it,
+# so a UKI built without it can never boot Secure): exactly one of each
+# marock.* parameter, a real non-zero SYSTEM UUID, single line, and no
+# debug/rescue overrides baked into a signed image.
+cmdline_text=$(cat -- "$CMDLINE_FILE")
+[[ $(grep -c . <<<"$cmdline_text") -eq 1 ]] \
+    || die "cmdline file must contain exactly one non-empty line"
+for param in marock.mode marock.system_uuid marock.require_verity marock.require_manifest; do
+    n=$(grep -oE "(^|[[:space:]])${param//./\\.}=" <<<"$cmdline_text" | wc -l || true)
+    [[ ${n//[[:space:]]/} -eq 1 ]] \
+        || die "cmdline must contain exactly one $param= parameter (found ${n//[[:space:]]/}); see cmdline.example"
+done
+grep -qE '(^|[[:space:]])marock\.mode=secure([[:space:]]|$)' <<<"$cmdline_text" \
+    || die "cmdline must contain marock.mode=secure"
+grep -qE '(^|[[:space:]])marock\.require_verity=1([[:space:]]|$)' <<<"$cmdline_text" \
+    || die "cmdline must contain marock.require_verity=1"
+grep -qE '(^|[[:space:]])marock\.require_manifest=1([[:space:]]|$)' <<<"$cmdline_text" \
+    || die "cmdline must contain marock.require_manifest=1"
+system_uuid=$(sed -n 's/.*marock\.system_uuid=\([^[:space:]]*\).*/\1/p' <<<"$cmdline_text")
+[[ $system_uuid =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
+    || die "marock.system_uuid is not a UUID (replace the cmdline.example placeholder with the LUKS2 SYSTEM UUID)"
+[[ $system_uuid != "00000000-0000-0000-0000-000000000000" ]] \
+    || die "marock.system_uuid is the all-zero placeholder; Secure would fail closed on every boot"
+if grep -qE '(^|[[:space:]])(break|rd\.break|rd\.shell|init|single|rescue|emergency)(=|[[:space:]]|$)|systemd\.(unit=(rescue|emergency)|debug_shell)' <<<"$cmdline_text"; then
+    die "cmdline contains a debug/rescue override (break/init/single/rescue/emergency); refusing to bake it into a signed UKI"
+fi
+
 UNSIGNED_OUTPUT=$OUTPUT
 if [[ -n $SIGN_KEY ]]; then
     UNSIGNED_OUTPUT="${OUTPUT}.unsigned"
+    if [[ ( -e $UNSIGNED_OUTPUT || -L $UNSIGNED_OUTPUT ) && $DRY_RUN -eq 0 ]]; then
+        die "unsigned intermediate already exists: $UNSIGNED_OUTPUT (refusing to overwrite or write through it)"
+    fi
     # Rollback: never leave the unsigned intermediate (or a partial
     # signed output) behind on failure.
     trap 'rm -f "$UNSIGNED_OUTPUT"' EXIT

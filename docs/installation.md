@@ -56,8 +56,8 @@ dm-verity + the signed manifest detect tampering. Secure Mode's target design re
 - Two USB sticks if you want Secure Mode: one for the ISO (live/installer),
   one **separate** target for the installed layout. Provisioning erases the
   target completely.
-- A trusted computer with `sha256sum` and `gpg` (Linux/macOS) or equivalent
-  tools to verify the download before writing it.
+- A trusted computer with `sha256sum` and `openssl` (Linux/macOS) or
+  equivalent tools to verify the download before writing it.
 
 ## 1. Download
 
@@ -65,8 +65,11 @@ Download from the official Marock release location only:
 
 - `marock-linux-<version>-amd64.iso`
 - `marock-linux-<version>-amd64.iso.sha256`
-- the detached signature / signed release metadata (`.sig` / `.asc`, exact
-  name in the release notes)
+- the detached signatures / signed release metadata (`SHA256SUMS.sig`,
+  `release-metadata.json.sig`; exact names in the release notes). Until
+  Mario's offline key ceremony is done, releases are **unsigned** and
+  must say so — then only the hash check below applies and authenticity
+  is not established.
 - the Marock release public key and, if you will use Secure Boot, the MOK
   certificate (`marock-mok.der` or as named in the release notes)
 
@@ -83,23 +86,22 @@ key fingerprint confirmed through an independent channel.
 ```sh
 cd <download-directory>
 
-# 1) Import the release key, then compare its fingerprint with the one
-#    published through an independent channel (not the same page/server).
-gpg --import marock-release-key.asc
-gpg --fingerprint <key-id-or-email-from-release-notes>
-#    STOP if the fingerprint differs in any character.
+# 1) Compare the public key fingerprint with the one published through
+#    an independent channel (not the same page/server) and in
+#    releases/keys/README.md. STOP if it differs in any character.
+openssl pkey -pubin -in marock-release-<year>.pub -outform DER | sha256sum
 
-# 2) Verify the signature over the ISO (or over the signed metadata that
-#    contains the ISO hash, per the release notes).
-gpg --verify marock-linux-<version>-amd64.iso.sig \
-             marock-linux-<version>-amd64.iso
-#    Expect: "Good signature". A warning that the key is not certified by a
-#    trusted signature is normal if you verified the fingerprint yourself;
-#    "BAD signature" or a different key means: delete and re-download.
+# 2) Verify the Ed25519 signatures over the sums and the metadata.
+openssl pkeyutl -verify -pubin -inkey marock-release-<year>.pub -rawin \
+    -sigfile SHA256SUMS.sig -in SHA256SUMS
+openssl pkeyutl -verify -pubin -inkey marock-release-<year>.pub -rawin \
+    -sigfile release-metadata.json.sig -in release-metadata.json
+#    Each must say: Signature Verified Successfully. Anything else
+#    means: delete and re-download.
 
 # 3) Verify the checksum.
-sha256sum -c marock-linux-<version>-amd64.iso.sha256
-#    Expect: "marock-linux-<version>-amd64.iso: OK"
+sha256sum -c SHA256SUMS
+#    Expect: "<iso filename>: OK"
 ```
 
 If any step fails, do not boot the image, do not "try it anyway", and do not

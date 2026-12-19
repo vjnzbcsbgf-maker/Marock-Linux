@@ -20,28 +20,46 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RULES="$SCRIPT_DIR/marock.nft"
 TOR_USER="debian-tor"
 TOR_UID=""
-MODE="check"
+MODE=""
+# Exactly one mode flag: last-wins parsing meant `--check --apply`
+# silently applied. Refuse ambiguous invocations instead.
+set_mode() {
+    [ -z "$MODE" ] || { echo "conflicting modes: --$MODE and --$1 (pick one)" >&2; exit 2; }
+    MODE="$1"
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --check)    MODE="check" ;;
-        --dry-run)  MODE="dry-run" ;;
-        --apply)    MODE="apply" ;;
-        --unload)   MODE="unload" ;;
-        --counters) MODE="counters" ;;
-        --tor-user) TOR_USER="$2"; shift ;;
-        --tor-uid)  TOR_UID="$2"; shift ;;
-        --rules)    RULES="$2"; shift ;;
+        --check)    set_mode check ;;
+        --dry-run)  set_mode dry-run ;;
+        --apply)    set_mode apply ;;
+        --unload)   set_mode unload ;;
+        --counters) set_mode counters ;;
+        --tor-user|--tor-uid|--rules)
+            [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }
+            case "$1" in
+                --tor-user) TOR_USER="$2" ;;
+                --tor-uid)  TOR_UID="$2" ;;
+                --rules)    RULES="$2" ;;
+            esac
+            shift ;;
         -h|--help)  sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
 done
+[ -n "$MODE" ] || MODE="check"
 
 if [ "$MODE" = "unload" ]; then
     [ "$(id -u)" -eq 0 ] || { echo "--unload requires root" >&2; exit 1; }
-    nft delete table inet marock
-    echo "table inet marock deleted (upstream tables untouched)"
+    if nft delete table inet marock 2>/dev/null; then
+        echo "table inet marock deleted (upstream tables untouched)"
+    elif nft list table inet marock >/dev/null 2>&1; then
+        echo "ERROR: table inet marock exists but could not be deleted" >&2
+        exit 1
+    else
+        echo "table inet marock already absent (nothing to unload)"
+    fi
     exit 0
 fi
 
@@ -61,10 +79,19 @@ case "$TOR_UID" in
         echo "ERROR: cannot resolve Tor UID (user '$TOR_USER' not found)." >&2
         echo "On a non-Tails host pass --tor-uid N explicitly (validation only)." >&2
         exit 1 ;;
-    0)
-        echo "ERROR: Tor UID must not be 0 (root)." >&2
+    0*)
+        # Also rejects 00/0109: a leading zero is not the canonical
+        # decimal UID and must never reach the rendered ruleset.
+        echo "ERROR: Tor UID must be a canonical non-root decimal UID." >&2
         exit 1 ;;
 esac
+# uid_t range: an out-of-range value would render a ruleset nft
+# rejects at apply time (after --check passed wherever netlink is
+# unavailable and nft -c could not run). 4294967295 is (uid_t)-1.
+if [ "${#TOR_UID}" -gt 10 ] || [ "$TOR_UID" -gt 4294967294 ]; then
+    echo "ERROR: Tor UID $TOR_UID is outside the valid uid_t range." >&2
+    exit 1
+fi
 
 [ -f "$RULES" ] || { echo "ERROR: rules file not found: $RULES" >&2; exit 1; }
 
@@ -106,9 +133,23 @@ fi
 
 # --apply
 [ "$(id -u)" -eq 0 ] || { echo "--apply requires root" >&2; exit 1; }
-# Idempotent reload of OUR table only; upstream tables are never flushed.
-nft delete table inet marock 2>/dev/null || true
-nft -f "$RENDERED"
+command -v nft >/dev/null 2>&1 || { echo "ERROR: nft not found; nothing loaded" >&2; exit 1; }
+# Atomic reload in ONE nft transaction: create-if-absent + flush of
+# OUR table only + the rendered definition. The old delete-then-load
+# sequence left a window with no Marock table at all (and, if the
+# load failed after the delete, left Secure Mode unprotected until a
+# human re-ran --apply). A single `nft -f` either commits the whole
+# replacement or changes nothing; upstream tables are never touched.
+APPLY_FILE="$(mktemp)"
+trap 'rm -f "$RENDERED" "$APPLY_FILE"' EXIT
+{
+    echo "table inet marock { }"
+    echo "flush table inet marock"
+    cat "$RENDERED"
+} > "$APPLY_FILE"
+# Fail closed: prove the exact transaction parses before committing it.
+nft -c -f "$APPLY_FILE" || { echo "ERROR: nft -c rejected ruleset; existing table left untouched" >&2; exit 1; }
+nft -f "$APPLY_FILE" || { echo "ERROR: atomic load failed; previous Marock table left untouched" >&2; exit 1; }
 echo "loaded: table inet marock (Tor UID $TOR_UID)"
 echo "verify with: nft list table inet marock"
 echo "counters:    $0 --counters"

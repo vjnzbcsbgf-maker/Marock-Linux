@@ -14,9 +14,14 @@
 # Layout created in free space:
 #   p3 MAROCK-BOOT    LUKS2, PBKDF2 slot (GRUB cryptodisk) + Argon2id slot,
 #                     ext4: vmlinuz, initrd.img (with this overlay),
-#                     marock-key.cpio.gz (SYSTEM keyfile), locked grub menu
+#                     marock-key.cpio.gz (SYSTEM keyfile + verity pubkey),
+#                     locked grub menu, per-install Ed25519 signing key
+#                     (marock-verity-signing.key, 0600, ONLY here)
 #   p4 MAROCK-SYSTEM  LUKS2 Argon2id, random keyfile slot (+ optional
-#                     offline recovery slot), ext4: live/filesystem.squashfs
+#                     offline recovery slot), ext4: padded
+#                     live/filesystem.squashfs + live/filesystem.verity
+#                     (dm-verity hash tree) + manifest + manifest.sig
+#                     (manifest v2 signed by the per-install key above)
 #   p5 MAROCK-PERSIST optional LUKS2, own passphrase, off by default
 #
 # Fail-closed: any error prints the reason and powers off. No rescue shell.
@@ -49,6 +54,13 @@ trap '' INT QUIT TSTP HUP TERM
 
 BOOT_MIB=512
 SYSTEM_MIB=4096
+# dm-verity parameters pinned to the manifest-v2 contract the initramfs
+# gate verifies (initramfs/lib/marock-common.sh): SHA-256, format 1,
+# 4096/4096, no superblock (every parameter comes from the signed
+# manifest, never from unsigned on-disk metadata).
+VERITY_BLOCK_SIZE=4096
+VERITY_ROOT_HASH=""
+VERITY_PUBKEY_SHA256=""
 PHASE=preflight
 TARGET_DISK=""; ESP_DEV=""; LIVE_DEV=""; DISK_IDENTITY=""
 WORKDIR=/run/marock-setup
@@ -83,10 +95,17 @@ say() {
 cleanup_secrets() {
     stty echo < /dev/console 2>/dev/null || true
     if [ -d "${WORKDIR}" ] && [ ! -L "${WORKDIR}" ]; then
+        # NOTE: the per-install verity signing key is generated directly
+        # on the mounted BOOT filesystem and is never copied to WORKDIR,
+        # so there is no tmpfs copy to shred here; it must survive in
+        # BOOT (its only home) for future manifest re-signing.
         shred -u "${WORKDIR}"/*.key "${WORKDIR}/system.keyfile" \
-            "${WORKDIR}/keycpio/marock/system.keyfile" 2>/dev/null || true
+            "${WORKDIR}/keycpio/marock/system.keyfile" \
+            "${WORKDIR}/marock-key.cpio" 2>/dev/null || true
         rm -f "${WORKDIR}"/*.key "${WORKDIR}/system.keyfile" \
-            "${WORKDIR}/keycpio/marock/system.keyfile" 2>/dev/null || true
+            "${WORKDIR}/keycpio/marock/system.keyfile" \
+            "${WORKDIR}/keycpio/marock/verity.pubkey.pem" \
+            "${WORKDIR}/marock-key.cpio" 2>/dev/null || true
     fi
     boot_pass=""; recovery_pass=""; persist_pass=""
     for _mp in /run/marock-boot /run/marock-system /run/marock-live \
@@ -134,7 +153,7 @@ die() {
     # Persist log ONLY to the ESP validated as partition 1 of the
     # target disk. Never mount the first MAROCKESP label found: a
     # second Marock USB would receive the write instead.
-    if [ -n "${ESP_DEV}" ] && [ -b "${ESP_DEV}" ] && [ ! -L "${ESP_DEV}" ]; then
+    if [ -n "${ESP_DEV}" ] && is_block_dev "${ESP_DEV}" && [ ! -L "${ESP_DEV}" ]; then
         if private_dir /run/marock-esp-log \
             && mount -t vfat -o nosuid,nodev,noexec \
                 "${ESP_DEV}" /run/marock-esp-log 2>/dev/null; then
@@ -230,21 +249,67 @@ check_strength() {
     [ "${#_pw}" -ge 14 ] || { say "  -> Muy corta (${#_pw} caracteres): minimo 14, recomendado 20+."; say "     Consejo: una frase de 4-5 palabras sin relacion entre si."; return 1; }
     _lower="$(printf '%s' "${_pw}" \
         | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')"
-    case "${_lower}" in
-        *password*|*marock*|*tails*|*123456*|*qwerty*|*letmein*|*welcome*|*rio-taza-orbita*)
+    # Leet-normalized copy so p4ssw0rd / m4r0ck do not slip the denylist.
+    _leet="$(printf '%s' "${_lower}" | tr '013457@$' 'oieastas')"
+    case "${_leet}" in
+        *password*|*contrasena*|*marock*|*tails*|*letmein*|*welcome*|\
+        *bienvenido*|*admin*|*secreto*|*secret*|*qwerty*|*asdfgh*|\
+        *zxcvbn*|*123456*|*654321*|*abcdef*|*fedcba*|*rio-taza-orbita*)
             say "  -> Contiene una palabra/secuencia predecible. Elige algo sin relacion contigo."
             return 1 ;;
     esac
+    # Repetition / sequence / keyboard-walk patterns: a long string
+    # built from a short repeated block, one dominant character, or a
+    # 6+ ascending/descending run has far less entropy than its length
+    # suggests, whatever classes it mixes.
+    if printf '%s' "${_lower}" | awk '
+        {
+            s = $0; n = length(s)
+            for (p = 1; p <= n / 2; p++) {
+                block = substr(s, 1, p); ok = 1
+                for (i = p + 1; i <= n; i++)
+                    if (substr(s, i, 1) != substr(block, (i - 1) % p + 1, 1)) { ok = 0; break }
+                if (ok) exit 0
+            }
+            for (i = 1; i <= n; i++) count[substr(s, i, 1)]++
+            for (c in count) if (count[c] * 2 > n) exit 0
+            run_up = 1; run_down = 1
+            for (i = 2; i <= n; i++) {
+                a = substr(s, i - 1, 1); b = substr(s, i, 1)
+                if ((a ~ /[a-z0-9]/) && (b ~ /[a-z0-9]/)) {
+                    if (index("abcdefghijklmnopqrstuvwxyz0123456789", b) \
+                        == index("abcdefghijklmnopqrstuvwxyz0123456789", a) + 1) run_up++; else run_up = 1
+                    if (index("abcdefghijklmnopqrstuvwxyz0123456789", b) \
+                        == index("abcdefghijklmnopqrstuvwxyz0123456789", a) - 1) run_down++; else run_down = 1
+                    if (run_up >= 6 || run_down >= 6) exit 0
+                } else { run_up = 1; run_down = 1 }
+            }
+            exit 1
+        }'; then
+        say "  -> Es un patron repetido o una secuencia. Elige algo sin relacion contigo."
+        return 1
+    fi
+    _unique="$(printf '%s' "${_pw}" | fold -w 1 | sort -u | wc -l)"
+    _unique="$(printf '%s' "${_unique}" | tr -d ' ')"
+    [ "${_unique}" -ge 8 ] || {
+        say "  -> Muy pocos caracteres distintos (${_unique}): minimo 8."
+        return 1
+    }
     _classes=0
     case "${_pw}" in *[a-z]*) _classes=$((_classes + 1)) ;; esac
     case "${_pw}" in *[A-Z]*) _classes=$((_classes + 1)) ;; esac
     case "${_pw}" in *[0-9]*) _classes=$((_classes + 1)) ;; esac
-    case "${_pw}" in *[!a-zA-Z0-9]*) _classes=$((_classes + 1)) ;; esac
-    _words="$(printf '%s' "${_pw}" | tr -cs 'A-Za-z' '\n' | grep -c . || true)"
-    if [ "${#_pw}" -ge 20 ] && [ "${_words}" -ge 3 ]; then return 0; fi
+    # Space is a word separator, not a symbol class.
+    case "${_pw}" in *[!a-zA-Z0-9\ ]*) _classes=$((_classes + 1)) ;; esac
+    # Phrase route: 20+ chars with 4+ DISTINCT words of 3+ letters
+    # (repeating one word four times is not a passphrase).
+    _words="$(printf '%s' "${_lower}" | tr -cs 'a-z' '\n' \
+        | awk 'length($0) >= 3' | sort -u | wc -l)"
+    _words="$(printf '%s' "${_words}" | tr -d ' ')"
+    if [ "${#_pw}" -ge 20 ] && [ "${_words}" -ge 4 ]; then return 0; fi
     [ "${_classes}" -ge 3 ] || {
         say "  -> Usa 3+ tipos (minusculas, MAYUSCULAS, numeros, simbolos)"
-        say "     o una frase de 20+ caracteres con 3+ palabras."
+        say "     o una frase de 20+ caracteres con 4+ palabras distintas."
         return 1
     }
     return 0
@@ -283,6 +348,14 @@ partition_dev() { # disk N -> partition device path
     esac
 }
 
+# is_block_dev DEV: the one block-device probe. Production is a plain
+# [ -b ]; host-side source-only tests override it because they cannot
+# mknod fake partitions, which is what lets the BORRAR/validate paths
+# run behaviourally instead of only as source-text asserts. The
+# override can only happen inside this process (already root in the
+# initramfs); it is not reachable from cmdline/env on a setup boot.
+is_block_dev() { [ -b "$1" ]; }
+
 blkid_value() { # device TAG -> value (empty on error)
     # -c /dev/null: bypass the blkid cache so freshly created
     # partitions are probed from disk, never from stale cache.
@@ -306,7 +379,7 @@ disk_identity() { # disk -> size/model/serial/removable fingerprint
 }
 
 validate_installer() { # uses TARGET_DISK/ESP_DEV/LIVE_DEV globals
-    if [ ! -b "${TARGET_DISK}" ] || [ -L "${TARGET_DISK}" ]; then
+    if ! is_block_dev "${TARGET_DISK}" || [ -L "${TARGET_DISK}" ]; then
         die "disco destino ${TARGET_DISK} no es un dispositivo de bloques valido"
     fi
     [ "${ESP_DEV}" = "$(partition_dev "${TARGET_DISK}" 1)" ] \
@@ -338,7 +411,7 @@ validate_installer() { # uses TARGET_DISK/ESP_DEV/LIVE_DEV globals
     fi
     if [ "${ALLOW_INTERRUPTED:-0}" != "1" ]; then
         for _n in 3 4 5 6 7 8; do
-            if [ -b "$(partition_dev "${TARGET_DISK}" "${_n}")" ]; then
+            if is_block_dev "$(partition_dev "${TARGET_DISK}" "${_n}")"; then
                 die "ya existe la particion ${_n} en ${TARGET_DISK} (instalacion hecha o interrumpida)"
             fi
         done
@@ -374,7 +447,7 @@ offer_interrupted_cleanup() {
     _extra=""
     for _n in 3 4 5; do
         _dev="$(partition_dev "${TARGET_DISK}" "${_n}")"
-        if [ -b "${_dev}" ]; then
+        if is_block_dev "${_dev}"; then
             case "$(blkid_value "${_dev}" PARTLABEL)" in
                 MAROCK-BOOT|MAROCK-SYSTEM|MAROCK-PERSIST) _extra="${_extra} ${_n}" ;;
                 *) return 1 ;;
@@ -383,7 +456,7 @@ offer_interrupted_cleanup() {
     done
     [ -n "${_extra}" ] || return 1
     for _n in 6 7 8; do
-        [ -b "$(partition_dev "${TARGET_DISK}" "${_n}")" ] && return 1
+        is_block_dev "$(partition_dev "${TARGET_DISK}" "${_n}")" && return 1
     done
     esp_has_marker; _marker_rc=$?
     if [ "${_marker_rc}" -eq 0 ]; then
@@ -391,16 +464,42 @@ offer_interrupted_cleanup() {
     elif [ "${_marker_rc}" -ne 1 ]; then
         die "no se pudo leer la ESP para comprobar si ya esta aprovisionada; no se borra nada"
     fi
+    _identity_before="$(disk_identity "${TARGET_DISK}")"
     say ""
-    say "Se detecto una instalacion interrumpida (particiones:${_extra})."
+    say "Se detecto una instalacion interrumpida en ${TARGET_DISK} (particiones:${_extra})."
+    say "Identidad: ${_identity_before}"
+    case "${_identity_before}" in
+        *"removable=1"*) ;;
+        *) say "AVISO: el disco no se reporta como extraible; verifica que"
+           say "es tu USB y no un disco interno antes de escribir BORRAR." ;;
+    esac
     say "Puedes borrar SOLO esas particiones Marock y reintentar aqui,"
-    say "sin reflashear. No se tocan ESP ni MAROCKLIVE."
+    say "sin reflashear. No se tocan ESP ni MAROCKLIVE. Borrar la"
+    say "persistencia interrumpida destruye su contenido."
     ask "Escribe BORRAR para borrarlas y reintentar, o Enter para cancelar: " wipe_confirm
     [ "${wipe_confirm:-}" = "BORRAR" ] || die "cancelado; no se modifico la USB"
-    # Delete highest first so numbers do not shift under us.
+    # Delete highest first so numbers do not shift under us. Re-prove
+    # identity immediately before EACH rm: the stick could have been
+    # swapped during the prompt and reappear under the same device
+    # name (clones with fixed FAT UUIDs and no serial remain
+    # indistinguishable; that limit is documented).
     for _n in 5 4 3; do
         _dev="$(partition_dev "${TARGET_DISK}" "${_n}")"
-        if [ -b "${_dev}" ]; then
+        if is_block_dev "${_dev}"; then
+            [ "$(disk_identity "${TARGET_DISK}")" = "${_identity_before}" ] \
+                || die "la identidad de la USB cambio; no se borro la particion ${_n}"
+            ALLOW_INTERRUPTED=1 validate_installer
+            case "$(blkid_value "${_dev}" PARTLABEL)" in
+                MAROCK-BOOT|MAROCK-SYSTEM|MAROCK-PERSIST) ;;
+                *) die "la particion ${_n} ya no es Marock; no se borra" ;;
+            esac
+            for _m in 6 7 8; do
+                is_block_dev "$(partition_dev "${TARGET_DISK}" "${_m}")" \
+                    && die "aparecio una particion ${_m}; no se borra nada mas"
+            done
+            esp_has_marker; _marker_rc=$?
+            [ "${_marker_rc}" -eq 1 ] \
+                || die "la ESP ya no se puede verificar sin marker; no se borra la particion ${_n}"
             parted -s "${TARGET_DISK}" rm "${_n}" || die "no se pudo borrar la particion ${_n}"
         fi
     done
@@ -473,7 +572,7 @@ free_mib() { # disk -> largest free extent MiB via parted machine output
 VERIFY_REASON=""
 verify_new_partition() {
     VERIFY_REASON=""
-    if [ ! -b "$1" ] || [ -L "$1" ]; then VERIFY_REASON="no-block-device"; return 1; fi
+    if ! is_block_dev "$1" || [ -L "$1" ]; then VERIFY_REASON="no-block-device"; return 1; fi
     if [ "$(parent_disk "$1")" != "${TARGET_DISK}" ]; then VERIFY_REASON="wrong-parent"; return 1; fi
     if [ "$(blkid_value "$1" PARTLABEL)" != "$2" ]; then VERIFY_REASON="partlabel"; return 1; fi
     _sectors="$(cat "/sys/class/block/${1##*/}/size" 2>/dev/null || echo 0)"
@@ -490,24 +589,62 @@ verify_new_partition() {
 }
 
 # wipe_partition_signatures DEV PARTLABEL MIB: after identity checks,
-# erase stale signatures (LUKS/ext/vfat) left by earlier attempts at
-# this offset, then prove the partition is clean before luksFormat.
+# overwrite the WHOLE partition with zeros, then prove it is clean
+# before luksFormat. Zeroing only the first/last 16MiB (the old
+# behaviour) erased stale LUKS/fs signatures but left the interior
+# untouched: luksFormat does not encrypt unwritten sectors, so old
+# plaintext from a reused stick (or an interrupted attempt) stayed
+# readable raw inside BOOT/SYSTEM/PERSIST, outside the encryption --
+# PERSIST worst of all, since the wizard never opens it after
+# luksFormat. Full overwrite costs minutes on slow USB; that is the
+# price of the summary's promise, and it is announced before CREATE.
+# Honest limit: this is a logical overwrite. Flash wear-leveling may
+# retain old cells no host write can reach; it is not a physical
+# secure-erase guarantee.
 wipe_partition_signatures() {
     verify_new_partition "$1" "$2" "$3" || return 1
+    _sectors="$(cat "/sys/class/block/${1##*/}/size" 2>/dev/null || echo 0)"
+    is_uint "${_sectors}" && [ "${_sectors}" -gt 65536 ] || {
+        VERIFY_REASON="wipe-size-unreadable"; return 1
+    }
     if command -v wipefs >/dev/null 2>&1; then
         wipefs -a "$1" >/dev/null 2>&1 || return 1
     fi
-    # Deterministic fallback/complement: zero first+last 16MiB.
-    # LUKS2 primary AND secondary headers + keyslots live in the
-    # first 16MiB; the tail zeroing clears fs backup superblocks.
-    dd if=/dev/zero of="$1" bs=1048576 count=16 conv=fsync 2>/dev/null || return 1
-    _sectors="$(cat "/sys/class/block/${1##*/}/size" 2>/dev/null || echo 0)"
-    if is_uint "${_sectors}" && [ "${_sectors}" -gt 65536 ]; then
-        dd if=/dev/zero of="$1" bs=1048576 count=16 \
-            seek=$((_sectors / 2048 - 16)) conv=fsync 2>/dev/null || return 1
+    # Every MiB, plus any sub-MiB tail sectors, exactly once. Count
+    # comes from the kernel-reported size verify_new_partition just
+    # bounded against the expected MiB, never from user input.
+    dd if=/dev/zero of="$1" bs=1048576 count=$((_sectors / 2048)) \
+        conv=fsync 2>/dev/null || {
+        VERIFY_REASON="wipe-write-failed"; return 1
+    }
+    if [ $((_sectors % 2048)) -ne 0 ]; then
+        dd if=/dev/zero of="$1" bs=512 count=$((_sectors % 2048)) \
+            seek=$((_sectors - _sectors % 2048)) conv=fsync \
+            2>/dev/null || {
+            VERIFY_REASON="wipe-write-failed"; return 1
+        }
     fi
     sync
-    blockdev --flushbufs "$1" 2>/dev/null || true
+    # A failed flush means the zeros may exist only in page cache;
+    # do not let a cached readback pass as a wiped stick.
+    blockdev --flushbufs "$1" 2>/dev/null || {
+        VERIFY_REASON="wipe-flush-failed"; return 1
+    }
+    # Direct readback of first+middle+last MiB must be all zeros:
+    # the middle sample is what catches a truncated interior wipe
+    # (the exact remanence bug this function now exists to prevent).
+    for _skip in 0 $((_sectors / 16 - 128)) $((_sectors / 8 - 256)); do
+        _nonzero="$(dd if="$1" bs=4096 count=256 skip="${_skip}" \
+            iflag=direct 2>/dev/null | tr -d '\000' | wc -c)"
+        _nonzero="$(printf '%s' "${_nonzero}" | tr -d ' ')"
+        [ "${_nonzero}" = "0" ] || {
+            VERIFY_REASON="wipe-readback-nonzero"; return 1
+        }
+    done
+    # No filesystem/LUKS signature may remain detectable at offset 0.
+    [ -z "$(blkid_value "$1" TYPE)" ] || {
+        VERIFY_REASON="stale-signature-survived-wipe"; return 1
+    }
     cryptsetup isLuks "$1" 2>/dev/null; _isluks_rc=$?
     if [ "${_isluks_rc}" -eq 0 ]; then
         VERIFY_REASON="stale-luks-survived-wipe"; return 1
@@ -556,6 +693,160 @@ copy_verified() {
         _dst_hash="$(sha256sum "$2" 2>/dev/null | awk '{print $1}')"
         [ -n "${_src_hash}" ] && [ "${_src_hash}" = "${_dst_hash}" ] || return 1
     fi
+    return 0
+}
+
+# --- dm-verity + signed manifest (per-install key) ---------------------------
+# Trust model, honestly: the Ed25519 signing key is generated HERE, at
+# provisioning time, and stored ONLY inside the encrypted BOOT partition
+# (0600; the public half also travels in marock-key.cpio.gz, itself inside
+# BOOT, so the boot gate can pin it after the GRUB cryptodisk unlock).
+# That authenticates SYSTEM against anyone who can write the SYSTEM
+# partition but cannot unlock BOOT. It is NOT Mario's offline release
+# key: it cannot prove the squashfs is the one Marock released (the
+# wizard signs whatever installer payload it was handed), and anyone who
+# learns the boot password can unlock BOOT, extract the signing key and
+# re-sign a tampered SYSTEM. Release authenticity still needs the
+# offline ceremony in docs/product/dm-verity.md. Until the Secure boot
+# path actually runs the verity gate, this is generated evidence, not
+# enforced integrity; the wizard nevertheless refuses to provision
+# without it (fail-closed), so no installed USB lacks the payload.
+
+# Tools must exist BEFORE any destructive step: provisioning a SYSTEM
+# without its hash tree/manifest would silently ship unverifiable, and
+# discovering that after luksFormat would strand a half-made disk.
+verity_preflight() {
+    command -v veritysetup >/dev/null 2>&1 || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    command -v od >/dev/null 2>&1 || return 1
+    openssl list -public-key-algorithms 2>/dev/null \
+        | grep -qi 'ed25519' || return 1
+    return 0
+}
+
+is_hex64() {
+    [ "${#1}" -eq 64 ] || return 1
+    case "$1" in *[!0-9a-f]*) return 1 ;; esac
+    return 0
+}
+
+# verity_provision SYSTEM_DIR BOOT_DIR
+# SYSTEM_DIR/live/filesystem.squashfs must already be copied (regular
+# file, never a symlink). Pads it in place to whole 4096 blocks (the
+# padded file is what dm-verity covers; squashfs ignores the trailing
+# zeros), builds live/filesystem.verity, writes manifest v2 +
+# manifest.sig at the SYSTEM root (the gate's default names), and
+# generates the signing keypair directly on BOOT_DIR. Every step is
+# verified before success is reported: full `veritysetup verify`, then
+# signature re-verification with the public key. Any failure returns 1
+# and the caller dies: no marker, no SETUP COMPLETE, retry via BORRAR.
+verity_provision() {
+    _sys_dir="$1"; _boot_dir="$2"
+    _squashfs="${_sys_dir}/live/filesystem.squashfs"
+    _tree="${_sys_dir}/live/filesystem.verity"
+    _manifest="${_sys_dir}/manifest"
+    _sig="${_sys_dir}/manifest.sig"
+    _priv="${_boot_dir}/marock-verity-signing.key"
+    _pub="${_boot_dir}/marock-verity.pubkey.pem"
+    verity_preflight || return 1
+    [ -d "${_sys_dir}/live" ] && [ ! -L "${_sys_dir}/live" ] || return 1
+    [ -d "${_boot_dir}" ] && [ ! -L "${_boot_dir}" ] || return 1
+    [ -f "${_squashfs}" ] && [ ! -L "${_squashfs}" ] || return 1
+    # Refuse every pre-existing output (file or symlink): openssl and
+    # veritysetup would otherwise truncate/follow a planted path, and
+    # a stale manifest from another install must never be re-signed.
+    for _out in "${_tree}" "${_manifest}" "${_sig}" "${_priv}" "${_pub}"; do
+        if [ -e "${_out}" ] || [ -L "${_out}" ]; then
+            return 1
+        fi
+    done
+    _raw_size="$(wc -c < "${_squashfs}" | tr -d ' ')"
+    is_uint "${_raw_size}" && [ "${_raw_size}" -gt 0 ] || return 1
+    _data_blocks=$(((_raw_size + VERITY_BLOCK_SIZE - 1) / VERITY_BLOCK_SIZE))
+    _padded_size=$((_data_blocks * VERITY_BLOCK_SIZE))
+    if [ "${_padded_size}" -gt "${_raw_size}" ]; then
+        head -c $((_padded_size - _raw_size)) /dev/zero >> "${_squashfs}" \
+            || return 1
+    fi
+    [ "$(wc -c < "${_squashfs}" | tr -d ' ')" -eq "${_padded_size}" ] \
+        || return 1
+    # Random per-install salt (public, recorded in the signed manifest;
+    # integrity rests on the signed root hash, not salt secrecy). The
+    # caller already waited on /dev/random before generating secrets.
+    _salt="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    is_hex64 "${_salt}" || return 1
+    _fmt_out="$(veritysetup format --format=1 --hash=sha256 \
+        --data-block-size="${VERITY_BLOCK_SIZE}" \
+        --hash-block-size="${VERITY_BLOCK_SIZE}" \
+        --data-blocks="${_data_blocks}" --salt="${_salt}" \
+        --no-superblock "${_squashfs}" "${_tree}" 2>/dev/null)" || return 1
+    _root_hash="$(printf '%s\n' "${_fmt_out}" \
+        | sed -n 's/^Root hash:[[:space:]]*//p' | head -n 1)"
+    is_hex64 "${_root_hash}" || return 1
+    [ -f "${_tree}" ] && [ ! -L "${_tree}" ] || return 1
+    _tree_size="$(wc -c < "${_tree}" | tr -d ' ')"
+    is_uint "${_tree_size}" && [ "${_tree_size}" -gt 0 ] || return 1
+    # Full userspace verification of tree+data before anything is
+    # signed: a tree that does not verify must never get a signature.
+    veritysetup verify --hash=sha256 \
+        --data-block-size="${VERITY_BLOCK_SIZE}" \
+        --hash-block-size="${VERITY_BLOCK_SIZE}" \
+        --data-blocks="${_data_blocks}" --salt="${_salt}" \
+        --no-superblock "${_squashfs}" "${_tree}" "${_root_hash}" \
+        >/dev/null 2>&1 || return 1
+    _squashfs_sha256="$(sha256sum "${_squashfs}" 2>/dev/null | awk '{print $1}')"
+    is_hex64 "${_squashfs_sha256}" || return 1
+    # Manifest v2: exact key set the initramfs gate allowlists. RELEASE
+    # is per-install, not a Marock release claim; SECURITY_VERSION=1 is
+    # the floor the gate pins by default (anti-rollback beyond that
+    # needs the offline release key / TPM counter, see dm-verity.md).
+    printf '%s\n' \
+        "MAROCK_MANIFEST_VERSION=2" \
+        "RELEASE=per-install-1" \
+        "SECURITY_VERSION=1" \
+        "SQUASHFS_PATH=live/filesystem.squashfs" \
+        "VERITY_PATH=live/filesystem.verity" \
+        "VERITY_ROOT_HASH=${_root_hash}" \
+        "VERITY_SALT_HEX=${_salt}" \
+        "VERITY_DATA_BLOCKS=${_data_blocks}" \
+        "VERITY_DATA_BLOCK_SIZE=${VERITY_BLOCK_SIZE}" \
+        "VERITY_HASH_BLOCK_SIZE=${VERITY_BLOCK_SIZE}" \
+        "VERITY_SUPERBLOCK=0" \
+        "SQUASHFS_SIZE=${_padded_size}" \
+        "VERITY_SIZE=${_tree_size}" \
+        "SQUASHFS_SHA256=${_squashfs_sha256}" \
+        > "${_manifest}" || return 1
+    chmod 644 "${_manifest}" "${_tree}" || return 1
+    # Keypair generated directly on the BOOT filesystem: the private
+    # key's only persistent home is inside encrypted BOOT. Re-check
+    # absence immediately before openssl would truncate the path.
+    if [ -e "${_priv}" ] || [ -L "${_priv}" ] \
+        || [ -e "${_pub}" ] || [ -L "${_pub}" ]; then
+        return 1
+    fi
+    ( umask 077; openssl genpkey -algorithm ED25519 -out "${_priv}" \
+        >/dev/null 2>&1 ) || return 1
+    chmod 600 "${_priv}" || return 1
+    [ -f "${_priv}" ] && [ ! -L "${_priv}" ] && [ -s "${_priv}" ] || return 1
+    openssl pkey -in "${_priv}" -pubout -out "${_pub}" \
+        >/dev/null 2>&1 || return 1
+    chmod 644 "${_pub}" || return 1
+    [ -f "${_pub}" ] && [ ! -L "${_pub}" ] && [ -s "${_pub}" ] || return 1
+    if [ -e "${_sig}" ] || [ -L "${_sig}" ]; then
+        return 1
+    fi
+    ( umask 077; openssl pkeyutl -sign -inkey "${_priv}" -rawin \
+        -in "${_manifest}" -out "${_sig}" >/dev/null 2>&1 ) || return 1
+    chmod 644 "${_sig}" || return 1
+    # Raw Ed25519 signature is exactly 64 bytes; re-verify with the
+    # public half exactly as the boot gate will.
+    [ "$(wc -c < "${_sig}" | tr -d ' ')" -eq 64 ] || return 1
+    openssl pkeyutl -verify -pubin -inkey "${_pub}" -rawin \
+        -in "${_manifest}" -sigfile "${_sig}" >/dev/null 2>&1 || return 1
+    VERITY_ROOT_HASH="${_root_hash}"
+    VERITY_PUBKEY_SHA256="$(sha256sum "${_pub}" 2>/dev/null | awk '{print $1}')"
+    is_hex64 "${VERITY_PUBKEY_SHA256}" || return 1
     return 0
 }
 
@@ -615,9 +906,15 @@ main() {
         say "[dry-run] would locate MAROCKLIVE, check free space > $((BOOT_MIB + SYSTEM_MIB)) MiB"
         say "[dry-run] would prompt boot password (twice, echo off, strength-checked)"
         say "[dry-run] would create p3 BOOT ${BOOT_MIB}MiB LUKS2 PBKDF2+Argon2id, p4 SYSTEM ${SYSTEM_MIB}MiB LUKS2 Argon2id keyfile"
-        say "[dry-run] would copy kernel/initrd/squashfs, write locked menu, point ESP Secure entry at BOOT UUID"
+        say "[dry-run] would copy kernel/initrd/squashfs, generate dm-verity tree + signed manifest v2 (per-install Ed25519 key only inside encrypted BOOT), write locked menu, point ESP Secure entry at BOOT UUID"
         return 0
     fi
+
+    # Fail closed BEFORE prompts/partitioning if the initramfs lacks
+    # the verity tooling: never provision an unverifiable SYSTEM, and
+    # never discover it halfway through a destructive install.
+    verity_preflight \
+        || die "faltan veritysetup/openssl (Ed25519) en el initramfs; no se aprovisiona un SYSTEM sin dm-verity/manifiesto firmado y no se modifico la USB"
 
     find_installer
     disk="${TARGET_DISK}"; live_dev="${LIVE_DEV}"
@@ -720,6 +1017,8 @@ main() {
     say "      Identidad:          ${DISK_IDENTITY}"
     say "      BOOT cifrado:       ${BOOT_MIB} MiB"
     say "      SYSTEM cifrado:     ${SYSTEM_MIB} MiB"
+    say "      Integridad:         dm-verity + manifiesto firmado"
+    say "                          (llave de firma solo dentro de BOOT)"
     if [ -n "${recovery_pass}" ]; then
         say "      Recuperacion:       si (guardada offline por ti)"
     else
@@ -735,9 +1034,16 @@ main() {
         say "      Nota: ya borraste las particiones Marock interrumpidas"
         say "      con BORRAR; cancelar ahora no las restaura."
     fi
-    say "      No se borran las particiones del instalador. El espacio"
-    say "      libre que ocupen BOOT/SYSTEM/PERSIST se sobrescribe"
-    say "      (incluidos restos de intentos anteriores en ese hueco)."
+    say "      No se borran las particiones del instalador. BOOT, SYSTEM"
+    say "      y PERSIST se sobrescriben enteras con ceros antes de"
+    say "      cifrarlas (incluidos restos de intentos anteriores en"
+    say "      ese hueco); en una USB lenta eso anade varios minutos."
+    say "      Es sobrescritura logica: el wear-leveling de la memoria"
+    say "      flash puede retener celdas viejas inalcanzables, asi que"
+    say "      no es una garantia de borrado fisico de una USB usada."
+    say "      El espacio libre fuera de esas particiones no se toca."
+    say "      Ese espacio puede conservar datos viejos recuperables"
+    say "      de una USB reutilizada; no se promete su borrado."
     say "      Conecta la corriente y no retires la USB hasta terminar."
     ask "      Escribe CREATE para instalar, o Enter para cancelar: " confirm
     if [ "${confirm}" != "CREATE" ]; then
@@ -784,8 +1090,8 @@ main() {
     persist_dev="$(partition_dev "${disk}" 5)"
     _i=0
     while [ "${_i}" -lt 15 ]; do
-        if [ -b "${boot_dev}" ] && [ -b "${system_dev}" ] \
-            && { [ "${persist_mib}" -eq 0 ] || [ -b "${persist_dev}" ]; }; then
+        if is_block_dev "${boot_dev}" && is_block_dev "${system_dev}" \
+            && { [ "${persist_mib}" -eq 0 ] || is_block_dev "${persist_dev}"; }; then
             break
         fi
         sleep 1; _i=$((_i + 1))
@@ -798,15 +1104,18 @@ main() {
         wait_verify_partition "${persist_dev}" MAROCK-PERSIST "${persist_mib}" \
             || die "la particion PERSIST creada no verifica (dispositivo/partlabel/tamano)"
     fi
-    # Erase stale signatures from previous attempts at these offsets
-    # (identity already proven above) before any luksFormat.
+    # Overwrite each new partition ENTIRELY (identity already proven
+    # above) before any luksFormat, so no old plaintext survives in
+    # unwritten sectors inside the encrypted volumes. Slow on USB.
+    say "      Sobrescribiendo BOOT/SYSTEM enteras con ceros antes de"
+    say "      cifrar (varios minutos en USB lenta; no desconectes)..."
     wipe_partition_signatures "${boot_dev}" MAROCK-BOOT "${BOOT_MIB}" \
-        || die "no se pudieron limpiar firmas viejas en BOOT (${VERIFY_REASON})"
+        || die "no se pudo sobrescribir por completo BOOT (${VERIFY_REASON})"
     wipe_partition_signatures "${system_dev}" MAROCK-SYSTEM "${SYSTEM_MIB}" \
-        || die "no se pudieron limpiar firmas viejas en SYSTEM (${VERIFY_REASON})"
+        || die "no se pudo sobrescribir por completo SYSTEM (${VERIFY_REASON})"
     if [ "${persist_mib}" -gt 0 ]; then
         wipe_partition_signatures "${persist_dev}" MAROCK-PERSIST "${persist_mib}" \
-            || die "no se pudieron limpiar firmas viejas en PERSIST (${VERIFY_REASON})"
+            || die "no se pudo sobrescribir por completo PERSIST (${VERIFY_REASON})"
     fi
     PHASE=formatting
 
@@ -904,37 +1213,12 @@ main() {
     copy_verified /run/marock-live/live/initrd.img /run/marock-boot/initrd.img \
         "${BOOT_MIB}" || die "initrd copy failed or oversized"
     mkdir -p /run/marock-boot/grub || die "cannot create BOOT grub dir"
-    # Keyfile travels as an extra initrd cpio loaded by GRUB from inside the
-    # encrypted BOOT partition: single password typed once (at GRUB), never
-    # on the kernel cmdline.
-    private_dir "${work}/keycpio" || die "keycpio dir inseguro"
-    private_dir "${work}/keycpio/marock" || die "keycpio dir inseguro"
-    write_secret_file "${work}/keycpio/marock/system.keyfile" \
-        < "${work}/system.keyfile" \
-        || die "keyfile copy failed"
-    # No find|cpio|gzip pipeline: without pipefail a cpio failure is
-    # masked by gzip rc=0 and Secure could never unlock SYSTEM.
-    (cd "${work}/keycpio" && printf '%s\n' marock marock/system.keyfile \
-        | cpio -o -H newc 2>/dev/null) > "${work}/marock-key.cpio" \
-        || die "key cpio failed"
-    [ -s "${work}/marock-key.cpio" ] || die "key cpio empty"
-    cpio -t < "${work}/marock-key.cpio" 2>/dev/null \
-        | grep -qx 'marock/system.keyfile' \
-        || die "key cpio does not contain marock/system.keyfile"
-    gzip -9 -c "${work}/marock-key.cpio" > /run/marock-boot/marock-key.cpio.gz \
-        || die "key cpio gzip failed"
-    [ -s /run/marock-boot/marock-key.cpio.gz ] || die "key cpio empty"
-    gzip -t /run/marock-boot/marock-key.cpio.gz 2>/dev/null \
-        || die "key cpio gzip corrupt"
-    write_boot_grub_cfg "${system_uuid}" > /run/marock-boot/grub/grub.cfg \
-        || die "BOOT grub.cfg write failed"
-    grep -q "marock.system_uuid=${system_uuid}" /run/marock-boot/grub/grub.cfg \
-        || die "BOOT grub.cfg does not carry the SYSTEM UUID"
-    cp /run/marock-live/marock/security-policy.json /run/marock-boot/ 2>/dev/null || true
-    sync
-    umount /run/marock-boot || die "BOOT umount failed"
-    cryptsetup close marock-boot || die "BOOT close failed"
 
+    # SYSTEM is populated while BOOT is still mounted: the verity
+    # signing key is generated directly on BOOT and signs the manifest
+    # for the squashfs just copied into SYSTEM. BOOT closes only after
+    # tree + manifest + signature verify (fail-closed: any verity
+    # failure dies here, before the ESP marker / SETUP COMPLETE).
     cryptsetup open --key-file "${work}/system.keyfile" --keyfile-size 64 "${system_dev}" \
         marock-system || die "cannot open SYSTEM"
     mke2fs -F -b 4096 -L MAROCKSYS /dev/mapper/marock-system \
@@ -946,9 +1230,64 @@ main() {
     copy_verified /run/marock-live/live/filesystem.squashfs \
         /run/marock-system/live/filesystem.squashfs "${SYSTEM_MIB}" \
         || die "squashfs copy failed or oversized"
+    say "      Generando arbol dm-verity + manifiesto firmado (verificacion completa)..."
+    verity_provision /run/marock-system /run/marock-boot \
+        || die "dm-verity/manifiesto firmado fallo; no se entrega un SYSTEM sin verificar"
+    say "      dm-verity root hash: ${VERITY_ROOT_HASH}"
+    say "      Llave publica de verificacion (sha256): ${VERITY_PUBKEY_SHA256}"
+    sync
+
+    # Keyfile travels as an extra initrd cpio loaded by GRUB from inside the
+    # encrypted BOOT partition: single password typed once (at GRUB), never
+    # on the kernel cmdline. The verity PUBLIC key rides along so the boot
+    # gate can pin it from encrypted BOOT; the private signing key never
+    # enters the cpio (it would be loaded into RAM on every boot).
+    private_dir "${work}/keycpio" || die "keycpio dir inseguro"
+    private_dir "${work}/keycpio/marock" || die "keycpio dir inseguro"
+    write_secret_file "${work}/keycpio/marock/system.keyfile" \
+        < "${work}/system.keyfile" \
+        || die "keyfile copy failed"
+    copy_verified /run/marock-boot/marock-verity.pubkey.pem \
+        "${work}/keycpio/marock/verity.pubkey.pem" 1 \
+        || die "verity pubkey copy failed"
+    # No find|cpio|gzip pipeline: without pipefail a cpio failure is
+    # masked by gzip rc=0 and Secure could never unlock SYSTEM.
+    (cd "${work}/keycpio" && printf '%s\n' marock marock/system.keyfile \
+        marock/verity.pubkey.pem \
+        | cpio -o -H newc 2>/dev/null) > "${work}/marock-key.cpio" \
+        || die "key cpio failed"
+    [ -s "${work}/marock-key.cpio" ] || die "key cpio empty"
+    cpio -t < "${work}/marock-key.cpio" 2>/dev/null \
+        | grep -qx 'marock/system.keyfile' \
+        || die "key cpio does not contain marock/system.keyfile"
+    cpio -t < "${work}/marock-key.cpio" 2>/dev/null \
+        | grep -qx 'marock/verity.pubkey.pem' \
+        || die "key cpio does not contain marock/verity.pubkey.pem"
+    gzip -9 -c "${work}/marock-key.cpio" > /run/marock-boot/marock-key.cpio.gz \
+        || die "key cpio gzip failed"
+    [ -s /run/marock-boot/marock-key.cpio.gz ] || die "key cpio empty"
+    gzip -t /run/marock-boot/marock-key.cpio.gz 2>/dev/null \
+        || die "key cpio gzip corrupt"
+    # The uncompressed cpio is a plaintext copy of the SYSTEM keyfile:
+    # shred it (and the keycpio staging copy) as soon as the encrypted
+    # BOOT copy exists, not only in cleanup at poweroff.
+    shred -u "${work}/marock-key.cpio" \
+        "${work}/keycpio/marock/system.keyfile" 2>/dev/null || true
+    rm -f "${work}/marock-key.cpio" \
+        "${work}/keycpio/marock/system.keyfile" \
+        "${work}/keycpio/marock/verity.pubkey.pem"
+    [ ! -e "${work}/marock-key.cpio" ] \
+        || die "plaintext key cpio could not be removed"
+    write_boot_grub_cfg "${system_uuid}" > /run/marock-boot/grub/grub.cfg \
+        || die "BOOT grub.cfg write failed"
+    grep -q "marock.system_uuid=${system_uuid}" /run/marock-boot/grub/grub.cfg \
+        || die "BOOT grub.cfg does not carry the SYSTEM UUID"
+    cp /run/marock-live/marock/security-policy.json /run/marock-boot/ 2>/dev/null || true
     sync
     umount /run/marock-system || die "SYSTEM umount failed"
     cryptsetup close marock-system || die "SYSTEM close failed"
+    umount /run/marock-boot || die "BOOT umount failed"
+    cryptsetup close marock-boot || die "BOOT close failed"
     umount /run/marock-live || die "installer live umount failed"
 
     PHASE=finalizing
@@ -1012,9 +1351,9 @@ provision_partitions() {
     # Defence in depth: this function is the destructive core, so it
     # re-checks its own inputs instead of trusting the caller.
     [ "${_disk}" = "${TARGET_DISK}" ] || return 1
-    [ -b "${_disk}" ] && [ ! -L "${_disk}" ] || return 1
+    is_block_dev "${_disk}" && [ ! -L "${_disk}" ] || return 1
     is_uint "${_persist_mib}" && [ "${#_persist_mib}" -le 6 ] || return 1
-    [ ! -b "$(partition_dev "${_disk}" 3)" ] || return 1
+    ! is_block_dev "$(partition_dev "${_disk}" 3)" || return 1
     # The flashed image is ~2.8 GiB on a larger stick: GPT backup header
     # sits at the image end and parted refuses partitions beyond it.
     # Relocate backup GPT to the real end of disk first (fdisk expert e).
@@ -1093,7 +1432,7 @@ EOF
     cat <<EOF
 menuentry "Marock Linux (Secure Mode)" --unrestricted --class marock {
     echo "Marock Secure Mode: unlocking SYSTEM with keyfile from encrypted BOOT..."
-    linux /vmlinuz boot=live config live-media=/dev/mapper/marock-system nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace lockdown=integrity iommu=force pti=on debugfs=off marock.mode=secure marock.system_uuid=${_system_uuid} quiet
+    linux /vmlinuz boot=live config live-media=/dev/mapper/marock-system nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace lockdown=integrity iommu=force pti=on debugfs=off panic=0 marock.mode=secure marock.system_uuid=${_system_uuid} marock.require_verity=1 marock.require_manifest=1 quiet
     initrd /initrd.img /marock-key.cpio.gz
 }
 menuentry "Power off" --unrestricted { halt }

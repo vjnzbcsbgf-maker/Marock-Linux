@@ -1,6 +1,7 @@
 # Marock — Auditoría de anonimato Tor (fingerprint vs Tails)
 
-> Agente 37/80, 2026-12-17. Alcance: `torrc` snippet, guards, timing y
+> Agente 37/80, 2026-12-17; estado revisado 2026-12-18 contra el árbol
+> (0.3.0-experimental, Tails 7.19.1). Alcance: `torrc` snippet, guards, timing y
 > las funciones Tor de Marock que pueden hacer a un usuario Marock
 > distinguible de un usuario Tails stock. No es una auditoría de Tor ni
 > de Tails; es una auditoría de **nuestras divergencias**.
@@ -34,18 +35,18 @@ pantalla de bienvenida lo levanta). Defaults Debian: ControlSocket
 /run/tor/control, CookieAuthentication 1, cookie
 /run/tor/control.authcookie.
 
-## 2. Hallazgo crítico funcional (fuera de mi alcance, para el integrador)
+## 2. Puerto de control: hallazgo cerrado en código (2026-12-18)
 
-**Marock habla al puerto de control equivocado.** `torctl.py`
-(`CONTROL_PORT = 9051`) y `marock-tor-rotate` (9051) apuntan al puerto
-clásico de Tor Browser, pero Tails stock escucha en **9052** (verificado
-en el torrc extraído y en el arranque real: «Opened Control listener
-connection on 127.0.0.1:9052»). Nada en el árbol abre 9051. Resultado
-probable en hardware real: la app Tor, la rotación, el pinning y el
-estado Tor fallan al conectar, aunque los tests unitarios (con control
-falso) pasen. Corrección sugerida: 9052 en ambos sitios + test que
-contraste el puerto contra el torrc stock esperado. No lo cambié porque
-mi alcance era el snippet y este documento.
+El hallazgo original era real: `torctl.py` y `marock-tor-rotate`
+apuntaban a 9051 (puerto clásico de Tor Browser) mientras Tails stock
+escucha en **9052** (verificado en el torrc extraído y en arranque real:
+«Opened Control listener connection on 127.0.0.1:9052»). **Ya está
+corregido en el árbol**: `CONTROL_PORT = 9052` en `torctl.py` y
+`create_connection(("127.0.0.1", 9052))` en `marock-tor-rotate`.
+No re-reportarlo como abierto. Lo que sigue sin evidencia es el
+funcionamiento en sesión GNOME real en la Lenovo (ver §7.6); un test
+que contraste el puerto contra el torrc stock esperado sigue siendo
+útil como guarda anti-regresión en cada bump de Tails.
 
 ## 3. Snippet `99-marock.conf`: antes vs después
 
@@ -132,13 +133,13 @@ sin maquillaje:
    en el guard/ISP ve circuitos nuevos con cadencia de reloj
    (3/5/10 min según perfil), algo que un cliente Tails stock no hace.
    Además rotar seguido aumenta la probabilidad de tocar un exit
-   hostil y enlaza actividad por timing. Los perfiles Blindado (10),
-   Lockdown (5), Anti-ISP (10) y Ubicación cambiante (3) lo activan por
-   defecto al aplicar el perfil: «más rotación» se vende como «más
-   seguridad» y en anonimato es al revés. Recomendación: rotación 0 en
-   todos los perfiles salvo Ubicación cambiante (con su advertencia),
-   jitter aleatorio ±25 % si se mantiene, y mínimo recomendado 10 min
-   aplicado también en perfiles, no solo en la GUI.
+   hostil y enlaza actividad por timing. **Corregido en parte
+   (2026-12-18):** Blindado, Lockdown y Anti-ISP ya aplican rotación 0
+   («Tor automático sin rotación forzada»); solo Ubicación cambiante
+   mantiene 3 min + salida aleatoria, con advertencia explícita de que
+   reduce el anonimato. Sigue pendiente: jitter aleatorio ±25 % si se
+   conserva la función y un mínimo recomendado (p. ej. 10 min) también
+   en perfiles/GUI — hoy `set_rotation` acepta 1..1440 sin suelo.
 2. **Relay aleatorio uniforme top-300.** Tor elige exits ponderando por
    ancho de banda; Marock elige uniforme entre los 300 de más banda.
    La distribución resultante sobre-representa exits medianos del top
@@ -171,6 +172,42 @@ sin maquillaje:
    bootstrap: queda como prueba pendiente en Lenovo (captura de tiempos
    y destinos de directorio/guard en ambos sistemas, misma red).
 
+## 5bis. Presencia (G-04 reabierta): no protege aún el pinning
+
+Fijar relay/país de entrada o salida, relay aleatorio y bridges son
+acciones de desprotección en `marock-agentd` y exigen confirmación de
+presencia. Pero esa confirmación **no debe citarse como cerrada**: la
+auditoría 300 demostró que el código viajaba en claro en una
+notificación D-Bus capturable por cualquier proceso uid 1000 vía
+`BecomeMonitor`/eavesdrop del bus de sesión (ver `grietas.md` G-04).
+El árbol ya ordena GUI Marock verificada → tty y deja la notificación
+como aviso sin código (con guarda de que el aviso no contiene el
+código); en el canal GUI el código viaja solo por el socket de
+`marock-agentd` al peer verificado (python del sistema + script
+root-owned de la allowlist + entorno sin inyección + sin tracer), que
+debe mostrarlo para que el usuario lo teclee, nunca auto-responder.
+Aun así faltan: (1) test con bus de sesión real que intente
+`BecomeMonitor` como uid 1000 y pruebe que el código no es
+capturable; (2) corregir la suite que aún codifica el canal inseguro
+— `test_channel_order_and_gui_gate` **falla hoy** (espera
+`notification`, el código devuelve `gui`; verificado 2026-12-18,
+22 tests, 1 fallo); (3) evidencia en GNOME real en la Lenovo (la tty
+puede no verse desde Wayland: si ningún canal entrega, debe fallar
+cerrado, nunca volver a la notificación con código). Límite residual
+documentado en el propio daemon: quien lance la GUI real obtiene
+ventana, no auto-confirmación, pero ptrace sobre su propio hijo GUI
+tras la verificación sigue fuera del modelo.
+
+Dos huecos de presencia que sí afectan al anonimato y no están en
+G-04: **activar** la rotación (`tor_set_rotation` con minutos > 0) no
+exige confirmación — solo la exige desactivarla (minutos = 0), al
+tratarse como «desproteger» — y `tor_new_identity` (NEWNYM) tampoco.
+Un proceso uid 1000 comprometido puede por tanto imponer la cadencia
+exacta de §5.1 sin presencia humana, aunque no pueda pinnear relays.
+Hasta que activar rotación/NEWNYM repetido exija presencia o un
+rate-limit propio, no afirmar que «desanonimizar vía agentd requiere
+presencia»: requiere presencia para pinnear/bridges, no para rotar.
+
 ## 6. Qué no afirmar
 
 - «Más anónimo que Tails»: falso con rotación/pinning activos y no
@@ -187,10 +224,10 @@ sin maquillaje:
 
 ## 7. Recomendaciones priorizadas
 
-1. **Corregir el puerto de control 9051 → 9052** en torctl y rotate
-   (funcional; sin esto la suite Tor no habla con Tor en Tails real).
-2. Rotación 0 por defecto en perfiles Blindado/Lockdown/Anti-ISP;
-   jitter si se conserva la función; mínimo 10 min también en perfiles.
+1. ~~Corregir el puerto de control 9051 → 9052~~ — hecho en código
+   (§2); falta evidencia en Lenovo y guarda anti-regresión por bump.
+2. ~~Rotación 0 en Blindado/Lockdown/Anti-ISP~~ — hecho (§5.1);
+   pendiente jitter y suelo mínimo si se conserva la rotación.
 3. Retirar o endurecer el pin/aleatorio de **entrada** (guard).
 4. «Volver a automático» que restaure de verdad todo (nodos + rotación
    + bridges) o renombrarlo.
@@ -199,3 +236,7 @@ sin maquillaje:
 6. Captura comparativa stock vs Marock en la Lenovo (bootstrap,
    destinos, cadencia de circuitos con y sin rotación) antes de
    cualquier claim de indistinguibilidad.
+7. Presencia también al **activar** rotación (minutos > 0) y
+   rate-limit/presencia para NEWNYM repetido (§5bis); cerrar G-04
+   con test de bus real + suite corregida + evidencia GNOME/Lenovo
+   antes de citar la confirmación como protección del pinning.

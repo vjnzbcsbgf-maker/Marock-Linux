@@ -125,6 +125,33 @@ else
   echo "SKIP: veritysetup not available"
 fi
 
+# 10. G-31 regression: MAROCKLIVE is FAT32, its blkid UUID is the short
+# XXXX-XXXX serial; secure-unlock must accept/write it verbatim. This
+# suite is the wired-in coverage (the installer test stub still returns
+# a long UUID a FAT volume never produces).
+expect_ok sh "$here/tests/test-secure-unlock-live-uuid.sh"
+
+# 11. Signing refuses symlinked key/manifest/output (a key symlink
+# outside the repo pointing inside it must not defeat the repo check).
+ln -s "$tmp/key.pem" "$tmp/key-link.pem"
+expect_fail "$here/sign-manifest.sh" "$tmp/manifest.json" \
+  "$tmp/key-link.pem" "$tmp/link.sig"
+ln -s "$tmp/manifest.json" "$tmp/manifest-link.json"
+expect_fail "$here/sign-manifest.sh" "$tmp/manifest-link.json" \
+  "$tmp/key.pem" "$tmp/link.sig"
+ln -s "$tmp/victim" "$tmp/out-link.sig"
+expect_fail "$here/sign-manifest.sh" "$tmp/manifest.json" \
+  "$tmp/key.pem" "$tmp/out-link.sig"
+
+# 12. Anti-rollback floor arithmetic must not wrap: an over-long pinned
+# minimum or stored floor is refused, never silently weakened.
+expect_fail "$here/verify-manifest.sh" \
+  --min-security-version 99999999999999999999 \
+  "$tmp/manifest.json" "$tmp/manifest.sig" "$tmp/key.pub"
+printf '99999999999999999999\n' > "$tmp/floor-huge"
+expect_fail "$here/verify-manifest.sh" --floor-file "$tmp/floor-huge" \
+  "$tmp/manifest.json" "$tmp/manifest.sig" "$tmp/key.pub"
+
 echo "----"
 echo "passed=$pass failed=$fail"
 [[ "$fail" -eq 0 ]]

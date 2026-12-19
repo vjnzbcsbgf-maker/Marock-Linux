@@ -237,16 +237,54 @@ class TestSignature(VerifyCase):
                         "-rawin", "-in", self.sums, "-out", sig],
                        check=True, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
+        fp = verify.pubkey_fingerprint(pub)
+        # Sin huella confirmada: firma válida pero NO ok-signed.
         r = verify.verify_image(self.iso, sums_path=self.sums,
                                 sig_path=sig, pubkey_path=pub)
+        self.assertEqual(r["verdict"], "ok-unsigned", r["checks"])
+        self.assertTrue(r["signature_valid"])
+        self.assertFalse(r["signed"])
+        # Huella errónea: fail aunque la firma verifique.
+        r = verify.verify_image(self.iso, sums_path=self.sums,
+                                sig_path=sig, pubkey_path=pub,
+                                expected_fingerprint="0" * 64)
+        self.assertEqual(r["verdict"], "fail", r["checks"])
+        # Huella confirmada: ok-signed.
+        r = verify.verify_image(self.iso, sums_path=self.sums,
+                                sig_path=sig, pubkey_path=pub,
+                                expected_fingerprint=fp)
         self.assertEqual(r["verdict"], "ok-signed", r["checks"])
+        self.assertTrue(r["signed"])
         # Manipular el sums tras firmar: firma inválida -> fail.
         self.write_sums({"marock-linux.iso": "0" * 64})
         r = verify.verify_image(self.iso, sums_path=self.sums,
-                                sig_path=sig, pubkey_path=pub)
+                                sig_path=sig, pubkey_path=pub,
+                                expected_fingerprint=fp)
         self.assertEqual(r["verdict"], "fail")
         self.assertTrue(any("INVÁLIDA" in c["title"]
                             for c in r["checks"]))
+
+    def test_signed_sums_without_image_is_not_ok_signed(self):
+        if not _openssl():
+            self.skipTest("sin openssl")
+        priv, pub = self._keypair()
+        # Sums firmado válido, pero sin entrada para esta imagen;
+        # el hash pegado coincide. No debe dar ok-signed.
+        self.write_sums({"otra-imagen.iso": "1" * 64})
+        sig = self.sums + ".sig"
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", priv,
+                        "-rawin", "-in", self.sums, "-out", sig],
+                       check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        fp = verify.pubkey_fingerprint(pub)
+        r = verify.verify_image(self.iso,
+                                expected_sha256=self.digest,
+                                sums_path=self.sums, sig_path=sig,
+                                pubkey_path=pub,
+                                expected_fingerprint=fp)
+        self.assertEqual(r["verdict"], "ok-unsigned", r["checks"])
+        self.assertTrue(r["signature_valid"])
+        self.assertFalse(r["signed"])
 
 
 def _openssl():
@@ -285,7 +323,7 @@ class TestGuiAndDesktop(unittest.TestCase):
         with open(DESKTOP) as fh:
             text = fh.read()
         for needle in ("Name=Marock Verify", "Name[en]=",
-                       "Exec=marock-verify", "Categories=System;Security;"):
+                       "Exec=/usr/bin/python3 -I /usr/local/bin/marock-verify", "Categories=System;Security;"):
             self.assertIn(needle, text)
 
     def test_no_network_or_daemon_in_backend(self):

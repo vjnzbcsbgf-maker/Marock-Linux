@@ -74,12 +74,41 @@ expect_fail "$tool" verify "$esp" "$work/bad3"
 tac "$manifest" >"$work/bad4"
 expect_fail "$tool" verify "$esp" "$work/bad4"
 
-# Empty ESP: manifest is empty, verify passes; adding a file then fails.
+# Empty ESP / empty manifest must FAIL closed: a wiped ESP plus a
+# truncated manifest must never report ok to someone about to type the
+# boot passphrase.
 mkdir "$work/empty"
-expect_ok "$tool" generate "$work/empty" "$work/empty.sha256"
-expect_ok "$tool" verify "$work/empty" "$work/empty.sha256"
-printf 'x' >"$work/empty/new.efi"
+expect_fail "$tool" generate "$work/empty" "$work/empty.sha256"
+: >"$work/empty.sha256"
 expect_fail "$tool" verify "$work/empty" "$work/empty.sha256"
+expect_fail "$tool" verify "$esp" "$work/empty.sha256"
+
+# Non-regular entry (fifo) is not a faithful FAT ESP tree.
+mkfifo "$esp/EFI/BOOT/evilfifo"
+expect_fail "$tool" verify "$esp" "$manifest"
+expect_fail "$tool" generate "$esp" "$work/fifo.sha256"
+rm "$esp/EFI/BOOT/evilfifo"
+expect_ok "$tool" verify "$esp" "$manifest"
+
+# A manifest symlink pointing inside the ESP is still self-stored.
+cp "$manifest" "$esp/inside.sha256"
+ln -s "$esp/inside.sha256" "$work/link.sha256"
+expect_fail "$tool" verify "$esp" "$work/link.sha256"
+rm "$esp/inside.sha256" "$work/link.sha256"
+
+# A filename starting with a space is representable and must round-trip:
+# generate used to emit manifests its own verify rejected.
+printf 'spaced' >"$esp/EFI/BOOT/ leading.txt"
+expect_ok "$tool" generate "$esp" "$work/spaced.sha256"
+expect_ok "$tool" verify "$esp" "$work/spaced.sha256"
+rm "$esp/EFI/BOOT/ leading.txt"
+
+# Case-insensitive duplicates cannot exist on a FAT ESP.
+printf 'upper' >"$esp/EFI/BOOT/CASE.txt"
+printf 'lower' >"$esp/EFI/BOOT/case.txt"
+expect_fail "$tool" generate "$esp" "$work/case.sha256"
+rm "$esp/EFI/BOOT/CASE.txt" "$esp/EFI/BOOT/case.txt"
+expect_ok "$tool" verify "$esp" "$manifest"
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [[ "$fail" -eq 0 ]]

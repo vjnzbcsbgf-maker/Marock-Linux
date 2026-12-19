@@ -176,7 +176,7 @@ class KillswitchTests(unittest.TestCase):
         with open(DESKTOP) as fh:
             desktop = fh.read()
         self.assertIn("Name=Marock Killswitch", desktop)
-        self.assertIn("Exec=marock-killswitch", desktop)
+        self.assertIn("Exec=/usr/bin/python3 -I /usr/local/bin/marock-killswitch", desktop)
         self.assertIn("Categories=System;Security;Network;", desktop)
         with open(UNIT) as fh:
             self.assertIn("ExecStart=/usr/local/sbin/"

@@ -19,7 +19,11 @@ Usage: fetch-verify.sh [--dry-run] [--force] [--skip-pgp]
   --dry-run   print what would happen, download nothing
   --force     re-download even if a verified ISO is already cached
   --skip-pgp  skip the OpenPGP check (SHA-256/IDF check still enforced);
-              the skip is recorded in the verification manifest
+              the skip is recorded in the verification manifest.
+              Dual gate (grietas G-19): also requires
+              MAROCK_ALLOW_SKIP_PGP=1 in the environment, so a stray
+              flag copied into CI/a release command cannot silently
+              drop the signature check. Never for release builds.
 EOF
 }
 
@@ -40,6 +44,11 @@ for arg in "${REMAINING_ARGS[@]}"; do
         *) die "unknown argument: ${arg} (see --help)" ;;
     esac
 done
+
+# G-19 dual gate, checked before any network/download work.
+if [ "${SKIP_PGP}" = "1" ] && [ "${MAROCK_ALLOW_SKIP_PGP:-0}" != "1" ]; then
+    die "--skip-pgp requires MAROCK_ALLOW_SKIP_PGP=1 as well (dual gate, grietas G-19); refusing to skip OpenPGP"
+fi
 
 require_cmd curl jq sha256sum gpg awk
 
@@ -72,13 +81,16 @@ CURL_HTTPS=(--proto '=https' --proto-redir '=https'
 # download_small URL DEST — atomic (tmp + mv): an interrupted or failed
 # fetch never destroys a previously good copy.
 download_small() {
-    local url="$1" dest="$2" tmp="${2}.tmp.$$"
-    rm -f -- "${tmp}"
+    local url="$1" dest="$2" tmp
+    # mktemp (not predictable $$): a planted symlink at a guessed tmp
+    # path must not redirect the write. Cap size: IDF/sig/key are all
+    # well under 16 MiB; an unbounded "small" download is a disk-fill.
+    tmp="$(mktemp "${dest}.tmp.XXXXXX")"
     # --retry-max-time caps total retry wait: a hostile/broken server
     # answering 503 + Retry-After: 3600 must not sleep an hour.
     # No --retry-delay: it would disable curl's exponential backoff.
     if ! curl -fsSL "${CURL_HTTPS[@]}" --retry 4 --retry-max-time 90 \
-            --max-time 60 -o "${tmp}" "${url}"; then
+            --max-time 60 --max-filesize 16777216 -o "${tmp}" "${url}"; then
         rm -f -- "${tmp}"
         die "download failed: ${url}"
     fi
@@ -99,9 +111,10 @@ verify_pgp() {
         || die "signing key fingerprint '${key_fpr}' != pinned '${TAILS_SIGNING_KEY_FPR}'; refusing"
     gnupg_home="$(mktemp -d "${MAROCK_CACHE_DIR}/.gnupg.XXXXXX")"
     chmod 700 "${gnupg_home}"
-    status_log="${MAROCK_CACHE_DIR}/gpg-verify.log"
+    status_log="$(mktemp "${MAROCK_CACHE_DIR}/.gpg-verify.XXXXXX.log")"
     GNUPGHOME="${gnupg_home}" gpg --batch --quiet --import "${key}" \
-        || { rm -rf -- "${gnupg_home}"; die "gpg import of signing key failed"; }
+        || { rm -rf -- "${gnupg_home}"; rm -f -- "${status_log}";
+             die "gpg import of signing key failed"; }
     if ! GNUPGHOME="${gnupg_home}" gpg --batch --status-fd 1 \
             --verify "${sig}" "${iso}" >"${status_log}" 2>&1; then
         cat "${status_log}" >&2
@@ -111,10 +124,15 @@ verify_pgp() {
     rm -rf -- "${gnupg_home}"
     valid_primary="$(awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" {print $NF; exit}' \
         "${status_log}")"
-    [ -n "${valid_primary}" ] \
-        || die "gpg exited 0 but no VALIDSIG in status output; see .cache/gpg-verify.log"
-    [ "${valid_primary}" = "${TAILS_SIGNING_KEY_FPR}" ] \
-        || die "VALIDSIG primary key '${valid_primary}' != pinned '${TAILS_SIGNING_KEY_FPR}'; refusing"
+    if [ -z "${valid_primary}" ]; then
+        cat "${status_log}" >&2; rm -f -- "${status_log}"
+        die "gpg exited 0 but no VALIDSIG in status output"
+    fi
+    if [ "${valid_primary}" != "${TAILS_SIGNING_KEY_FPR}" ]; then
+        cat "${status_log}" >&2; rm -f -- "${status_log}"
+        die "VALIDSIG primary key '${valid_primary}' != pinned '${TAILS_SIGNING_KEY_FPR}'; refusing"
+    fi
+    rm -f -- "${status_log}"
     log "OpenPGP signature VALID (primary key ${TAILS_SIGNING_KEY_FPR})"
 }
 
@@ -172,6 +190,10 @@ else
     attempt=1
     max_attempts=5
     while :; do
+        # curl -o follows symlinks: a planted .part symlink would make
+        # the download overwrite its target. Refuse, never follow.
+        [ ! -L "${part}" ] \
+            || die "refusing symlinked .part download file: ${part}"
         # A complete-but-corrupt or oversized .part can never heal by
         # resuming; drop it and start fresh instead of looping forever.
         if [ -f "${part}" ]; then
@@ -233,6 +255,7 @@ else
 fi
 
 # --- 4. Verification manifest ---------------------------------------------
+manifest_tmp="$(mktemp "${MANIFEST_PATH}.tmp.XXXXXX")"
 jq -n \
     --arg product "Tails" \
     --arg version "${TAILS_VERSION}" \
@@ -248,9 +271,11 @@ jq -n \
       iso:{filename:$iso_filename, sha256:$iso_sha256, size:$iso_size, url:$iso_url},
       idf_url:$idf_url, sha256_matches_idf:true, sha256_matches_pin:true,
       openpgp:{status:$pgp_status, signing_key_fingerprint:$pgp_key_fpr}}' \
-    >"${MANIFEST_PATH}.tmp.$$"
-mv -- "${MANIFEST_PATH}.tmp.$$" "${MANIFEST_PATH}"
+    >"${manifest_tmp}"
+mv -- "${manifest_tmp}" "${MANIFEST_PATH}"
 
+[ ! -L "${ISO_PATH}.sha256" ] \
+    || die "refusing symlinked checksum sidecar: ${ISO_PATH}.sha256"
 printf '%s  %s\n' "${TAILS_ISO_SHA256}" "${TAILS_ISO_FILENAME}" \
     >"${ISO_PATH}.sha256"
 log "verified ISO ready: ${ISO_PATH}"

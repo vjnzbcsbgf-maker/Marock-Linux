@@ -116,6 +116,91 @@ class PrivacyTests(unittest.TestCase):
 
 
 
+
+class BootDefaultsTests(unittest.TestCase):
+    """Camera/mic/GPS are OFF at boot, toggles still turn them ON."""
+
+    ROOTFS = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..",
+        "apps", "rootfs")
+
+    def read_rootfs(self, *parts):
+        with open(os.path.join(self.ROOTFS, *parts)) as fh:
+            return fh.read()
+
+    def test_static_blacklist_boot_off_without_install_false(self):
+        conf = self.read_rootfs("etc", "modprobe.d",
+                                "marock-privacy.conf")
+        lines = [l.strip() for l in conf.splitlines()
+                 if l.strip() and not l.strip().startswith("#")]
+        # Modalias auto-load blocked at boot for both modules...
+        self.assertIn("blacklist uvcvideo", lines)
+        self.assertIn("blacklist snd-usb-audio", lines)
+        # ...but no install-false: that would also block the
+        # explicit modprobe the GUI toggle ON relies on.
+        self.assertNotIn("install uvcvideo /bin/false", lines)
+        self.assertNotIn("install snd-usb-audio /bin/false", lines)
+
+    def test_toggle_on_loads_despite_static_blacklist(self):
+        # Static boot blacklist present in the same modprobe.d;
+        # camera_set/mic_set(True) must still issue the explicit
+        # modprobe by name (which blacklist does not block) and
+        # must not delete the static policy file.
+        with tempfile.TemporaryDirectory() as tmp:
+            static = os.path.join(tmp, "marock-privacy.conf")
+            with open(static, "w") as fh:
+                fh.write("blacklist uvcvideo\n"
+                         "blacklist snd-usb-audio\n")
+            proc_modules = os.path.join(tmp, "modules")
+            open(proc_modules, "w").close()
+            runner = FakeRunner()
+            result = privacy.camera_set(
+                True, runner=runner, modprobe_dir=tmp,
+                proc_modules=proc_modules, which=lambda _: None)
+            self.assertTrue(result["ok"], result)
+            self.assertIn(["modprobe", "uvcvideo"],
+                          runner.commands())
+            runner = FakeRunner()
+            result = privacy.mic_set(
+                True, runner=runner, modprobe_dir=tmp,
+                proc_modules=proc_modules,
+                which=lambda _: "/usr/bin/x")
+            self.assertTrue(result["ok"], result)
+            self.assertIn(["modprobe", "snd-usb-audio"],
+                          runner.commands())
+            self.assertTrue(os.path.isfile(static))
+
+    def test_mic_mute_boot_unit(self):
+        unit = self.read_rootfs("lib", "systemd", "system",
+                                "marock-mic-mute.service")
+        self.assertIn("WantedBy=multi-user.target", unit)
+        self.assertIn("Before=display-manager.service", unit)
+        self.assertIn("amixer", unit)
+        self.assertIn("set Capture nocap", unit)
+        # Fail-soft: a missing card/control never blocks boot.
+        self.assertIn("ExecStart=-", unit)
+
+    def test_gps_masked_at_boot_in_init_bottom(self):
+        hook_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "..",
+            "build", "installer", "initramfs-overlay", "scripts",
+            "init-bottom", "0060-marock-apps")
+        with open(hook_path) as fh:
+            hook = fh.read()
+        # Mask symlinks created pre-systemd (repo snapshots cannot
+        # carry symlinks), verified, armor failure if they fail.
+        self.assertIn("geoclue.service iio-sensor-proxy.service",
+                      hook)
+        self.assertIn('ln -sf /dev/null '
+                      '"${rootmnt}/etc/systemd/system/${unit}"', hook)
+        self.assertIn("could not mask ${unit}", hook)
+        # Mic-mute unit + static privacy policy are armor-critical:
+        # Secure boot fails closed without them.
+        self.assertIn("marock-mic-mute.service", hook)
+        self.assertIn("etc/modprobe.d/marock-privacy.conf", hook)
+
+
+
 class AntiTrackingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -235,6 +320,8 @@ class DuressTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.config = os.path.join(self.tmp.name, "duress.json")
         self.no_persist = os.path.join(self.tmp.name, "absent")
+        self.mountinfo = os.path.join(self.tmp.name, "mountinfo")
+        open(self.mountinfo, "w").close()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -254,6 +341,53 @@ class DuressTests(unittest.TestCase):
         self.assertFalse(duress.setup(
             "123", config_path=self.config,
             persistence_dir=self.no_persist)["ok"])
+
+    def test_min_pin_len_six_unified(self):
+        # Canonical floor is 6; daemon/GUI must mirror it (they must
+        # not accept 4-5 char PINs this module then rejects).
+        self.assertEqual(duress.MIN_PIN_LEN, 6)
+        for pin in ("7391", "73910"):  # 4 and 5 chars
+            self.assertFalse(duress.setup(
+                pin, config_path=self.config,
+                persistence_dir=self.no_persist)["ok"], pin)
+            self.assertFalse(os.path.exists(self.config), pin)
+        self.assertEqual(duress.status(
+            config_path=self.config,
+            persistence_dir=self.no_persist)["min_pin_len"], 6)
+        self.assertTrue(duress.setup(
+            "739104", config_path=self.config,
+            persistence_dir=self.no_persist)["ok"])
+        self.assertEqual(duress.status(
+            config_path=self.config,
+            persistence_dir=self.no_persist)["min_pin_len"], 6)
+
+    def test_trigger_short_pin_refused_without_lockout_count(self):
+        duress.setup("739104", config_path=self.config,
+                     persistence_dir=self.no_persist)
+        runner = FakeRunner()
+        for pin in ("7391", "73910"):
+            out = duress.trigger(pin, runner=runner,
+                                 config_path=self.config,
+                                 persistence_dir=self.no_persist)
+            self.assertFalse(out["triggered"], pin)
+        self.assertEqual(runner.calls, [])
+        # A sub-minimum PIN can never be correct: no fail burned.
+        self.assertEqual(duress.status(
+            config_path=self.config,
+            persistence_dir=self.no_persist)["fail_count"], 0)
+
+    def test_replace_short_current_pin_refused_and_counted(self):
+        duress.setup("739104", config_path=self.config,
+                     persistence_dir=self.no_persist)
+        out = duress.setup("attacker-pin-1",
+                           config_path=self.config,
+                           persistence_dir=self.no_persist,
+                           current_pin="73910")
+        self.assertFalse(out["ok"])
+        # Still a guessing attempt: counts toward the lockout.
+        self.assertEqual(duress.status(
+            config_path=self.config,
+            persistence_dir=self.no_persist)["fail_count"], 1)
 
     def test_wrong_pin_lockout_after_five(self):
         duress.setup("correct-pin", config_path=self.config,
@@ -302,7 +436,9 @@ class DuressTests(unittest.TestCase):
         })
         result = duress.trigger("correct-pin", runner=runner,
                                 config_path=self.config,
-                                persistence_dir=self.no_persist)
+                                persistence_dir=self.no_persist,
+                                marock_persistence_dir=self.no_persist,
+                                mountinfo_path=self.mountinfo)
         self.assertTrue(result["triggered"], result)
         self.assertIn(["cryptsetup", "erase", "--batch-mode", "/dev/sdb4"],
                       runner.commands())
@@ -318,10 +454,227 @@ class DuressTests(unittest.TestCase):
         })
         result = duress.trigger("correct-pin", runner=runner,
                                 config_path=self.config,
-                                persistence_dir=self.no_persist)
+                                persistence_dir=self.no_persist,
+                                marock_persistence_dir=self.no_persist,
+                                mountinfo_path=self.mountinfo)
         self.assertFalse(any(c[0] == "cryptsetup"
                              for c in runner.commands()))
         self.assertTrue(result["errors"])
+
+
+class DuressPersistenceCopyTests(unittest.TestCase):
+    """Marock persistence copy (before stock) + checked erase."""
+
+    PARTUUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = os.path.join(self.tmp.name, "duress.json")
+        self.marock_dir = os.path.join(
+            self.tmp.name, "live", "persistence", "marock", "marock")
+        self.stock_dir = os.path.join(
+            self.tmp.name, "live", "persistence",
+            "TailsData_unlocked")
+        os.makedirs(self.marock_dir)
+        os.makedirs(self.stock_dir)
+        self.mountinfo = os.path.join(self.tmp.name, "mountinfo")
+        open(self.mountinfo, "w").close()
+
+    def setup(self, pin="correct-pin", erase=True):
+        return duress.setup(
+            pin, erase_persistence=erase, config_path=self.config,
+            persistence_dir=self.stock_dir,
+            marock_persistence_dir=self.marock_dir)
+
+    def trigger(self, runner, pin="correct-pin"):
+        return duress.trigger(
+            pin, runner=runner, config_path=self.config,
+            persistence_dir=self.stock_dir,
+            marock_persistence_dir=self.marock_dir,
+            mountinfo_path=self.mountinfo)
+
+    def blkid_replies(self, partuuid=PARTUUID):
+        export = ("DEVNAME=/dev/sdb4\nTYPE=crypto_LUKS\n"
+                  "LABEL=marock-persistence\n"
+                  "PARTLABEL=MAROCK-PERSIST\n")
+        if partuuid is not None:
+            export += "PARTUUID=%s\n" % partuuid
+        return {("blkid", "-t"): (0, "/dev/sdb4\n", ""),
+                ("blkid", "-o", "export"): (0, export, "")}
+
+    def write_mountinfo(self, entries):
+        # Real mountinfo format; bind source is the mapper device,
+        # root is the bound in-filesystem path.
+        with open(self.mountinfo, "w") as fh:
+            for i, (root, mp, src) in enumerate(entries):
+                fh.write("%d 1 254:0 %s %s rw,nosuid,nodev "
+                         "shared:%d - ext4 %s rw\n"
+                         % (40 + i, root, mp, 20 + i, src))
+
+    def mounted_entries(self):
+        return [("/", "/live/persistence/marock",
+                 "/dev/mapper/marock-persistence"),
+                ("/Persistent", "/home/amnesia/Persistent",
+                 "/dev/mapper/marock-persistence")]
+
+    def test_setup_copies_marock_before_stock(self):
+        self.assertEqual(duress.MAROCK_PERSISTENCE_DIR,
+                         "/live/persistence/marock/marock")
+        result = self.setup()
+        self.assertTrue(result["ok"], result)
+        marock_copy = os.path.join(self.marock_dir,
+                                   "marock-duress.json")
+        stock_copy = os.path.join(self.stock_dir,
+                                  "marock-duress.json")
+        for path in (marock_copy, stock_copy):
+            self.assertTrue(os.path.isfile(path), path)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        copies = [a for a in result["actions"]
+                  if a.startswith("copied to persistence")]
+        self.assertEqual(copies, [
+            "copied to persistence %s" % marock_copy,
+            "copied to persistence %s" % stock_copy])
+
+    def test_load_prefers_marock_copy_over_stock(self):
+        self.setup()
+        # Diverge the copies: stock says erase off, Marock on.
+        stock_copy = os.path.join(self.stock_dir,
+                                  "marock-duress.json")
+        with open(stock_copy) as fh:
+            cfg = json.load(fh)
+        cfg["erase_persistence"] = False
+        with open(stock_copy, "w") as fh:
+            json.dump(cfg, fh)
+        os.chmod(stock_copy, 0o600)
+        os.unlink(self.config)  # amnesic /etc gone next session
+        st = duress.status(config_path=self.config,
+                           persistence_dir=self.stock_dir,
+                           marock_persistence_dir=self.marock_dir)
+        self.assertTrue(st["configured"])
+        self.assertTrue(st["erase_persistence"])  # Marock won
+
+    def test_symlinked_marock_dir_never_written_or_loaded(self):
+        victim = os.path.join(self.tmp.name, "victim")
+        os.makedirs(victim)
+        link = os.path.join(self.tmp.name, "marock-link")
+        os.symlink(victim, link)
+        result = duress.setup(
+            "correct-pin", config_path=self.config,
+            persistence_dir=self.stock_dir,
+            marock_persistence_dir=link)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(os.path.exists(
+            os.path.join(victim, "marock-duress.json")))
+        # A planted config behind the link is not loaded either.
+        planted = os.path.join(victim, "marock-duress.json")
+        with open(os.path.join(self.stock_dir,
+                               "marock-duress.json")) as fh:
+            data = fh.read()
+        with open(planted, "w") as fh:
+            fh.write(data)
+        os.chmod(planted, 0o600)
+        os.unlink(self.config)
+        os.unlink(os.path.join(self.stock_dir,
+                               "marock-duress.json"))
+        st = duress.status(config_path=self.config,
+                           persistence_dir=self.stock_dir,
+                           marock_persistence_dir=link)
+        self.assertFalse(st["configured"])
+
+    def test_erase_unmounts_bind_then_main_then_close(self):
+        self.setup()
+        self.write_mountinfo(self.mounted_entries())
+        runner = FakeRunner(self.blkid_replies())
+        result = self.trigger(runner)
+        self.assertTrue(result["triggered"], result)
+        cmds = runner.commands()
+        order = [cmds.index(c) for c in (
+            ["umount", "/home/amnesia/Persistent"],
+            ["umount", "/live/persistence/marock"],
+            ["cryptsetup", "close", "marock-persistence"],
+            ["cryptsetup", "erase", "--batch-mode", "/dev/sdb4"])]
+        self.assertEqual(order, sorted(order))
+
+    def test_erase_aborts_when_bind_umount_fails(self):
+        self.setup()
+        self.write_mountinfo(self.mounted_entries())
+        replies = self.blkid_replies()
+        replies[("umount", "/home/amnesia/Persistent")] = \
+            (32, "", "target is busy")
+        runner = FakeRunner(replies)
+        result = self.trigger(runner)
+        self.assertTrue(result["triggered"])
+        self.assertTrue(any("umount" in e and "not erasing" in e
+                            for e in result["errors"]))
+        self.assertFalse(any(c[:2] == ["cryptsetup", "erase"]
+                             for c in runner.commands()))
+        self.assertFalse(any(c[:2] == ["cryptsetup", "close"]
+                             for c in runner.commands()))
+
+    def test_erase_aborts_when_close_fails(self):
+        self.setup()
+        self.write_mountinfo(self.mounted_entries())
+        replies = self.blkid_replies()
+        replies[("cryptsetup", "close")] = (5, "", "device busy")
+        runner = FakeRunner(replies)
+        result = self.trigger(runner)
+        self.assertTrue(any("close" in e and "not erasing" in e
+                            for e in result["errors"]))
+        self.assertFalse(any(c[:2] == ["cryptsetup", "erase"]
+                             for c in runner.commands()))
+
+    def test_erase_refused_without_partuuid(self):
+        # PARTUUID absent: None == None must not verify identity.
+        self.setup()
+        self.write_mountinfo(self.mounted_entries())
+        runner = FakeRunner(self.blkid_replies(partuuid=None))
+        result = self.trigger(runner)
+        self.assertTrue(result["errors"])
+        self.assertFalse(any(c[0] in ("umount", "cryptsetup")
+                             for c in runner.commands()))
+
+    def test_erase_refused_when_partuuid_changes(self):
+        self.setup()
+        self.write_mountinfo(self.mounted_entries())
+        state = {"exports": 0}
+
+        def runner(cmd, input_bytes=None):
+            runner.calls.append(list(cmd))
+            if cmd[:2] == ["blkid", "-t"]:
+                return 0, "/dev/sdb4\n", ""
+            if cmd[:3] == ["blkid", "-o", "export"]:
+                state["exports"] += 1
+                uuid = self.PARTUUID if state["exports"] == 1 else \
+                    "11111111-2222-3333-4444-555555555555"
+                return 0, ("TYPE=crypto_LUKS\n"
+                           "LABEL=marock-persistence\n"
+                           "PARTLABEL=MAROCK-PERSIST\n"
+                           "PARTUUID=%s\n" % uuid), ""
+            return 0, "", ""
+        runner.calls = []
+        result = self.trigger(runner)
+        self.assertTrue(any("identity changed" in e
+                            for e in result["errors"]))
+        self.assertFalse(any(c[:2] == ["cryptsetup", "erase"]
+                             for c in runner.calls))
+
+    def test_erase_foreign_bind_not_unmounted(self):
+        # Bind-shaped mount at ~/Persistent but another mapper /
+        # wrong root: never unmounted by duress.
+        self.setup()
+        self.write_mountinfo([
+            ("/Persistent", "/home/amnesia/Persistent",
+             "/dev/mapper/someone-else"),
+            ("/dotfiles", "/live/persistence/marock",
+             "/dev/mapper/marock-persistence")])
+        runner = FakeRunner(self.blkid_replies())
+        result = self.trigger(runner)
+        self.assertFalse(any(c[0] == "umount"
+                             for c in runner.commands()))
+        self.assertIn(["cryptsetup", "erase", "--batch-mode",
+                       "/dev/sdb4"], runner.commands())
 
 
 class AppnetTests(unittest.TestCase):

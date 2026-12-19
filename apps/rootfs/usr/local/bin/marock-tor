@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Marock Linux contributors
 """Marock Tor — Mapa de Relays y utilidades Tor (GUI Gtk3, español).
@@ -26,6 +26,7 @@ Advertencias de anonimato (también visibles en la UI):
   * Bridges ocultan a tu ISP que usas Tor, sin garantía absoluta;
     VPN-sobre-Tor no se ofrece (suele dañar el anonimato).
 """
+import os
 import argparse
 import hashlib
 import json
@@ -155,34 +156,29 @@ HINT_DAEMON = ("Comprueba que Tor y el agente de Marock "
                "se confirma arriba, o no se hizo.")
 
 
-class AgentError(Exception):
-    pass
+# Cliente del daemon compartido (marock.confirm): una sola
+# implementación del protocolo y del reto de presencia. Si el
+# daemon exige confirmación, agent_call pide el código a la persona
+# (prompt registrado al crear la ventana) y reintenta una vez desde
+# este mismo proceso; sin código tecleado no se ejecuta la acción.
+for _p in ("/usr/local/lib",
+           os.path.join(os.getcwd(), "apps", "rootfs", "usr",
+                        "local", "lib"),
+           os.path.join(os.path.dirname(os.path.abspath(
+                        globals().get("__file__",
+                                      "/usr/local/bin/marock"))),
+                        "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "marock")) and _p not in sys.path:
+        sys.path.insert(0, os.path.normpath(_p))
+from marock import confirm as _confirm  # noqa: E402
+
+AgentError = _confirm.AgentError
 
 
 def agent_call(action, params=None, timeout=30):
-    req = json.dumps({"action": action, "params": params or {}}) + "\n"
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect(SOCKET_PATH)
-            sock.sendall(req.encode("utf-8"))
-            buf = b""
-            while not buf.endswith(b"\n"):
-                chunk = sock.recv(262144)
-                if not chunk:
-                    break
-                buf += chunk
-    except (OSError, socket.timeout) as exc:
-        raise AgentError(
-            "No se pudo contactar al agente de Marock (%s): %s. "
-            "¿Está corriendo marock-agentd?" % (SOCKET_PATH, exc))
-    try:
-        resp = json.loads(buf.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise AgentError("Respuesta inválida del agente: %s" % exc)
-    if not resp.get("ok"):
-        raise AgentError(resp.get("error") or "Error desconocido del agente")
-    return resp.get("data") or {}
+    """Send one JSON-line request to marock-agentd; return data dict."""
+    return _confirm.agent_call(action, params, timeout=timeout,
+                               socket_path=SOCKET_PATH)
 
 
 def jitter(fingerprint):
@@ -306,6 +302,8 @@ def run_gui():
     class App(Gtk.Window):
         def __init__(self):
             super().__init__(title="ML · Marock Tor")
+            _confirm.set_confirmation_prompt(
+                _confirm.gtk_confirmation_prompt(self))
             self.set_default_size(1040, 780)
             self.set_position(Gtk.WindowPosition.CENTER)
             self.set_icon_name("network-vpn")

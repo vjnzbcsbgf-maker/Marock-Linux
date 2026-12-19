@@ -23,15 +23,24 @@ esac
 
 echo "== DNS resolver must be loopback-only (Tor DNSPort) =="
 if [ -r /etc/resolv.conf ]; then
-  ns="$(awk '/^nameserver[[:space:]]/{print $2}' /etc/resolv.conf || true)"
+  # Parse, don't pattern-match: "127.evil.example" and "127.999.0.1" must
+  # not pass as loopback, and a bare "nameserver" line is malformed.
+  ns="$(awk '$1 == "nameserver" {print ($2 == "" ? "<missing>" : $2)}' \
+        /etc/resolv.conf || true)"
   if [ -z "$ns" ]; then
     bad "/etc/resolv.conf has no nameserver"
   else
     while IFS= read -r addr; do
-      case "$addr" in
-        127.*|::1) ok "nameserver $addr is loopback" ;;
-        *) bad "nameserver $addr is NOT loopback (DNS leak path)" ;;
-      esac
+      if python3 -c '
+import ipaddress, sys
+try:
+    sys.exit(0 if ipaddress.ip_address(sys.argv[1]).is_loopback else 1)
+except ValueError:
+    sys.exit(1)' "$addr"; then
+        ok "nameserver $addr is loopback"
+      else
+        bad "nameserver $addr is NOT a loopback IP literal (DNS leak path)"
+      fi
     done <<< "$ns"
   fi
 else
@@ -39,13 +48,65 @@ else
 fi
 
 echo "== proxy environment must not point at clearnet =="
-for var in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY; do
+# Parse the URL and check its host: a substring test passes
+# "http://127.0.0.1@evil.example" (userinfo trick) and
+# "http://evil.example/?127.0.0.1", i.e. exactly the clearnet proxies
+# this check exists to catch.
+proxy_is_loopback() { # $1=value $2=proxy|no_proxy (default proxy)
+  python3 -c '
+import ipaddress, sys
+from urllib.parse import urlparse
+raw, mode = sys.argv[1], sys.argv[2]
+# A bare IP literal first: no_proxy entries are not URLs, and urlparse
+# reads "::1" as a port-only authority (hostname None), which used to
+# flag the legitimate no_proxy=localhost,127.0.0.1,::1 as a bypass.
+try:
+    sys.exit(0 if ipaddress.ip_address(raw).is_loopback else 1)
+except ValueError:
+    pass
+if mode == "no_proxy" and "/" in raw:
+    # CIDR bypass entry: acceptable only if wholly inside loopback
+    # (127.0.0.0/8, ::1/128); 0.0.0.0/0 must still fail.
+    try:
+        net = ipaddress.ip_network(raw, strict=False)
+    except ValueError:
+        sys.exit(1)
+    loop = ipaddress.ip_network(
+        "127.0.0.0/8" if net.version == 4 else "::1/128")
+    sys.exit(0 if net.subnet_of(loop) else 1)
+host = urlparse(raw if "://" in raw else "//" + raw).hostname
+if host is None:
+    sys.exit(1)
+host = host.rstrip(".")  # localhost. is still localhost
+if host == "localhost" or host.endswith(".localhost"):
+    sys.exit(0)
+try:
+    sys.exit(0 if ipaddress.ip_address(host).is_loopback else 1)
+except ValueError:
+    sys.exit(1)' "$1" "${2:-proxy}"
+}
+for var in http_proxy https_proxy ftp_proxy all_proxy socks_proxy \
+           HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY SOCKS_PROXY; do
   val="${!var:-}"
   [ -z "$val" ] && continue
-  case "$val" in
-    *127.0.0.1*|*localhost*|*\[::1\]*) ok "$var -> loopback" ;;
-    *) bad "$var -> non-loopback proxy (value redacted: may contain credentials)" ;;
-  esac
+  if proxy_is_loopback "$val"; then
+    ok "$var -> loopback"
+  else
+    bad "$var -> non-loopback or unparseable proxy (value redacted: may contain credentials)"
+  fi
+done
+# no_proxy entries bypass the proxy entirely; "*" or a clearnet domain/IP
+# there is a direct-egress instruction to every proxy-aware app.
+for var in no_proxy NO_PROXY; do
+  val="${!var:-}"
+  [ -z "$val" ] && continue
+  IFS=',' read -ra entries <<< "$val"
+  for entry in "${entries[@]}"; do
+    entry="${entry//[[:space:]]/}"
+    [ -z "$entry" ] && continue
+    proxy_is_loopback "$entry" no_proxy \
+      || bad "$var entry '$entry' bypasses the proxy for a non-loopback target"
+  done
 done
 ok "proxy env scan done (unset is fine: apps are configured per-app upstream)"
 
@@ -64,13 +125,18 @@ if command -v ss >/dev/null 2>&1; then
         skipf "Tor port $port not seen on 127.0.0.1 (Tor may still be bootstrapping, or upstream changed it — verify vs torrc)"
       fi
     done
-    # Any listener on a non-loopback address is suspicious on a live system.
+    # Any listener on a non-loopback address is suspicious on a live
+    # system. The only exclusion is the documented Tor Browser netns
+    # veth endpoint 10.200.1.1:9050 (docs/product/anonimato-tor.md);
+    # excluding all of 10.200.0.0/16 would also hide a listener on a
+    # LAN that happens to use that range.
     exposed="$(printf '%s\n' "$listeners" | awk '{print $5}' \
-      | grep -Ev '^(127\.|\[::1\]|10\.200\.)' | grep -Ev '^\*:' || true)"
+      | grep -Ev '^(127\.[0-9.]+(%[^:]+)?|\[::1\]):' \
+      | grep -Ev '^10\.200\.1\.1:9050$' | grep -Ev '^\*:' || true)"
     if [ -n "$exposed" ]; then
       bad "non-loopback listeners present: $(printf '%s' "$exposed" | tr '\n' ' ')"
     else
-      ok "no non-loopback listeners (veth 10.200.x Tor Browser netns excluded)"
+      ok "no non-loopback listeners (only 10.200.1.1:9050 veth excluded)"
     fi
     wildcard="$(printf '%s\n' "$listeners" | awk '{print $5}' | grep -E '^(0\.0\.0\.0|\[::\]|\*):' || true)"
     if [ -n "$wildcard" ]; then

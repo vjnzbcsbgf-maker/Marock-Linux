@@ -146,7 +146,8 @@ class TestCliAndDesktop(unittest.TestCase):
         with open(DESKTOP, encoding="utf-8") as fh:
             parser.read_file(fh)
         entry = parser["Desktop Entry"]
-        self.assertEqual(entry["Exec"], "marock-passwords")
+        self.assertEqual(entry["Exec"], "/usr/bin/python3 -I "
+                         "/usr/local/bin/marock-passwords")
         self.assertIn("Name[en]", entry)
         with open(DCONF, encoding="utf-8") as fh:
             self.assertIn("marock-passwords.desktop", fh.read())

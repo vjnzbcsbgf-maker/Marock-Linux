@@ -1,14 +1,24 @@
 # Hardware security: USB, DMA and IOMMU
 
-> **Design/model document** (Tails 7.19 baseline; current base 7.19.1).
-> Present-tense statements describe the intended model; implementation
-> is experimental and not yet leak-/hardware-tested end to end. Current
-> state: `README.md` honest limits.
+> **Design/model document, reconciled with the tree 2026-12-18**
+> (Marock 0.3.0-experimental, Tails 7.19.1 base). Where this document
+> and the shipped config disagree, the config wins and this document
+> is the bug. Nothing here is leak-/hardware-tested end to end on the
+> physical Lenovo yet (grietas G-06); devices present at boot are
+> trusted by design (G-13, open). Not "stable", not externally
+> audited. Current state: `README.md` honest limits and
+> `docs/product/grietas.md`.
 
-Owner: Agent 23. Applies to Marock Secure Mode on the installed-USB layout
-(see `docs/BASELINE.md`); Normal Mode keeps upstream Tails behaviour
-unchanged. Target: Lenovo IdeaPad L340-15API (AMD Ryzen 7 3700U, Radeon
-Vega 10) and compatible x86_64 machines.
+Applies to the installed-USB layout (see `docs/BASELINE.md`). Mode
+split, precisely: Normal Mode's kernel cmdline is upstream-identical
+(plus the `marock.mode` marker), but the apps overlay
+(`0060-marock-apps`) installs the same USBGuard/sysctl/modprobe
+policy in **both** modes — so Normal is not byte-identical runtime
+to stock Tails, and this policy is part of that difference. Secure
+Mode adds the hardening cmdline (§3.2) and fails closed if the
+overlay cannot install completely. Target: Lenovo IdeaPad
+L340-15API (AMD Ryzen 7 3700U, Radeon Vega 10) and compatible
+x86_64 machines.
 
 > Scope limit, stated plainly: nothing here protects against compromised
 > firmware (UEFI/EC), malicious or implanted hardware, a hardware keylogger,
@@ -20,8 +30,8 @@ Vega 10) and compatible x86_64 machines.
 
 | Threat | Example | Mitigation below |
 |---|---|---|
-| Malicious USB device inserted after boot | BadUSB HID injecting keystrokes, rogue USB Ethernet/Wi-Fi bypassing Tor-only policy, storage with autorun-style payloads, composite device (storage + HID) | USBGuard default-block, interface-pinned approval |
-| Device present before/at boot | Same, but plugged in before power-on | Partial only: see §2.3 |
+| Malicious USB device inserted after boot | BadUSB HID injecting keystrokes, rogue USB Ethernet/Wi-Fi bypassing Tor-only policy, storage with autorun-style payloads, composite device (storage + HID) | USBGuard blocks hot-plug by default; approval is per-device (interface pinning only via hand-written permanent rule) |
+| Device present before/at boot | Same, but plugged in before power-on | Trusted for the whole session: see §2.3 (G-13, open) |
 | DMA from a bus device | PCIe/Thunderbolt/FireWire device reading RAM (keys, Tor state) while unlocked | IOMMU on, no passthrough for untrusted buses, module policy §3 |
 | Data exfiltration to removable media | Copying session data to a random stick | Blocked by default; explicit per-device approval; persistence stays separate |
 | Fingerprinting / metadata | USB serials stored in a persistent allowlist | Temporary approvals only by default; no serials persisted (§2.4) |
@@ -30,70 +40,98 @@ Out of scope: firmware implants, evil-maid replacement of the whole USB
 stick (that is boot-integrity, Agents 05–09), side channels, physical
 extraction from a running unlocked machine.
 
-## 2. USB device handling (Secure Mode)
+## 2. USB device handling (both modes; overlay policy)
 
 ### 2.1 Mechanism: USBGuard, kernel fallback
 
-Primary: **USBGuard** (`usbguard-daemon`, in Debian; to be added by the
-distribution owner, Agent 03, in the source-build overlay — the remastered
-prototype ISO cannot add packages cleanly, so there this is documented, not
-claimed). USBGuard authorizes devices at the kernel USB core level before
-drivers bind, which is the correct layer: a blocked HID never becomes a
-keyboard, a blocked network adapter never becomes an interface that could
-route around Tor.
+Primary: **USBGuard**, as already shipped by Tails 7.19.1
+(usbguard 1.1.3+ds-3 in the signed image; no package is added). The
+apps overlay replaces `/etc/usbguard/usbguard-daemon.conf` and
+`rules.conf` before systemd starts, in both modes, with the deltas
+marked MAROCK in the shipped file. USBGuard authorizes devices at
+the kernel USB core level before drivers bind, which is the correct
+layer: a blocked HID never becomes a keyboard, a blocked network
+adapter never becomes an interface that could route around Tor.
+That statement covers devices inserted **after** the daemon starts;
+present-at-boot devices are allowed (§2.3).
 
-Fallback if USBGuard is unavailable in a build: boot with
-`usbcore.authorized_default=0` and authorize explicitly via
-`/sys/bus/usb/devices/<dev>/authorized`. This is in-kernel and dependency
-free, but has no policy language, no interface pinning and no user prompt,
-so it is a degraded mode and must be labelled as such in the UI/log.
+Design fallback only — **not shipped**: if USBGuard were unavailable
+in a build, boot with `usbcore.authorized_default=0` and authorize
+explicitly via `/sys/bus/usb/devices/<dev>/authorized`. That flag is
+in neither the shipped Secure/Setup cmdline (§3.2) nor Normal Mode
+today, so a build without a working USBGuard daemon has no such
+fallback until someone implements and tests it; do not describe it
+as current behaviour. It would in any case be a degraded mode (no
+policy language, no interface pinning, no user prompt) and would
+have to be labelled as such in the UI/log.
 
 ### 2.2 Policy
 
-`usbguard-daemon.conf` (Secure Mode):
+Shipped `apps/rootfs/etc/usbguard/usbguard-daemon.conf` (both modes;
+this is the actual file, abridged — earlier revisions of this
+document wrongly showed `PresentDevicePolicy=apply-policy`):
 
 ```ini
 RuleFile=/etc/usbguard/rules.conf
-InsertedDevicePolicy=block
-PresentDevicePolicy=apply-policy
-PresentControllerPolicy=keep
+RuleFolder=/etc/usbguard/rules.d/
 ImplicitPolicyTarget=block
+PresentDevicePolicy=allow        # present at boot = trusted (G-13)
+PresentControllerPolicy=keep
+InsertedDevicePolicy=block       # MAROCK delta vs upstream apply-policy
 AuthorizedDefault=none
 RestoreControllerDeviceState=false
 DeviceManagerBackend=uevent
-IPCAllowedUsers=root
-# IPCAllowedGroups=usbguard   # only if a GUI notifier is shipped
+IPCAllowedUsers=root             # MAROCK delta: desktop user cannot
+IPCAllowedGroups=root            # allow-device or flip policy
+DeviceRulesWithPort=false
+HidePII=true                     # MAROCK delta: no serials in audit log
 ```
 
-Rules (`/etc/usbguard/rules.conf`), generated at install/first boot for the
-boot medium and shipped defaults only for hubs:
+`InsertedDevicePolicy=block` is evaluated before rules, so GNOME's
+unlocked-session auto-allow cannot silently re-open hot-plug; root-
+only IPC is what keeps a compromised desktop session from flipping
+it back. Approvals therefore go through root/agentd, not a desktop
+prompt.
+
+Shipped rules (`apps/rootfs/etc/usbguard/rules.conf`): exactly one
+auto-allow, pure hubs only; **no per-install boot-medium rule is
+generated** (the boot stick works via `PresentDevicePolicy=allow`,
+not via an interface-pinned rule — so a composite boot stick
+presenting extra interfaces at boot is trusted as-is, part of
+G-13). Interface-pinned per-device rules exist only as commented
+templates for explicit permanent approvals:
 
 ```
-# USB hubs are plumbing, not endpoints; still pinned to hub interface only.
 allow with-interface equals { 09:00:* }
-# Boot/persistence medium: generated per-install, interface-pinned to
-# mass-storage so the same stick cannot also present as HID/network.
+# Template only, not active:
 # allow id <vid>:<pid> serial "<serial>" with-interface equals { 08:*:* }
 # Everything else: implicit block (no catch-all allow, ever).
 ```
 
 Design rules:
 
-1. **Default-deny.** A newly inserted device is blocked and the user is told
-   (notifier or `usbguard list-devices`); silence is never consent.
-2. **Interface pinning.** Approval is for the interfaces the user asked for
-   (e.g. `08:*:*` storage), not for the device as a whole. A composite
-   storage+HID device approved as storage must not gain HID. This is the
-   single most important rule; VID:PID alone is trivially spoofed.
+1. **Default-deny for hot-plug.** A newly inserted device is blocked
+   before rules run; silence is never consent. There is no shipped
+   desktop notifier claim here: approval is an explicit root/agentd
+   action (`usbguard list-devices`, then `allow-device <id>`).
+2. **Interface pinning is a template, not the shipped default.**
+   Session approval (`allow-device <id>`) approves the device as a
+   whole, composite interfaces included — approving a storage+HID
+   stick for the session also trusts its HID. Only a hand-written
+   permanent rule using the commented template pins interfaces
+   (`equals { 08:*:* }`). Do not claim interface-pinned approval as
+   the normal flow; VID:PID alone is trivially spoofed either way.
 3. **Temporary approval by default.** `usbguard allow-device <id>` for the
    session; permanent rules only on explicit user request (§2.4).
 4. **No class-wide allows for HID, network (`02/0a/e0`), or storage.**
    Allowing a class re-opens exactly the attack the policy exists to stop.
-5. **Boot medium exception is narrow:** the installed Marock USB (and the
-   optional persistence partition on it) is allowlisted by the generated
-   rule above; any *other* storage device needs approval. Removing and
-   re-inserting the boot medium mid-session is unsupported (live root is on
-   it) and must fail closed, not re-authorize silently.
+5. **Boot medium exception is broad, honestly:** everything present
+   when the daemon starts — boot stick, internal webcam/Bluetooth,
+   any keyboard/mouse/dongle plugged in before power-on — is allowed
+   (`PresentDevicePolicy=allow`, G-13). It is not interface-pinned.
+   Any device inserted later needs approval. Removing and
+   re-inserting the boot medium mid-session is unsupported (live
+   root is on it) and will be blocked as a new insertion.
 
 Example session approval (storage stick, this session only):
 
@@ -104,17 +142,21 @@ usbguard allow-device <id>       # temporary; gone at shutdown
 
 ### 2.3 Honest limitation: devices present at boot
 
-USBGuard starts after the kernel has enumerated USB. A device plugged in
-before power-on may be enumerated (and, for HID, potentially usable at the
-LUKS passphrase prompt) before the daemon applies policy.
-`PresentDevicePolicy=apply-policy` blocks non-allowlisted present devices
-once the daemon runs, but it cannot retroactively undo early-boot exposure,
-and the firmware/GRUB phase is entirely outside USBGuard. Mitigations are
-procedural and architectural, not magical: boot with nothing unnecessary
-plugged in (checklist §5), keep the passphrase prompt free of unknown HID
-devices, and rely on Secure Boot/UKI (Agents 05–08) for the pre-OS phase.
-Do not claim "BadUSB-proof"; claim "new devices after boot are blocked by
-default, interface-pinned on approval".
+USBGuard starts after the kernel has enumerated USB, and the shipped
+policy then **allows** everything already present
+(`PresentDevicePolicy=allow`): a BadUSB device plugged in before
+power-on stays trusted for the whole session, and may be usable at
+the LUKS passphrase prompt before the daemon even runs. This is
+grieta G-13, open by design trade-off (blocking present devices
+would break the boot medium and built-in devices); the firmware/
+GRUB phase is entirely outside USBGuard, and Secure Boot today
+authenticates only shim/GRUB/kernel of Tails, not Marock's
+grub.cfg/cmdline/initrd (G-01, MOK flow `protected=false`). The only
+mitigation shipped is procedural: boot with nothing untrusted
+plugged in (checklist §5). Do not claim "BadUSB-proof" or
+"interface-pinned on approval"; the honest claim is: "devices
+inserted after boot are blocked by default and need explicit
+root/agentd approval; devices present at boot are trusted".
 
 ### 2.4 Privacy of the allowlist
 
@@ -122,15 +164,19 @@ Permanent rules contain VID:PID and often serial numbers — a fingerprint of
 the user's hardware. Therefore: approvals are session-only by default,
 permanent rules are written only on explicit request, and if written they
 belong in the encrypted persistence volume, never in the (read-only,
-shared) base image. The generated boot-medium rule is the one exception,
-and it lives on that same medium.
+shared) base image. There is no exception: no per-install boot-medium
+rule is generated (§2.2) — the boot stick works via
+`PresentDevicePolicy=allow`, and its serial is not persisted by this
+policy. (`HidePII=true` also keeps serials/names out of the USBGuard
+audit log; it does not hide them from root or from `list-devices`.)
 
 ### 2.5 Usability / failure modes
 
 - External keyboard/mouse, accessibility devices, phone tethering and
-  printers will be blocked until approved. The prompt must show name,
-  VID:PID and interface classes in plain language, and approval must be
-  possible with the built-in keyboard/trackpad alone (true on the L340).
+  printers inserted after boot will be blocked until approved via
+  root/agentd; there is no verified desktop approval prompt, so
+  approval usability with only the built-in keyboard/trackpad is a
+  §5 checklist item to prove on the Lenovo, not a shipped fact.
 - If the daemon dies, `AuthorizedDefault=none` keeps new devices blocked
   (fail closed); already-authorized devices keep working so the session is
   not bricked. This must be tested, not assumed (§5).
@@ -156,18 +202,24 @@ the unit in hand; do not trust this paragraph over the physical machine.
 
 ### 3.2 Required configuration (Secure Mode)
 
-Kernel command line (set by Agents 06/20 in the UKI/boot entry; this
-document is the requirement, not the implementation):
+Kernel command line actually shipped in Secure/Setup entries
+(`HARDENING_PARAMS` in `build/scripts/make-grub-entries.py`,
+`make-installer-image.sh`, and the wizard-generated BOOT menu;
+Normal Mode deliberately does not carry it):
 
 ```
-amd_iommu=on iommu=on
+lockdown=integrity iommu=force init_on_free=1 slab_nomerge pti=on
+vsyscall=none debugfs=off
 ```
 
-- `iommu=on`, **not** `iommu=pt`: passthrough mode identity-maps host
-  devices and gives up DMA isolation for performance Marock does not need.
-  If `iommu=pt` turns out to be required for Vega 10 stability on this
-  machine, that is a documented security downgrade requiring sign-off, not
-  a silent tweak.
+- `iommu=force`, **not** `iommu=pt`: passthrough identity-maps host
+  devices and gives up DMA isolation for performance Marock does not
+  need. If `iommu=pt` turns out to be required for Vega 10 stability
+  on this machine, that is a documented security downgrade requiring
+  sign-off, not a silent tweak. `amd_iommu=` is not set explicitly:
+  AMD-Vi enablement therefore depends on firmware IVRS + kernel
+  defaults, which is exactly what §5 must verify on the Lenovo —
+  cmdline presence is not evidence the IOMMU is active (G-06).
 - Do not ship `amd_iommu=off`, `iommu=off` or `iommu=soft` fallbacks.
 - Kernel must have `CONFIG_AMD_IOMMU=y` (verify against the Tails 7.19
   kernel 6.12.121 config; Agent 20 owns the check). With the IOMMU active,
@@ -180,52 +232,80 @@ amd_iommu=on iommu=on
 
 ### 3.3 Bus/module policy
 
-In Secure Mode, blacklist modules for buses the target does not need and
-that historically enable DMA or unaudited device classes, unless a
-documented need appears (Agent 20/21 own module policy; requirement here):
+Shipped static policy (`apps/rootfs/etc/modprobe.d/marock-privacy.conf`,
+installed by the overlay in both modes; each entry also has an
+`install … /bin/false` line):
 
 ```
-blacklist thunderbolt
-blacklist firewire_core
-blacklist firewire_ohci
-blacklist firewire_sbp2
+blacklist firewire-ohci
+blacklist firewire-sbp2
+blacklist firewire-core
+blacklist thunderbolt-net
 ```
+
+Note what is **not** there: the `thunderbolt` core module itself is
+deliberately left loadable (docks/displays), so Thunderbolt storage /
+PCIe tunnelling is **not** blocked by module policy — the config
+comment claiming storage-over-Thunderbolt is blocked overstates the
+file, and this document follows the file. On the L340-15API (no
+Thunderbolt port in standard configuration, §3.1) that is mostly
+moot; on other hardware the DMA defence for Thunderbolt is the IOMMU
+plus firmware security level, neither yet evidenced (G-06). Do not
+claim "Thunderbolt blocked".
 
 (`usb_storage`/`uas` stay: the boot medium needs them; USBGuard, not module
-blacklisting, is the control there.) Kernel lockdown (Agent 21) complements
+blacklisting, is the control there.) Kernel lockdown complements
 this by restricting module loading and `/dev/mem`-style access; neither
-replaces the IOMMU.
+replaces the IOMMU. A blacklist also does not unload a module already
+loaded or built into the kernel — §5 checks loaded state, not just
+the file.
 
 ### 3.4 Suspend, hibernation, swap
 
-DMA risk peaks when RAM holds keys and the machine is unattended. Tails
-disables swap/hibernation by design (Agent 13 owns memory policy); Secure
-Mode must not re-enable hibernation to an unencrypted image, and closing
-the lid should lock/shut down per the session policy rather than leave an
-unlocked, DMA-exposed machine. A suspended-but-unlocked machine with a
-plugged-in attacker device is a known residual risk, mitigated by
-USBGuard blocking the new device and by shutdown-on-lid guidance.
+DMA risk peaks when RAM holds keys and the machine is unattended.
+Shipped policy: swap/hibernation off (Tails design), suspend and
+hibernate masked, and lid close = **lock, never suspend**
+(`HandleLidSwitch=lock` in
+`apps/rootfs/etc/systemd/logind.conf.d/99-marock-amnesia.conf`, all
+power states). Be precise about what that buys: a locked machine
+with the lid closed is still powered, keys still in RAM, and still
+DMA-exposed to a device that gets authorized — lock is not shutdown,
+and there is no shutdown-on-lid. USBGuard blocking a newly plugged
+device is the mitigation for the hot-plug case; the honest guidance
+for leaving the machine unattended is full shutdown, and user-facing
+text must not imply closing the lid powers it off.
 
 ## 4. Hardware attack surface summary (L340-15API)
 
 | Surface | Exposure | Control | Residual risk |
 |---|---|---|---|
-| USB-A ports | HID/network/storage injection | USBGuard default-block, interface pinning | Devices present at boot (§2.3); approved device misbehaving within its approved interfaces |
+| USB-A ports | HID/network/storage injection | USBGuard blocks devices inserted after boot; explicit root/agentd approval | Devices present at boot are trusted (§2.3, G-13); an approved composite device is trusted with all its interfaces |
 | Internal PCIe (NVMe, Wi-Fi) | DMA if device/firmware malicious | AMD IOMMU on, no passthrough | Malicious internal hardware is out of scope |
-| Firmware (UEFI/EC) | Pre-boot compromise | Secure Boot + signed UKI (Agents 05–08); BIOS password guidance | Compromised firmware defeats everything; not claimed otherwise |
+| Firmware (UEFI/EC) | Pre-boot compromise | Today: Secure Boot authenticates only Tails shim/GRUB/kernel; Marock grub.cfg/cmdline/initrd unauthenticated, MOK flow `protected=false`, no signed UKI chain (G-01). BIOS password is guidance, not shipped | Evil-maid / compromised firmware defeats everything below it; not claimed otherwise |
 | SD/card reader (if fitted) | Storage injection | Treat like USB storage: blocked until approved (verify reader is USB-attached vs PCIe on the unit) | PCIe-attached reader bypasses USBGuard; then it is an internal-device risk |
-| Webcam/microphone | Surveillance if OS compromised | OS-level permissions; physical cover guidance | No hardware kill switch assumed |
+| Webcam/microphone | Surveillance if OS compromised | Runtime privacy switch (module blacklist toggled by agentd); physical cover guidance. **On by default** — only Bluetooth starts off (G-09) | No hardware kill switch assumed; default-on is an open gap, not a feature |
 | HDMI/external display | Shoulder-surfing, EDID parsing | Kernel/DRM hardening (Agent 20) | Low; documented, not solved |
 | Network ports/radios | Traffic bypassing Tor | Tor enforcement + firewall (Agents 15–18); rogue USB NIC blocked by USBGuard | Built-in Wi-Fi firmware is trusted-by-necessity |
 
 ## 5. Verification
 
 Automated, read-only: `tests/hardware/check-hardware-security.sh`
-(`--strict` for release gating; exit 0 = no FAIL, 1 = FAIL present,
-2 = usage error). It checks IOMMU presence/groups, kernel cmdline flags,
-USBGuard daemon/policy if present, blacklisted modules, lockdown state,
-and enumerates USB devices with their authorization state. It changes
-nothing.
+(exit 0 = no FAIL, 1 = FAIL present, 2 = usage error). It checks IOMMU
+presence/groups, kernel cmdline flags, USBGuard daemon/policy if
+present, loaded dangerous-bus modules, lockdown state, and enumerates
+USB devices with their authorization state. It changes nothing.
+
+> **Known script drift (2026-12-18) — not a release gate until fixed:**
+> the script still expects `iommu=on` on the cmdline while Secure/
+> Setup ship `iommu=force` (§3.2), so `--strict` FAILs a correct
+> Secure boot; it also FAILs if the `thunderbolt` module is loaded
+> although shipped policy leaves it loadable (§3.3); and it does not
+> check `PresentDevicePolicy`, `AuthorizedDefault`, root-only IPC or
+> `HidePII`. Treat its output as partial evidence, fix the script
+> (accept `iommu=force`, align the module list with §3.3, add the
+> missing policy checks) before using `--strict` to gate anything,
+> and do not "fix" a FAIL by weakening the shipped cmdline to match
+> the script.
 
 Manual checklist on the physical Lenovo (record BIOS version, results and
 date in the audit report; none of this can be done from the workspace VM):
@@ -234,27 +314,49 @@ date in the audit report; none of this can be done from the workspace VM):
       options (if exposed) enabled; boot order USB-first only when intended.
 - [ ] Boot Secure Mode; `dmesg | grep -i -e iommu -e amd-vi` shows AMD-Vi
       enabled; `/sys/kernel/iommu_groups/` non-empty; script `--strict` passes.
-- [ ] Insert unknown USB stick after boot → blocked, user notified, not mounted.
-- [ ] Approve it temporarily → works as storage only; unplug/replug → blocked again.
+- [ ] Insert unknown USB stick after boot → blocked and not mounted.
+      (No desktop notifier is shipped/verified: record how the user
+      actually learns it was blocked — silence is a usability finding,
+      not a pass.)
+- [ ] Approve it temporarily (`allow-device <id>` as root) → works for
+      the session **as a whole device, all interfaces** (§2.2 — not
+      "storage only"); unplug/replug → blocked again.
 - [ ] Composite/HID test device (or a second keyboard) inserted after boot →
       blocked; no keystrokes reach the session before approval.
 - [ ] USB Ethernet adapter inserted → blocked; no new interface, no traffic.
 - [ ] Kill `usbguard-daemon` → new devices still blocked (fail closed).
 - [ ] Reboot with the test device already plugged in → behaviour matches
-      §2.3 documentation (blocked once daemon runs; early-boot exposure noted).
-- [ ] Vega 10 graphics, Wi-Fi, built-in keyboard/trackpad, suspend/resume
-      (or shutdown-on-lid) all work with `iommu=on` (no `iommu=pt` needed),
-      or the downgrade is documented and signed off.
-- [ ] Normal Mode still behaves as upstream Tails (no USBGuard surprises).
+      §2.3/G-13 (allowed for the whole session, incl. possible HID use at
+      the passphrase prompt); record it as the known open limitation, and
+      confirm user-facing text says "boot with nothing untrusted plugged
+      in" rather than implying it will be blocked.
+- [ ] Vega 10 graphics, Wi-Fi, built-in keyboard/trackpad all work with
+      `iommu=force` (no `iommu=pt` needed), or the downgrade is
+      documented and signed off. Lid close locks and does **not**
+      suspend or shut down (§3.4); verify that, and that waking from
+      lock does not re-authorize blocked devices.
+- [ ] Normal Mode: cmdline upstream-identical, but USBGuard/sysctl overlay policy present as documented in the header (hot-plug blocked there too); record any surprise as a doc or code bug, not as expected stock-Tails behaviour.
 
-## 6. Handoffs
+## 6. Open gates (not handoffs to imaginary owners)
 
-- Agent 03 (distribution): add `usbguard` package + config/rules above to
-  the source overlay; generate the boot-medium rule at install time.
-- Agents 06/20 (bootloader/kernel): `amd_iommu=on iommu=on` in the Secure
-  Mode entry/UKI; verify `CONFIG_AMD_IOMMU=y` in the 6.12.121 config.
-- Agents 20/21: module blacklist §3.3, lockdown interaction.
-- Agent 26 (compatibility): physical L340-15API run of §5.
-- Agent 27 (testing): wire `check-hardware-security.sh --strict` into the
-  harness for Secure Mode images; QEMU can test USBGuard policy logic with
-  emulated devices but not AMD-Vi on real firmware.
+- G-13: present-at-boot trust. Real closure needs per-port/serial
+  approval stored in encrypted persistence, or a documented decision
+  to keep the procedural mitigation; software alone cannot undo
+  pre-daemon enumeration.
+- G-06: §5 executed on the physical Lenovo with archived evidence
+  (IOMMU groups populated, hot-plug blocked, daemon-kill fail-closed,
+  Vega 10 stable under `iommu=force`). QEMU can test USBGuard policy
+  logic with emulated devices, not AMD-Vi on real firmware.
+- G-01: pre-OS phase stays unauthenticated for Marock's
+  grub.cfg/cmdline/initrd until a signed chain exists; USBGuard and
+  IOMMU do not cover it.
+- Verification tooling: fix the §5 script drift (`iommu=force`,
+  thunderbolt module expectation, missing USBGuard policy checks)
+  before `--strict` gates a release; a green run today would not
+  prove the shipped policy, and a red run may only prove the script
+  is stale.
+- Claim allowed today: "hot-plugged USB devices are blocked by
+  default in both modes; Secure Mode requests IOMMU enforcement on
+  the kernel cmdline". Claims not allowed: "BadUSB-proof",
+  "DMA-proof", "stable", externally audited, or any price/value
+  figure derived from these controls before G-06 evidence exists.

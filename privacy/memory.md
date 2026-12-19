@@ -181,4 +181,4 @@ Secure Mode with persistence unlocked, and a hard-power-cut control
   — https://www2.tails.net/contribute/design/kernel_hardening/
 - Tails cold-boot / memory-erasure design and automated erasure test
   scenarios (nightly cucumber reports), checked 2026-12-16.
-- Baseline: `docs/BASELINE.md` (Tails 7.19, kernel 6.12.121).
+- Baseline: `docs/BASELINE.md` (Tails 7.19.1, kernel 6.12.121).

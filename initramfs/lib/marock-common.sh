@@ -115,6 +115,37 @@ marock_is_uint() {
     case $1 in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac
 }
 
+# Canonical decimal (no leading zeros) with a digit bound. This matters
+# for fail-closed behaviour, not cosmetics: dash `[ 999...9 -lt 1 ]`
+# errors with rc=2, which an `if` reads as false, silently bypassing
+# anti-rollback / data-block / timeout checks, and `$((08))` is a fatal
+# arithmetic error that would kill mountroot() and reach panic().
+# Every numeric config/manifest/env value must pass this before any
+# comparison or arithmetic touches it.
+marock_is_bounded_uint() { # value max-digits
+    case $1 in '' | *[!0-9]* | 0?*) return 1 ;; esac
+    [ "${#1}" -le "$2" ]
+}
+
+# LUKS UUIDs are reported by blkid/udev in lowercase (/dev/disk/by-uuid),
+# but a pinned or cmdline UUID may legitimately be written uppercase.
+# Normalise instead of failing discovery (or a pinned/cmdline mismatch)
+# on case alone. Pure shell: no tr(1) dependency in the initramfs.
+marock_normalize_uuid() {
+    _nu_out=
+    _nu_rest=$1
+    while [ -n "$_nu_rest" ]; do
+        _nu_c=${_nu_rest%"${_nu_rest#?}"}
+        _nu_rest=${_nu_rest#?}
+        case $_nu_c in
+            A) _nu_c=a ;; B) _nu_c=b ;; C) _nu_c=c ;;
+            D) _nu_c=d ;; E) _nu_c=e ;; F) _nu_c=f ;;
+        esac
+        _nu_out=$_nu_out$_nu_c
+    done
+    printf '%s' "$_nu_out"
+}
+
 # Reverse-order teardown of everything opened so far. Best effort, never
 # masks the original error, never prints secrets (there are none to print).
 marock_cleanup() {
@@ -179,27 +210,62 @@ marock_fail() {
 marock_parse_cmdline() {
     _cmdline=$(cat "$MAROCK_CMDLINE_FILE" 2>/dev/null) || _cmdline=
     _break_requested=0
+    _seen_secure=0
+    _seen_uuid=0
     # shellcheck disable=SC2086 # deliberate word splitting of cmdline
     for _tok in $_cmdline; do
         case $_tok in
-            marock.secure=1) MAROCK_SECURE=1 ;;
-            marock.secure=0) MAROCK_SECURE=0 ;;
-            marock.uuid=*) MAROCK_CMDLINE_UUID=${_tok#marock.uuid=} ;;
-            marock.passphrase=* | marock.password=* | marock.keyfile=* | \
-            cryptkey=* | passphrase=* | password=*)
+            marock.secure=1 | marock.secure=0)
+                # Exactly one, as the UKI builder already requires:
+                # last-token-wins would let an appended token flip
+                # the mode the signed entry intended.
+                if [ "$_seen_secure" = 1 ]; then
+                    marock_fail "duplicate marock.secure on kernel cmdline" 2
+                    return 2
+                fi
+                _seen_secure=1
+                MAROCK_SECURE=${_tok#marock.secure=}
+                ;;
+            marock.uuid=*)
+                if [ "$_seen_uuid" = 1 ]; then
+                    marock_fail "duplicate marock.uuid on kernel cmdline" 2
+                    return 2
+                fi
+                _seen_uuid=1
+                MAROCK_CMDLINE_UUID=${_tok#marock.uuid=}
+                ;;
+            *passphrase* | *password* | *passwd* | *keyfile* | \
+            cryptkey* | rd.luks.key* | luks.key*)
                 marock_fail "secret material on kernel cmdline is forbidden" 2
                 return 2
                 ;;
-            break=* | break) _break_requested=1 ;;
+            MAROCK_*=*)
+                # Unknown cmdline parameters become init environment
+                # variables. Uppercase MAROCK_* is never part of the
+                # boot contract (lowercase marock.* is); it is an
+                # attempt to inject test-only overrides such as
+                # MAROCK_FAIL_ACTION=return or MAROCK_CMD_* paths.
+                marock_fail "MAROCK_* environment injection on kernel cmdline is forbidden" 2
+                return 2
+                ;;
+            break=* | break | rd.break* | init=* | rdinit=* | single | \
+            emergency | rescue | debug | systemd.unit=* | \
+            systemd.mask=* | rd.systemd.unit=* | \
+            marock.mode=normal | marock.mode=setup)
+                _break_requested=1
+                ;;
         esac
     done
     if [ "$_break_requested" = 1 ] && [ "$MAROCK_SECURE" = 1 ]; then
-        marock_fail "break= (rescue shell) is forbidden in Secure Mode" 2
+        marock_fail "rescue/debug override is forbidden in Secure Mode" 2
         return 2
     fi
-    if [ -n "$MAROCK_CMDLINE_UUID" ] && ! marock_is_uuid "$MAROCK_CMDLINE_UUID"; then
-        marock_fail "marock.uuid is not a valid UUID" 2
-        return 2
+    if [ -n "$MAROCK_CMDLINE_UUID" ]; then
+        if ! marock_is_uuid "$MAROCK_CMDLINE_UUID"; then
+            marock_fail "marock.uuid is not a valid UUID" 2
+            return 2
+        fi
+        MAROCK_CMDLINE_UUID=$(marock_normalize_uuid "$MAROCK_CMDLINE_UUID")
     fi
     return 0
 }
@@ -243,10 +309,54 @@ marock_load_config() {
                 ;;
         esac
     done <"$MAROCK_CONFIG_FILE"
-    if [ -n "$MAROCK_PINNED_UUID" ] && ! marock_is_uuid "$MAROCK_PINNED_UUID"; then
-        marock_fail "PINNED_UUID in config is not a valid UUID" 2
+    if [ -n "$MAROCK_PINNED_UUID" ]; then
+        if ! marock_is_uuid "$MAROCK_PINNED_UUID"; then
+            marock_fail "PINNED_UUID in config is not a valid UUID" 2
+            return 2
+        fi
+        MAROCK_PINNED_UUID=$(marock_normalize_uuid "$MAROCK_PINNED_UUID")
+    fi
+    # PARTLABEL is joined onto /dev/disk/by-partlabel: a value with a
+    # slash or dotdot would redirect discovery (and the passphrase
+    # prompt) to an arbitrary device path. GPT labels are <=36 chars.
+    case $MAROCK_PARTLABEL in '' | . | .. | *[!A-Za-z0-9._-]*)
+        marock_fail "PARTLABEL must be a plain GPT partition label" 2
+        return 2
+        ;;
+    esac
+    if [ "${#MAROCK_PARTLABEL}" -gt 36 ]; then
+        marock_fail "PARTLABEL must be a plain GPT partition label" 2
         return 2
     fi
+    case $MAROCK_PUBKEY_PATH in /*) ;; *)
+        marock_fail "PUBKEY_PATH must be an absolute path" 2
+        return 2
+        ;;
+    esac
+    case $MAROCK_PUBKEY_PATH in *//* | */../* | */..)
+        marock_fail "PUBKEY_PATH must not contain .. or //" 2
+        return 2
+        ;;
+    esac
+    # Overlay size goes into a mount option: only NN% (1-100) or a
+    # bounded byte count, nothing that could smuggle extra options.
+    case $MAROCK_OVERLAY_TMPFS_SIZE in
+        *%)
+            _pct=${MAROCK_OVERLAY_TMPFS_SIZE%\%}
+            if ! marock_is_bounded_uint "$_pct" 3 ||
+                [ "$_pct" -lt 1 ] || [ "$_pct" -gt 100 ]; then
+                marock_fail "OVERLAY_TMPFS_SIZE percent must be 1-100" 2
+                return 2
+            fi
+            ;;
+        *)
+            if ! marock_is_bounded_uint "$MAROCK_OVERLAY_TMPFS_SIZE" 15 ||
+                [ "$MAROCK_OVERLAY_TMPFS_SIZE" -lt 1 ]; then
+                marock_fail "OVERLAY_TMPFS_SIZE must be NN% or bytes" 2
+                return 2
+            fi
+            ;;
+    esac
     case $MAROCK_SYSTEM_FSTYPE in ext4) ;; *)
         marock_fail "SYSTEM_FSTYPE must be ext4" 2
         return 2
@@ -257,13 +367,19 @@ marock_load_config() {
         return 2
         ;;
     esac
-    for _n in "$MAROCK_UNLOCK_TRIES" "$MAROCK_UNLOCK_TIMEOUT" \
-        "$MAROCK_DISCOVERY_TIMEOUT" "$MAROCK_MIN_SECURITY_VERSION"; do
-        if ! marock_is_uint "$_n"; then
-            marock_fail "numeric config value expected, got: $_n" 2
-            return 2
-        fi
-    done
+    # Bounded canonical decimals only (see marock_is_bounded_uint):
+    # an unbounded DISCOVERY_TIMEOUT would make the wait comparison
+    # error forever instead of timing out fail-closed.
+    if ! marock_is_bounded_uint "$MAROCK_UNLOCK_TRIES" 2 ||
+        [ "$MAROCK_UNLOCK_TRIES" -lt 1 ] ||
+        ! marock_is_bounded_uint "$MAROCK_UNLOCK_TIMEOUT" 5 ||
+        [ "$MAROCK_UNLOCK_TIMEOUT" -lt 1 ] ||
+        ! marock_is_bounded_uint "$MAROCK_DISCOVERY_TIMEOUT" 5 ||
+        ! marock_is_bounded_uint "$MAROCK_MIN_SECURITY_VERSION" 9 ||
+        [ "$MAROCK_MIN_SECURITY_VERSION" -lt 1 ]; then
+        marock_fail "numeric config value out of bounds" 2
+        return 2
+    fi
     case $MAROCK_MANIFEST_NAME in '' | */* | *..*)
         marock_fail "MANIFEST_NAME must be a plain file name" 2
         return 2
@@ -306,6 +422,10 @@ marock_device_ok() {
 # tampered cmdline cannot redirect the passphrase prompt to a foreign LUKS
 # header) > exactly one crypto_LUKS device. Ambiguity fails closed.
 marock_discover_device() {
+    if ! marock_is_bounded_uint "$MAROCK_DISCOVERY_TIMEOUT" 5; then
+        marock_fail "DISCOVERY_TIMEOUT out of bounds" 3
+        return 3
+    fi
     if [ -n "$MAROCK_PINNED_UUID" ] && [ -n "$MAROCK_CMDLINE_UUID" ] &&
         [ "$MAROCK_PINNED_UUID" != "$MAROCK_CMDLINE_UUID" ]; then
         marock_fail "marock.uuid does not match the pinned UUID" 3
@@ -354,6 +474,13 @@ marock_discover_device() {
 # Unlock. cryptsetup prompts on the tty itself (echo off); the passphrase is
 # never visible to this script. No keyfile, no cmdline secret, LUKS2 only.
 marock_unlock() {
+    if ! marock_is_bounded_uint "$MAROCK_UNLOCK_TRIES" 2 ||
+        [ "$MAROCK_UNLOCK_TRIES" -lt 1 ] ||
+        ! marock_is_bounded_uint "$MAROCK_UNLOCK_TIMEOUT" 5 ||
+        [ "$MAROCK_UNLOCK_TIMEOUT" -lt 1 ]; then
+        marock_fail "unlock tries/timeout out of bounds" 4
+        return 4
+    fi
     if ! "$MAROCK_CMD_CRYPTSETUP" isLuks --type luks2 "$MAROCK_DEVICE" 2>/dev/null; then
         marock_fail "system volume is not a LUKS2 device" 4
         return 4
@@ -396,6 +523,25 @@ marock_mount_system() {
 # MIN_SECURITY_VERSION anti-rollback floor. Nothing about how the root
 # filesystem is verified may come from unsigned on-disk metadata.
 marock_verify_manifest() {
+    # Validate the policy globals here, not only in the config loader:
+    # the installer-path gate sets them from its environment, and a
+    # non-numeric MIN_SECURITY_VERSION would make the anti-rollback
+    # comparison error out (rc=2 read as false) and be skipped.
+    if ! marock_is_bounded_uint "$MAROCK_MIN_SECURITY_VERSION" 9 ||
+        [ "$MAROCK_MIN_SECURITY_VERSION" -lt 1 ]; then
+        marock_fail "MIN_SECURITY_VERSION out of bounds" 6
+        return 6
+    fi
+    case $MAROCK_REQUIRE_MANIFEST_V2 in 0 | 1) ;; *)
+        marock_fail "REQUIRE_MANIFEST_V2 must be 0 or 1" 6
+        return 6
+        ;;
+    esac
+    case $MAROCK_VERITY_FULL_VERIFY in 0 | 1) ;; *)
+        marock_fail "VERITY_FULL_VERIFY must be 0 or 1" 6
+        return 6
+        ;;
+    esac
     _manifest=$MAROCK_SYSTEM_MOUNT/$MAROCK_MANIFEST_NAME
     _sig=$_manifest.sig
     if [ ! -f "$MAROCK_PUBKEY_PATH" ] || [ -L "$MAROCK_PUBKEY_PATH" ]; then
@@ -484,7 +630,7 @@ marock_verify_manifest() {
         ;;
     esac
     if [ "$MAROCK_MANIFEST_VERSION" = 2 ]; then
-        if ! marock_is_uint "$MAROCK_SECURITY_VERSION" ||
+        if ! marock_is_bounded_uint "$MAROCK_SECURITY_VERSION" 9 ||
             [ "$MAROCK_SECURITY_VERSION" -lt 1 ]; then
             marock_fail "invalid SECURITY_VERSION in manifest" 6
             return 6
@@ -510,7 +656,7 @@ marock_verify_manifest() {
                 ;;
             esac
         done
-        if ! marock_is_uint "$MAROCK_VERITY_DATA_BLOCKS" ||
+        if ! marock_is_bounded_uint "$MAROCK_VERITY_DATA_BLOCKS" 12 ||
             [ "$MAROCK_VERITY_DATA_BLOCKS" -lt 1 ]; then
             marock_fail "invalid VERITY_DATA_BLOCKS in manifest" 6
             return 6
@@ -557,7 +703,7 @@ marock_verify_manifest() {
         _rest=${_pair#*:}
         _size=${_rest%%:*}
         _path=${_rest#*:}
-        if ! marock_is_uint "$_size" || [ "$_size" -lt 1 ]; then
+        if ! marock_is_bounded_uint "$_size" 15 || [ "$_size" -lt 1 ]; then
             marock_fail "$_name is not a positive number" 6
             return 6
         fi
@@ -592,6 +738,18 @@ marock_verify_manifest() {
 # defaults to kernel panic: a tampered root filesystem must not keep
 # running. --ignore-corruption / --check-at-most-once are never used.
 marock_open_verity() {
+    # Never silently downgrade the corruption policy: an unrecognised
+    # value used to fall through to dm-verity's ioerror default.
+    case $MAROCK_VERITY_ON_CORRUPTION in panic | restart | ioerror) ;; *)
+        marock_fail "VERITY_ON_CORRUPTION must be panic|restart|ioerror" 7
+        return 7
+        ;;
+    esac
+    case $MAROCK_VERITY_FULL_VERIFY in 0 | 1) ;; *)
+        marock_fail "VERITY_FULL_VERIFY must be 0 or 1" 7
+        return 7
+        ;;
+    esac
     MAROCK_LOOP_DATA=$("$MAROCK_CMD_LOSETUP" -r --find --show \
         "$MAROCK_SYSTEM_MOUNT/$MAROCK_SQUASHFS_PATH" 2>/dev/null) || MAROCK_LOOP_DATA=
     if [ -z "$MAROCK_LOOP_DATA" ]; then

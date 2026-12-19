@@ -78,11 +78,15 @@ class TestLiveFirewallEgress(unittest.TestCase):
 
     def test_established_only_tor_marked(self):
         # No blanket established accept anywhere in the live ruleset.
+        # Sole extra shape: the address/interface/port-pinned Tor
+        # Browser veth SOCKS reply rule (see veth test below).
         for line in self.fw.splitlines():
             if ("established" in line and "accept" in line
                     and not line.strip().startswith("#")):
                 self.assertTrue(
-                    "ct mark 0x4d52" in line or "l4proto icmp" in line,
+                    "ct mark 0x4d52" in line or "l4proto icmp" in line
+                    or ('oifname "veth*"' in line
+                        and "tcp sport 9050" in line),
                     f"blanket established accept: {line.strip()}")
         # Tor egress marks its conntrack entries for the reply path.
         self.assertIn("meta skuid $TOR_UID counter name fw_out_tor "
@@ -138,6 +142,36 @@ class TestLiveFirewallEgress(unittest.TestCase):
         for body in (self.out, self.inp, self.fwd):
             self.assertIn("priority -5; policy drop", body)
 
+    def test_tor_browser_veth_socks_exemption_narrow(self):
+        # Input: netns browser -> host SOCKS, exactly one shape.
+        inp_rule = ('iifname "veth*" ip saddr 10.200.1.0/24 '
+                    'ip daddr 10.200.1.1 tcp dport 9050 '
+                    'counter accept')
+        self.assertIn(inp_rule, self.inp)
+        # Before the mode gating that drops new inbound in
+        # secure/lockdown, after the invalid drop.
+        self.assertLess(self.inp.index("ct state invalid"),
+                        self.inp.index(inp_rule))
+        self.assertLess(self.inp.index(inp_rule),
+                        self.inp.index("fw_in_final"))
+        # Output: established SOCKS replies, pinned the other way,
+        # BEFORE the LAN category (10.200.1.0/24 is in lan_v4 and
+        # secure/lockdown would drop the replies).
+        out_rule = ('oifname "veth*" ip saddr 10.200.1.1 '
+                    'ip daddr 10.200.1.0/24 tcp sport 9050 '
+                    'ct state established counter accept')
+        self.assertIn(out_rule, self.out)
+        self.assertLess(self.out.index(out_rule),
+                        self.out.index("fw_lan"))
+        # No wider veth accept anywhere, and forward stays drop:
+        # the netns gets SOCKS to the host, never routing through it.
+        for line in self.fw.splitlines():
+            if "veth" in line and "accept" in line \
+                    and not line.strip().startswith("#"):
+                self.assertIn(line.strip(), (inp_rule, out_rule))
+        self.assertNotIn("veth", self.fwd)
+        self.assertNotIn("accept", self.fwd)
+
     def test_captive_portal_caveat_documented(self):
         self.assertIn("captive portals", self.fw)
         self.assertIn("switch", self.fw)
@@ -170,9 +204,26 @@ class TestTemplateRuleset(unittest.TestCase):
             if ("established" in line and "accept" in line
                     and not line.strip().startswith("#")):
                 self.assertTrue(
-                    "ct mark 0x4d52" in line or "l4proto icmp" in line,
+                    "ct mark 0x4d52" in line or "l4proto icmp" in line
+                    or ('oifname "veth*"' in line
+                        and "tcp sport 9050" in line),
                     f"blanket established accept: {line.strip()}")
         self.assertIn("ct mark set 0x4d52 accept", self.out)
+
+    def test_tor_browser_veth_socks_exemption_narrow(self):
+        self.assertIn(
+            'iifname "veth*" ip saddr 10.200.1.0/24 '
+            'ip daddr 10.200.1.1 tcp dport 9050 '
+            'counter name ac_veth_tor accept', self.inp)
+        out_rule = ('oifname "veth*" ip saddr 10.200.1.1 '
+                    'ip daddr 10.200.1.0/24 tcp sport 9050 '
+                    'ct state established '
+                    'counter name ac_veth_tor accept')
+        self.assertIn(out_rule, self.out)
+        # Replies accepted before the LAN drop would eat them.
+        self.assertLess(self.out.index(out_rule),
+                        self.out.index("ac_lan_blocked drop"))
+        self.assertNotIn("veth", chain(self.tpl, "forward"))
 
     def test_category_drops_before_tor(self):
         tor = self.out.index("ac_tor_egress")

@@ -26,30 +26,52 @@ while [[ $# -gt 0 ]]; do
         --days)       need_value "$@"; DAYS=$2; shift 2 ;;
         --dry-run)    DRY_RUN=1; shift ;;
         -h|--help)    usage; exit 0 ;;
-        *) die "unknown argument: $1" ;;
+        *) die "unknown argument (see --help)" ;;
     esac
 done
 [[ -n $PREFIX ]] || { usage >&2; die "--out-prefix is required"; }
 command -v openssl >/dev/null 2>&1 || die "openssl not installed"
-if ! [[ $DAYS =~ ^[0-9]+$ ]] || (( DAYS < 365 || DAYS > 36500 )); then
+# Decimal, length-capped: (( )) would read 0365 as octal and a huge
+# value could wrap 64-bit arithmetic into the accepted range.
+if ! [[ $DAYS =~ ^[0-9]{1,9}$ ]]; then
     die "--days must be 365..36500 (a MOK is long-lived; short certs force re-enrollment everywhere)"
 fi
-case "$CN" in
-    */*|"") die "--cn must be non-empty and contain no '/'" ;;
-esac
+DAYS=$((10#$DAYS))
+if (( DAYS < 365 || DAYS > 36500 )); then
+    die "--days must be 365..36500 (a MOK is long-lived; short certs force re-enrollment everywhere)"
+fi
+# CN goes into an openssl -subj string: keep it to a plain printable
+# name so it cannot inject extra DN fields or control characters.
+if ! [[ $CN =~ ^[A-Za-z0-9][A-Za-z0-9\ .,_@()\'-]*$ ]]; then
+    die "--cn must be a plain name (letters, digits, space and .,_@()'- only)"
+fi
 PREFIX_DIR=$(dirname -- "$PREFIX")
 [[ -d $PREFIX_DIR ]] || die "output directory does not exist: $PREFIX_DIR"
+PREFIX_DIR=$(cd -- "$PREFIX_DIR" && pwd -P)
+PREFIX="$PREFIX_DIR/$(basename -- "$PREFIX")"
 # The private key must never land in a git work tree (one `git add -A`
-# from publication) or a world-writable directory.
-if git -C "$PREFIX_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    die "refusing to write a signing key inside a git work tree: $PREFIX_DIR (use an offline directory outside any repo)"
-fi
-if find "$PREFIX_DIR" -maxdepth 0 -perm -0002 | grep -q .; then
+# from publication) or a world-writable directory. Walk ancestors for
+# .git directly so the check holds even where git is not installed.
+dir_walk=$PREFIX_DIR
+while :; do
+    if [[ -e "$dir_walk/.git" ]]; then
+        die "refusing to write a signing key inside a git work tree: $PREFIX_DIR (use an offline directory outside any repo)"
+    fi
+    [[ $dir_walk == "/" ]] && break
+    dir_walk=$(dirname -- "$dir_walk")
+done
+dir_perms=$(stat -c '%a' "$PREFIX_DIR" 2>/dev/null) \
+    || die "cannot stat output directory: $PREFIX_DIR"
+if (( (8#$dir_perms & 8#002) != 0 )); then
     die "output directory is world-writable: $PREFIX_DIR"
 fi
 
 for ext in key pem cer fingerprint.txt; do
-    [[ ! -e "${PREFIX}.${ext}" ]] || die "refusing to overwrite ${PREFIX}.${ext}"
+    # -L as well as -e: a dangling symlink passes -e and openssl would
+    # write the private key through it to wherever it points.
+    if [[ -e "${PREFIX}.${ext}" || -L "${PREFIX}.${ext}" ]]; then
+        die "refusing to overwrite ${PREFIX}.${ext}"
+    fi
 done
 # Rollback: a half-generated key set is worse than none (a .cer whose .key
 # was never written invites enrolling a cert nobody can sign with).
@@ -86,7 +108,6 @@ if [[ $DRY_RUN -eq 0 ]]; then
     pem_fp=$(openssl x509 -in "${PREFIX}.pem" -fingerprint -sha256 -noout)
     cer_fp=$(openssl x509 -inform DER -in "${PREFIX}.cer" -fingerprint -sha256 -noout)
     [[ $pem_fp == "$cer_fp" ]] || die ".pem/.cer fingerprint mismatch; partial files removed"
-    trap - ERR
     # Public fingerprint card: this (not the .cer) is what gets published
     # out-of-band and passed to enroll-mok.sh --expected-fingerprint.
     {
@@ -97,6 +118,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
         echo "Verify before enrolling: enroll-mok.sh --cer marock-mok.cer --expected-fingerprint <value above>"
     } > "${PREFIX}.fingerprint.txt"
     chmod 644 "${PREFIX}.pem" "${PREFIX}.cer" "${PREFIX}.fingerprint.txt"
+    trap - ERR
     echo "Created: ${PREFIX}.key (0600, keep OFFLINE, never in repo/CI/USB image)"
     echo "         ${PREFIX}.pem ${PREFIX}.cer ${PREFIX}.fingerprint.txt (public)"
     echo "Certificate fingerprint (publish out-of-band for enrollment checks):"

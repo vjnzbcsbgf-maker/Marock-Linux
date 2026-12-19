@@ -1,14 +1,55 @@
 # Marock Linux — Roadmap
 
-Status: phase 1–3 plan, 2026-12-16. Update 2026-12-17: v0.1.0 ISO CI
-green + physical Lenovo boot/Wi-Fi/audio PASS; v0.2.0-experimental
-installer USB image built (GPT ESP+MAROCKLIVE, initramfs TTY wizard
-provisions LUKS2 BOOT+SYSTEM in free space, GRUB default Marock Normal
-timeout 10 s). Remaining gates: physical Lenovo provisioning + Secure
-boot, MOK enrollment/Secure Boot, dm-verity+manifest in Secure path,
-Agent 30 second-pass audit. NO-GO for release claims stands. Binding inputs:
+Status: **0.3.0-experimental** (Tails 7.19.1 derivado), 2026-12-18.
+No es stable, no está auditado externamente y el NO-GO sigue vigente:
+venta como producto real sigue bloqueada hasta cerrar los gates de
+abajo con evidencia. Binding inputs:
 [`docs/BASELINE.md`](docs/BASELINE.md), [`ARCHITECTURE.md`](ARCHITECTURE.md)
-(ADRs), [`AGENT_OWNERSHIP.md`](AGENT_OWNERSHIP.md).
+(ADRs), [`AGENT_OWNERSHIP.md`](AGENT_OWNERSHIP.md) y el registro vivo
+[`docs/product/grietas.md`](docs/product/grietas.md) (G-01…G-33), que
+manda sobre cualquier resumen de este roadmap si discrepan.
+
+Estado honesto a 2026-12-18:
+
+- Probado: v0.1.0 ISO booteó en la Lenovo física (Wi-Fi/audio PASS);
+  imagen instaladora USB (GPT ESP+MAROCKLIVE) con wizard TTY que
+  aprovisiona LUKS2 BOOT+SYSTEM (+PERSIST opcional), GRUB por defecto
+  Marock Normal con timeout 10 s; QEMU E2E verde en la pasada de 95.
+- Cerrado **en código+tests locales/QEMU**, sin evidencia física
+  completa todavía: dm-verity impuesto en Secure (clave de firma por
+  instalación dentro de BOOT cifrado; no prueba origen oficial),
+  init-bottom fail-closed en Secure, backup sin cadena de symlinks,
+  duress PIN ≥6, `boot_slots` GUI (solo metadatos), flujo MOK guiado
+  con `protected=false` (enrolar no autentica grub.cfg/cmdline/
+  initrd/squashfs) y tooling de firma fail-closed **sin clave real**.
+- **Reabierto/añadido por la auditoría 300** (ver grietas.md):
+  G-04/P0 el código de presencia viajaba en claro por el bus de
+  sesión (capturable vía BecomeMonitor por el mismo uid; el código
+  ya ordena GUI verificada → tty y la notificación es aviso sin
+  código, pero faltan test con bus real, actualizar el test que aún
+  espera el canal viejo —`test_channel_order_and_gui_gate` falla— y
+  evidencia GNOME/Lenovo); G-31/P0 Secure moría en el layout real
+  porque `is_uuid` rechazaba el UUID FAT corto `4D41-524C` de
+  MAROCKLIVE (código corregido aceptando formato FAT sin ensanchar
+  `is_uuid`, bloquea todas las MAROCKLIVE presentes y el stub ya
+  devuelve `4D41-524C` exigiendo éxito, suite instalador 38 OK/1
+  skipped; faltan re-ejecutar QEMU y arranque Secure físico en la
+  Lenovo: arreglado en código+unit, no probado en hardware); G-32/P1
+  remanencia en claro dentro de BOOT/SYSTEM/PERSIST en USB
+  reutilizada (código ya sobrescribe la partición entera con
+  readback; falta test QEMU con patrón sembrado, tiempo real en la
+  Kingston y decisión sobre el espacio sin asignar, que puede
+  retener datos recuperables y nunca se promete borrado);
+  G-33/P1 BORRAR/validación de disco ya tienen tests conductuales
+  con stubs PATH (orden de borrado y rechazos sin `parted rm`,
+  etiquetas duplicadas), pero falta el modo QEMU
+  `wizard-interrupted`, las ramas recovery/persistence con
+  respuestas reales (wizard-full teclea `n`/`n`) y la prueba
+  física: un stub verde no prueba timing kernel/udev.
+- Sigue abierto: G-01 ESP sin autenticar sin MOK+cadena firmada,
+  G-03 sin clave offline de release (descargas/updates sin firmar),
+  prueba física Lenovo completa (SETUP COMPLETE, Secure, Normal,
+  BORRAR, negativos), auditoría externa y revisión legal.
 
 Rules for every phase:
 
@@ -136,6 +177,29 @@ Gate G4 — all must hold:
       fixed or the release blocked.
 - [ ] Boot-integrity audit (Agent 09) independently reproduces the tamper
       tests of G3 and signs off, or blocks.
+- [ ] G-04 presence confirmation proven, not asserted: test with a real
+      session bus where a uid-1000 `BecomeMonitor` client cannot capture
+      any secret (the code must never travel over the session bus;
+      notification, if used, is a code-less notice), stale tests that
+      expected the notification channel updated, and GNOME/Lenovo
+      evidence that GUI/tty delivery works or fails closed.
+- [ ] G-31 regression covered with reality: installer test stub already
+      returns the short FAT serial (`4D41-524C`) for MAROCKLIVE and
+      requires success (38 OK/1 skipped, 2026-12-18); still required:
+      Secure boot succeeds in the real ESP+MAROCKLIVE+BOOT+SYSTEM
+      layout in QEMU and on the physical Lenovo. Unit green alone
+      does not close G-31.
+- [ ] G-33 interrupted-install recovery proven end to end: QEMU
+      `wizard-interrupted` mode provisions halfway, reboots into
+      Setup, types `BORRAR` and completes; recovery/persistence
+      wizard branches exercised with real `y` answers (not only
+      `n`/`n`); stub tests alone do not count as hardware evidence.
+- [ ] G-32 remanence proven: QEMU test seeds a plaintext pattern in the
+      free interior of BOOT/SYSTEM/PERSIST, provisions, and finds no
+      pattern in raw reads outside the LUKS header; wizard copy states
+      the logical-overwrite/wear-leveling limit and that unassigned
+      space is untouched (explicit opt-in erase or documented warning,
+      never a default promise).
 
 ## Phase 5 — Validation on real targets
 
@@ -162,6 +226,11 @@ BLOCKED-ENV until run on the target, with the exact procedure recorded:
       builds with identical SHA-256, or differences explained byte-wise.
 - [ ] Installation and recovery docs followed verbatim by someone other than
       their author; every deviation fixed in the docs.
+- [ ] Full-wipe provisioning timed on the real Kingston/Lenovo (the
+      whole-partition zeroing added for G-32 costs minutes on slow USB):
+      published time range matches measurement, and an interrupted
+      install is retried via the wizard's `BORRAR` path without
+      reflashing, photographed end to end.
 
 ## Phase 6 — Release
 
@@ -188,6 +257,15 @@ Gate G6 — release acceptance criteria, all must hold:
       versioning and release notes state experimental vs. production status
       honestly. **Marock is not declared production-ready unless every box
       above is checked with evidence.**
+- [ ] Commercial honesty gate (only if sold): price justified item by
+      item by hardware + support + audit/maintenance costs actually
+      incurred — no invented valuation, no "stable"/"10/10"/externally
+      audited claim without the corresponding evidence; GPL compliance
+      (source offer, licence texts, SBOM complete) since GPL permits
+      selling without closing the code; legal checklist closed
+      (firmware redistribution per blob, trademark/Tails-derivative
+      naming, consumer/warranty and privacy notices, vulnerability
+      disclosure mailbox + patch SLA after upstream Tails releases).
 
 ## Dependencies and critical path
 
@@ -214,4 +292,8 @@ Phase 2 and gate Phase 4, not the prototype boot path.
 | M6 Release | G6 passed; Agent 30 approves; signed metadata published |
 
 Until M6, every artifact is labeled **experimental** and every document
-states the Secure Boot / evil-maid limitation where it matters.
+states the Secure Boot / evil-maid limitation where it matters. The
+audit-300 gates (G-04, G-31, G-32, G-33) sit on the critical path between M3
+and M5: code fixes alone do not move a milestone; the bus-real test,
+the FAT-UUID regression, the QEMU remanence and wizard-interrupted tests and the physical
+Lenovo run do.

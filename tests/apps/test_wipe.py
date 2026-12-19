@@ -165,7 +165,8 @@ class HonestyAndCli(unittest.TestCase):
         parser.optionxform = str
         parser.read(DESKTOP)
         entry = parser["Desktop Entry"]
-        self.assertEqual(entry["Exec"], "marock-wipe --gui")
+        self.assertEqual(entry["Exec"], "/usr/bin/python3 -I "
+                         "/usr/local/bin/marock-wipe --gui")
         self.assertIn("Security", entry["Categories"])
         self.assertIn("SSD", entry["Comment"])
         self.assertIn("Name[en]", entry)

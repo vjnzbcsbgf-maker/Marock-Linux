@@ -19,10 +19,13 @@ HONEST LIMITS:
 - Crypto-erase destroys the persistence LUKS header: that data is gone
   permanently, including for you. It is off unless enabled at setup.
 - The config lives in /etc/marock/duress.json (mode 0600). In a live
-  amnesic session /etc is tmpfs, so a copy is also written to unlocked
-  Tails persistence when present; without persistence the PIN must be
-  set again each session. The copy is only made if the persistence
-  directory already exists; this module never creates or unlocks it.
+  amnesic session /etc is tmpfs, so copies are also written to
+  unlocked persistence when present: Marock persistence first
+  (/live/persistence/marock/marock), then stock Tails persistence
+  (/live/persistence/TailsData_unlocked); loading prefers the same
+  order. Without persistence the PIN must be set again each session.
+  A copy is only made if the persistence directory already exists
+  (and is not a symlink); this module never creates or unlocks it.
 
 Rate limiting: 5 failed attempts lock triggering for 15 minutes; the
 counter is persisted in the config file. Verification is constant-time.
@@ -43,15 +46,30 @@ import time
 from contextlib import contextmanager
 
 DEFAULT_CONFIG = "/etc/marock/duress.json"
+# Stock Tails persistence (legacy copy location).
 PERSISTENCE_DIR = "/live/persistence/TailsData_unlocked"
+# Marock persistence: mountpoint /live/persistence/marock, own
+# subtree marock/ (same dir profiles/updates/killswitch use).
+# Copied to / written before, and loaded before, the stock copy.
+MAROCK_PERSISTENCE_DIR = "/live/persistence/marock/marock"
 PERSISTENCE_NAME = "marock-duress.json"
+DEFAULT_MOUNTINFO = "/proc/self/mountinfo"
+MAROCK_MOUNTPOINT = "/live/persistence/marock"
+HOME_PERSISTENT = "/home/amnesia/Persistent"
+MAPPER_NAME = "marock-persistence"
+MAPPER_PATH = "/dev/mapper/" + MAPPER_NAME
 ITERATIONS = 600_000
 MAX_FAILS = 5
 LOCKOUT_SECONDS = 900
+# Canonical minimum PIN length: the single source of truth.
+# marock-agentd (v_pin/PIN_RE) and marock-control (pin_error) must
+# mirror this floor (>= 6) for setup, current_pin and trigger alike;
+# a lower floor there only lets a 4-5 char PIN reach this module and
+# be rejected here. Never lower this below 6.
 MIN_PIN_LEN = 6
 MAX_PIN_LEN = 256
 _MAX_ITERATIONS = 5_000_000
-_DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._/-]+$")
+_DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._/-]+\Z")
 _thread_lock = threading.RLock()
 # In-memory floor for the fail counter: if persisting the counter
 # fails (or a stale persistence copy is loaded), guessing must not
@@ -184,29 +202,54 @@ def _read_config(path):
 
 
 def _persistence_copy_path(persistence_dir):
-    if persistence_dir and os.path.isdir(persistence_dir):
+    # Never through a symlinked directory: the copy is trusted by
+    # root on load, so a planted link must not redirect the write
+    # (or the read) outside real unlocked persistence.
+    if persistence_dir and os.path.isdir(persistence_dir) \
+            and not os.path.islink(persistence_dir):
         return os.path.join(persistence_dir, PERSISTENCE_NAME)
     return None
 
 
+def _copy_paths(marock_persistence_dir, persistence_dir):
+    """Existing persistence copy paths, Marock before stock."""
+    paths = []
+    for directory in (marock_persistence_dir, persistence_dir):
+        path = _persistence_copy_path(directory)
+        if path and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _resolve_marock_dir(marock_persistence_dir):
+    # None = default (resolved at call time); pass a nonexistent
+    # path to disable the Marock copy explicitly.
+    if marock_persistence_dir is None:
+        return MAROCK_PERSISTENCE_DIR
+    return marock_persistence_dir
+
+
 def setup(pin, erase_persistence=False, config_path=DEFAULT_CONFIG,
           persistence_dir=PERSISTENCE_DIR, current_pin=None,
-          clock=time.time):
+          clock=time.time, marock_persistence_dir=None):
     """Create the duress PIN; replacing it requires the current PIN.
 
     Without this, any process able to reach the daemon socket could
     silently replace the PIN, enable crypto-erase, and trigger it.
     """
+    marock_persistence_dir = _resolve_marock_dir(marock_persistence_dir)
     try:
         with _config_lock(config_path):
             return _setup_locked(pin, erase_persistence, config_path,
-                                 persistence_dir, current_pin, clock)
+                                 persistence_dir, current_pin, clock,
+                                 marock_persistence_dir)
     except OSError as exc:
         return {"ok": False, "errors": ["cannot lock config: %s" % exc]}
 
 
 def _setup_locked(pin, erase_persistence, config_path,
-                  persistence_dir, current_pin, clock):
+                  persistence_dir, current_pin, clock,
+                  marock_persistence_dir):
     if not isinstance(pin, str) or len(pin) < MIN_PIN_LEN \
             or len(pin) > MAX_PIN_LEN or "\x00" in pin:
         return {"ok": False,
@@ -220,13 +263,15 @@ def _setup_locked(pin, erase_persistence, config_path,
     if pin.lower() in _WEAK_PINS or len(set(pin)) == 1:
         return {"ok": False,
                 "errors": ["PIN demasiado débil/predecible"]}
-    existing = _load(config_path, persistence_dir)
+    existing = _load(config_path, persistence_dir,
+                     marock_persistence_dir)
     if existing is not None:
         if clock() < _safe_float(existing.get("locked_until")):
             return {"ok": False, "locked": True,
                     "errors": ["duress bloqueado por intentos "
                                "fallidos; espera antes de cambiarlo"]}
         if not isinstance(current_pin, str) \
+                or len(current_pin) < MIN_PIN_LEN \
                 or len(current_pin) > MAX_PIN_LEN \
                 or not hmac.compare_digest(
                     _hash_pin(current_pin, existing["salt"],
@@ -243,7 +288,8 @@ def _setup_locked(pin, erase_persistence, config_path,
                     existing["locked_until"] = clock() + min(
                         LOCKOUT_SECONDS * (2 ** level), 4 * 3600)
                     existing["lockout_level"] = level + 1
-                _persist(existing, config_path, persistence_dir)
+                _persist(existing, config_path, persistence_dir,
+                         marock_persistence_dir)
             return {"ok": False,
                     "errors": ["ya hay un Duress PIN: se requiere el "
                                "PIN actual (current_pin) para "
@@ -265,13 +311,17 @@ def _setup_locked(pin, erase_persistence, config_path,
         actions.append("wrote %s (0600)" % config_path)
     except OSError as exc:
         return {"ok": False, "errors": ["cannot write config: %s" % exc]}
-    copy_path = _persistence_copy_path(persistence_dir)
-    if copy_path:
-        try:
-            _write_config(copy_path, cfg)
-            actions.append("copied to persistence %s" % copy_path)
-        except OSError as exc:
-            errors.append("persistence copy failed: %s" % exc)
+    # Marock persistence first, then stock: both copies when both
+    # are unlocked, so the PIN survives whichever the user opens
+    # next session.
+    copy_paths = _copy_paths(marock_persistence_dir, persistence_dir)
+    if copy_paths:
+        for copy_path in copy_paths:
+            try:
+                _write_config(copy_path, cfg)
+                actions.append("copied to persistence %s" % copy_path)
+            except OSError as exc:
+                errors.append("persistence copy failed: %s" % exc)
     else:
         actions.append("no unlocked persistence found; PIN is "
                        "session-only (amnesic /etc)")
@@ -325,12 +375,16 @@ def _valid_cfg(cfg):
     return True
 
 
-def _load(config_path, persistence_dir):
+def _load(config_path, persistence_dir, marock_persistence_dir=None):
     cfg = _read_config(config_path)
     if not _valid_cfg(cfg):
-        copy_path = _persistence_copy_path(persistence_dir)
-        if copy_path:
+        # Marock copy before stock, mirroring the write order.
+        for copy_path in _copy_paths(
+                _resolve_marock_dir(marock_persistence_dir),
+                persistence_dir):
             cfg = _read_config(copy_path)
+            if _valid_cfg(cfg):
+                break
     if not _valid_cfg(cfg):
         return None
     floor = _fail_floor.get(config_path)
@@ -344,31 +398,64 @@ def _load(config_path, persistence_dir):
 
 
 def status(config_path=DEFAULT_CONFIG, persistence_dir=PERSISTENCE_DIR,
-           clock=time.time):
-    cfg = _load(config_path, persistence_dir)
+           clock=time.time, marock_persistence_dir=None):
+    cfg = _load(config_path, persistence_dir, marock_persistence_dir)
     if cfg is None:
-        return {"configured": False}
+        return {"configured": False, "min_pin_len": MIN_PIN_LEN}
     return {
         "configured": True,
+        # Lets daemon/GUI enforce the same floor without hardcoding
+        # their own (lower) minimum.
+        "min_pin_len": MIN_PIN_LEN,
         "erase_persistence": bool(cfg.get("erase_persistence")),
         "fail_count": _safe_int(cfg.get("fail_count")),
         "locked": clock() < _safe_float(cfg.get("locked_until")),
     }
 
 
-def _persist(cfg, config_path, persistence_dir):
+def _persist(cfg, config_path, persistence_dir,
+             marock_persistence_dir=None):
     _fail_floor[config_path] = (
         _safe_int(cfg.get("fail_count")),
         _safe_float(cfg.get("locked_until")))
-    for path in (config_path, _persistence_copy_path(persistence_dir)):
-        if path:
-            try:
-                _write_config(path, cfg)
-            except OSError:
-                pass
+    paths = [config_path] + _copy_paths(
+        _resolve_marock_dir(marock_persistence_dir), persistence_dir)
+    for path in paths:
+        try:
+            _write_config(path, cfg)
+        except OSError:
+            pass
 
 
-def _erase_persistence(runner, actions, errors):
+def _mountinfo(mountinfo_path):
+    """[(root, mountpoint, source)] from /proc/self/mountinfo.
+
+    Only mountinfo identifies the ~/Persistent bind mount: its
+    root field is "/Persistent" (path inside the filesystem) and
+    its source is the mapper device; /proc/mounts shows the same
+    device for both mounts and cannot tell the bind apart.
+    Raises OSError if unreadable (caller fails closed).
+    """
+    result = []
+    with open(mountinfo_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 10 or "-" not in parts:
+                continue
+            sep = parts.index("-")
+            if sep < 6 or len(parts) < sep + 3:
+                continue
+            def unescape(field):
+                return re.sub(r"\\([0-7]{3})",
+                              lambda m: chr(int(m.group(1), 8)),
+                              field)
+            result.append((unescape(parts[3]), unescape(parts[4]),
+                           unescape(parts[sep + 2])))
+    return result
+
+
+def _erase_persistence(runner, actions, errors,
+                       mountinfo_path=DEFAULT_MOUNTINFO):
     rc, out, _ = runner(["blkid", "-t",
                          "LABEL=%s" % PERSISTENCE_LUKS_LABEL,
                          "-o", "device"])
@@ -386,29 +473,82 @@ def _erase_persistence(runner, actions, errors):
 
     def verified():
         """(ok, partuuid): BOTH LUKS label and GPT name must match;
-        either alone is trivially spoofable on a foreign disk."""
+        either alone is trivially spoofable on a foreign disk. A
+        missing/malformed PARTUUID never verifies: continuity
+        cannot be proven from None == None."""
         rc, out, _ = runner(["blkid", "-o", "export", device])
         fields = dict(ln.split("=", 1) for ln in out.splitlines()
                       if "=" in ln)
+        partuuid = fields.get("PARTUUID")
         ok = (rc == 0
               and fields.get("TYPE") == "crypto_LUKS"
               and fields.get("LABEL") == PERSISTENCE_LUKS_LABEL
-              and fields.get("PARTLABEL") == "MAROCK-PERSIST")
-        return ok, fields.get("PARTUUID")
+              and fields.get("PARTLABEL") == "MAROCK-PERSIST"
+              and isinstance(partuuid, str)
+              and re.fullmatch(
+                  r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                  r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", partuuid)
+              is not None)
+        return ok, partuuid
 
     ok, partuuid = verified()
     if not ok:
         errors.append("device %s is not the Marock persistence LUKS "
                       "volume; not erasing" % device)
         return
-    # Best effort: unmount + close so erase is not racing an open
-    # mapper with plaintext still mapped.
-    runner(["umount", "/live/persistence/marock"])
-    runner(["cryptsetup", "close", "marock-persistence"])
+    # Unmount bind first, then the main mount, then close the
+    # mapper -- CHECKED, in that order. Erasing the header while
+    # plaintext is still mapped (the old unchecked umount of the
+    # main mountpoint always failed busy while the ~/Persistent
+    # bind existed) must never happen: any failure aborts erase.
+    try:
+        entries = _mountinfo(mountinfo_path)
+    except OSError as exc:
+        errors.append("cannot read %s (%s); not erasing"
+                      % (mountinfo_path, exc))
+        return
+
+    def unmount_ours(mp, root):
+        """Umount stacked mounts at mp while the topmost is ours
+        (same mapper + same in-filesystem root). Returns False on
+        a checked umount failure."""
+        unmounted = False
+        while True:
+            stacked = [e for e in entries if e[1] == mp]
+            if not stacked:
+                return True, unmounted
+            top_root, _, top_src = stacked[-1]
+            if top_root != root or os.path.realpath(top_src) \
+                    != os.path.realpath(MAPPER_PATH):
+                return True, unmounted
+            rc, _, err = runner(["umount", mp])
+            if rc != 0:
+                errors.append("umount %s failed: %s; not erasing"
+                              % (mp, err.strip()))
+                return False, unmounted
+            actions.append("unmounted %s" % mp)
+            entries.remove(stacked[-1])
+            unmounted = True
+
+    ok_bind, unmounted_bind = unmount_ours(HOME_PERSISTENT,
+                                           "/Persistent")
+    if not ok_bind:
+        return
+    ok_main, unmounted_main = unmount_ours(MAROCK_MOUNTPOINT, "/")
+    if not ok_main:
+        return
+    if unmounted_bind or unmounted_main \
+            or os.path.exists(MAPPER_PATH):
+        rc, _, err = runner(["cryptsetup", "close", MAPPER_NAME])
+        if rc != 0:
+            errors.append("cryptsetup close %s failed: %s; "
+                          "not erasing" % (MAPPER_NAME, err.strip()))
+            return
+        actions.append("closed mapper %s" % MAPPER_NAME)
     # Re-verify immediately before destroying, incl. PARTUUID
     # continuity, so a device swap since the first check aborts.
     ok, partuuid2 = verified()
-    if not ok or partuuid2 != partuuid:
+    if not ok or not partuuid2 or partuuid2 != partuuid:
         errors.append("persistence device identity changed; "
                       "not erasing")
         return
@@ -421,23 +561,34 @@ def _erase_persistence(runner, actions, errors):
 
 
 def trigger(pin, runner=None, config_path=DEFAULT_CONFIG,
-            persistence_dir=PERSISTENCE_DIR, clock=time.time):
+            persistence_dir=PERSISTENCE_DIR, clock=time.time,
+            marock_persistence_dir=None,
+            mountinfo_path=DEFAULT_MOUNTINFO):
     """Verify PIN; on success run the duress sequence. Returns dict."""
+    marock_persistence_dir = _resolve_marock_dir(marock_persistence_dir)
     try:
         with _config_lock(config_path):
             return _trigger_locked(pin, runner, config_path,
-                                   persistence_dir, clock)
+                                   persistence_dir, clock,
+                                   marock_persistence_dir,
+                                   mountinfo_path)
     except OSError as exc:
         return {"ok": False, "triggered": False,
                 "errors": ["cannot lock config: %s" % exc]}
 
 
-def _trigger_locked(pin, runner, config_path, persistence_dir, clock):
+def _trigger_locked(pin, runner, config_path, persistence_dir, clock,
+                    marock_persistence_dir, mountinfo_path):
     runner = runner or _default_runner
-    if not isinstance(pin, str) or not pin or len(pin) > MAX_PIN_LEN:
+    # Same MIN_PIN_LEN floor as setup: a shorter PIN can never be the
+    # configured one (setup refuses it), so reject before hashing and
+    # without burning a lockout attempt.
+    if not isinstance(pin, str) or len(pin) < MIN_PIN_LEN \
+            or len(pin) > MAX_PIN_LEN:
         return {"ok": False, "triggered": False,
                 "errors": ["PIN inválido"]}
-    cfg = _load(config_path, persistence_dir)
+    cfg = _load(config_path, persistence_dir,
+                marock_persistence_dir)
     if cfg is None:
         return {"ok": False, "triggered": False,
                 "errors": ["duress PIN not configured"]}
@@ -456,7 +607,8 @@ def _trigger_locked(pin, runner, config_path, persistence_dir, clock):
             cfg["locked_until"] = now + min(
                 LOCKOUT_SECONDS * (2 ** level), 4 * 3600)
             cfg["lockout_level"] = level + 1
-        _persist(cfg, config_path, persistence_dir)
+        _persist(cfg, config_path, persistence_dir,
+                 marock_persistence_dir)
         return {"ok": False, "triggered": False,
                 "fail_count": cfg["fail_count"],
                 "locked": cfg["fail_count"] >= MAX_FAILS,
@@ -467,7 +619,8 @@ def _trigger_locked(pin, runner, config_path, persistence_dir, clock):
         cfg["fail_count"] = 0
         cfg["lockout_level"] = 0
         cfg["locked_until"] = 0
-        _persist(cfg, config_path, persistence_dir)
+        _persist(cfg, config_path, persistence_dir,
+                 marock_persistence_dir)
     actions, errors = [], []
     for cmd in (["rfkill", "block", "all"],
                 ["loginctl", "lock-sessions"]):
@@ -488,7 +641,8 @@ def _trigger_locked(pin, runner, config_path, persistence_dir, clock):
     if not wiped:
         errors.append("clipboard wipe tools unavailable/failed")
     if cfg.get("erase_persistence"):
-        _erase_persistence(runner, actions, errors)
+        _erase_persistence(runner, actions, errors,
+                           mountinfo_path=mountinfo_path)
     rc, _, err = runner(["systemctl", "poweroff"])
     if rc == 0:
         actions.append("poweroff requested")

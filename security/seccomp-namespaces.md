@@ -1,14 +1,18 @@
 # Seccomp, namespaces and privilege isolation — Agent 22
 
-Status: design + audit tooling for phase 1–3. **Not yet measured on a booted
-Tails 7.19 / Marock image** (no such image was available to this agent). Every
-statement about the running system below is either sourced upstream or marked
-*verify on boot* with the exact check in §6. Nothing here weakens upstream
-Tails mechanisms; Marock Secure Mode only adds confinement on top.
+Status: design + audit tooling for phase 1–3, updated 2026-12-18 against
+the 0.3.0-experimental tree (base Tails 7.19.1). **Not yet measured on a
+booted Marock image or the Lenovo.** All eleven shipped Marock units now
+declare seccomp/capability bounds (§3 inventory, read from the unit
+files) — none of them is Tier A (all run as root, no `User=`), and only
+agentd has an AppArmor profile. Every other statement about the running
+system is sourced upstream or marked *verify on boot* (§6). Nothing here
+is "stable" or externally audited; open gates: `docs/product/grietas.md`.
 
 ## 1. What Tails 7.x already does (upstream baseline)
 
-Base: Tails 7.19 (2026-12-08), Debian 13 "Trixie", kernel 6.12.121
+Base: originally Tails 7.19 (2026-12-08), Debian 13 "Trixie", kernel
+6.12.121; current base 7.19.1 — re-verify versions on that image
 (see `docs/BASELINE.md`).
 
 | Mechanism | Upstream state | Source / verify |
@@ -39,7 +43,7 @@ there is no such thing upstream today.
 2. **Per-service, not global.** There is no safe global seccomp filter for a
    GNOME desktop. Confinement is applied per systemd unit (drop-ins) and per
    already-sandboxed app; GUI apps keep AppArmor/Flatpak as primary control.
-3. **Measure, then tighten.** Ship the audit (§6) first, record the 7.19
+3. **Measure, then tighten.** Ship the audit (§6) first, record the 7.19.1
    baseline, then land drop-ins unit by unit with a boot + function test each.
    `systemd-analyze security` score is a checklist heuristic, not proof: it
    ignores self-sandboxing daemons (tor, Firefox) and kernel enforcement.
@@ -47,9 +51,13 @@ there is no such thing upstream today.
    behaviour visible to websites (Agent 19). Kernel-local restrictions that
    only turn `EPERM` on exotic syscalls are invisible remotely; anything that
    changes fonts, window size, timing or feature availability is out of scope.
-5. **Fail closed for Marock's own code.** New Marock daemons (Anti-Chupón
-   accounting, installer helpers) ship with the full Tier-A profile (§3) from
-   day one; no exceptions without Agent 24/30 sign-off.
+5. **Fail closed for Marock's own code.** New Marock daemons ship with the
+   full Tier-A profile (§3) from day one *unless the job itself is
+   privileged* — in which case the deviation is written down, bounded by
+   AppArmor + capability set + seccomp, and never described as Tier A.
+   Today *every* shipped Marock unit is such an exception (root, §3
+   inventory); agentd is merely the most privileged. None of them must
+   be cited as proof that "Marock daemons are Tier-A confined".
 
 ## 3. systemd unit hardening tiers (drop-ins, Secure Mode)
 
@@ -57,8 +65,71 @@ Drop-ins live in `/etc/systemd/system/<unit>.d/10-marock-hardening.conf`
 (source path, Agent 03/04 to place; this agent owns the policy, not the
 packaging). Never edit vendor units in `/lib/systemd/system/`.
 
-**Tier A — Marock's own daemons and simple leaf services** (no hardware, no
-D-Bus system-bus admin API, no setuid helpers):
+**Reality check — `marock-agentd` (shipped, root by design).** It loads
+nft rules, mounts persistence and unloads modules, so Tier A is
+impossible for it. What actually bounds it (unit + AppArmor profile in
+tree): `CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_MODULE
+CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL` (no setuid/setgid),
+seccomp allowlist `@system-service` + mount/module/keyring syscalls with
+`io_uring_*`, `bpf`, `ptrace`, `perf_event_open`, `userfaultfd` denied
+(EPERM), `IPAddressDeny=any` except localhost, `RestrictNamespaces=yes`,
+`MemoryDenyWriteExecute=yes`, `UMask=0027`, and the named AppArmor
+allowlist (`security/lsm.md` §4). Deliberately **off**, with reasons in
+the unit: `ProtectHome`/`PrivateTmp`/`PrivateMounts` (persistence mounts
+must propagate to the session; a private tmpfs would propagate over the
+host one) and `NoNewPrivileges=no`. Residual truth: `CAP_SYS_ADMIN` +
+`CAP_SYS_MODULE` + `CAP_DAC_OVERRIDE` in a root Python daemon is close
+to root-equivalent if the daemon is compromised; the AppArmor allowlist
+and seccomp filter narrow, they do not neutralise. Enforce-mode
+behaviour on the Lenovo is unproven (G-06), and seccomp/AppArmor do
+nothing about the session-bus presence-code leak (G-04, reopened):
+channel choice does, confinement doesn't.
+
+**Shipped-unit inventory (read from `apps/rootfs/lib/systemd/system/`,
+2026-12-18; declared, not runtime-measured).** All eleven units run as
+root (no `User=`/`DynamicUser=`), declare a two-line seccomp filter
+(`@system-service` allowlist, then a deny line covering
+`io_uring_*`/`bpf`/`ptrace`/`perf_event_open`/`userfaultfd`, EPERM),
+`RestrictNamespaces=yes` and `IPAddressDeny=any` (agentd,
+killswitch-guard and tor-rotate add `IPAddressAllow=localhost`).
+Ten set `NoNewPrivileges=yes`, `ProtectSystem=strict` and `UMask=0077`;
+agentd is the exception on all three (`NoNewPrivileges=no`, no
+`ProtectSystem`, `UMask=0027`, reasons in its unit). Only agentd sets
+`AppArmorProfile=`; the other ten have **no MAC profile** — seccomp +
+capability bound is their whole confinement, and seccomp cannot mediate
+paths (§7).
+
+| Unit | Type | CapabilityBoundingSet |
+|---|---|---|
+| marock-agentd | simple | NET_ADMIN SYS_ADMIN SYS_MODULE DAC_OVERRIDE CHOWN FOWNER KILL |
+| marock-amnesia | oneshot | SYS_ADMIN |
+| marock-antichupon | oneshot | NET_ADMIN |
+| marock-bluetooth-off | oneshot | DAC_OVERRIDE |
+| marock-dns-guard | simple | DAC_OVERRIDE |
+| marock-firewall | oneshot | NET_ADMIN DAC_OVERRIDE |
+| marock-killswitch-guard | simple | NET_ADMIN DAC_OVERRIDE **SETUID SETGID** |
+| marock-killswitch-log | oneshot | DAC_OVERRIDE |
+| marock-stingray-guard | simple | NET_ADMIN DAC_OVERRIDE **SETUID SETGID** |
+| marock-tor-hardening | oneshot | *(empty)* |
+| marock-tor-rotate | oneshot | *(empty)* |
+
+Residuals this table makes explicit: the two guards hold
+`CAP_SETUID`/`CAP_SETGID` (to drop to the session user for
+notifications) with no AppArmor profile — a compromise there is
+root-equivalent in a way the agentd write-up alone did not show;
+`marock-amnesia` holds `CAP_SYS_ADMIN` (swapoff/mount work) likewise
+unprofiled; several oneshots keep `CAP_DAC_OVERRIDE` where a narrower
+`ReadWritePaths=`/group grant might do. Each retained capability needs
+its §3 Tier-C-style justification in the unit file, and dropping the
+guards' setuid/setgid (e.g. a session-side notify helper over the
+agent socket) is the highest-value reduction. Until §6 output from a
+booted system is archived, this is a declaration audit, not evidence
+the filters load (a bad syscall name makes systemd refuse the unit —
+which at least fails loud, not silent).
+
+**Tier A — Marock leaf services and simple daemons** (no hardware, no
+D-Bus system-bus admin API, no setuid helpers; agentd is *not* in this
+tier):
 
 ```ini
 [Service]
@@ -276,7 +347,7 @@ done
 section "processes: uid comm seccomp NoNewPrivs CapEff CapBnd apparmor"
 # Seccomp: 0=off 1=strict 2=filter. Flag root with effective caps,
 # and any process holding dangerous effective capabilities.
-dangerous=" CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_SETUID "
+dangerous=" CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID "
 for proc in /proc/[0-9]*; do
   pid=${proc#/proc/}
   [[ -r $proc/status ]] || continue
@@ -295,6 +366,11 @@ for proc in /proc/[0-9]*; do
     "$eff_names" "$(decode_caps "${capbnd:-0}")" "$label"
   if [[ $uid -eq 0 && $eff_names != " none" && $pid -ne 1 ]]; then
     finding "root process pid=$pid comm=$comm CapEff:$eff_names"
+  fi
+  # A root daemon with no seccomp filter at all is a §5.4 finding even
+  # when its effective caps look trimmed (Marock units must show 2).
+  if [[ $uid -eq 0 && ${seccomp:-0} -eq 0 && $pid -ne 1 ]]; then
+    finding "root process without seccomp pid=$pid comm=$comm"
   fi
   for cap in $dangerous; do
     case " $eff_names " in
@@ -356,7 +432,7 @@ if [[ $strict -eq 1 && $findings -gt 0 ]]; then exit 1; fi
 exit 0
 ```
 
-How to use the output: (1) record the full run on stock Tails 7.19 as the
+How to use the output: (1) record the full run on stock Tails 7.19.1 as the
 baseline; (2) every `FINDING` on Marock Secure Mode must map to a Tier-B/C
 justification or a fix; (3) diff `seccomp=`/namespace counts before/after
 each drop-in; (4) re-run after Tor Browser, OnionShare and Unsafe Browser
@@ -365,10 +441,21 @@ for processes nobody starts is not confinement.
 
 ## 7. Honest limits
 
-- **Not measured yet.** No booted Tails 7.19/Marock system was available to
-  this agent; §1 rests on upstream design docs and §6 is the instrument that
-  turns it into evidence. Any claim like "Marock services are
-  seccomp-confined" is false until drop-ins land and §6 output is archived.
+- **Not measured yet.** No booted Tails 7.19.1/Marock system evidence is
+  archived; §1 rests on upstream design docs and §6 is the instrument that
+  turns it into evidence. The only defensible claim today is narrow:
+  "the eleven shipped Marock units declare seccomp allowlists and
+  capability bounds" (readable in tree, §3). "Marock services are
+  seccomp-confined" as a runtime claim is false until §6 output from
+  the Lenovo is archived — and even then the two guards' unprofiled
+  `CAP_SETUID`/`CAP_SETGID` and amnesia's `CAP_SYS_ADMIN` remain
+  root-equivalent residuals, not Tier-A confinement.
+- **System-wide surfaces remain open** (grietas G-24/G-25): no `hidepid`
+  /proc remount, `io_uring` and unprivileged user namespaces enabled
+  system-wide (io_uring is denied only inside agentd). Shipped sysctl
+  does set `ptrace_scope=2`, `unprivileged_bpf_disabled=2`,
+  `kexec_load_disabled=1` in both modes via the apps overlay — which
+  also means Normal Mode is not stock Tails (privacy-model §0).
 - **Seccomp filters syscalls, not intent.** It cannot inspect pathnames or
   socket addresses (pointer arguments), so it complements — never replaces —
   AppArmor, firewall rules and Tor enforcement. A Tier-A daemon can still

@@ -1,151 +1,214 @@
 # dm-verity + manifiesto firmado en la ruta Secure — estado y gates
 
-Agente 32/80 (mejora). Alcance editado: `initramfs/`,
-`encryption/authenticated-boot/` y este documento. Sin push.
+Actualizado 2026-12-18 (auditoría 300). Marock Linux
+0.3.0-experimental, derivado de Tails 7.19.1. Registro de grietas:
+`docs/product/grietas.md` (G-01, G-02, G-03, G-31).
 
 ## Veredicto honesto
 
-**Todavía NO se puede afirmar que Marock impone dm-verity.** La pieza de
-verificación está implementada y probada con mocks + `veritysetup` real,
-pero la ruta Secure que hoy se flashea (wizard → GRUB cryptodisk →
-`marock-secure-unlock` → live-boot) **aún no la llama**: tras descifrar
-SYSTEM, live-boot monta `live/filesystem.squashfs` sin comprobar
-integridad. Cifrado ≠ autenticación: quien pueda escribir en la
-partición SYSTEM desbloqueada (o sustituir el USB por uno con la misma
-contraseña capturada) puede alterar el sistema sin que nada lo detecte.
-Cerrar eso exige los gates de abajo, que viven fuera de mi alcance
-(`build/installer/`, ceremonia de claves de Mario, prueba física).
+**dm-verity ya se impone en código en la ruta Secure** (pasada de 95,
+2026-12-18): `marock-secure-unlock` verifica firma + árbol completo
+fail-closed antes de entregar el medio a live-boot. Eso cierra G-02
+*en código*. **No** convierte Marock en «stable», «auditado» ni
+«arranque autenticado», porque:
 
-## Lo implementado en esta pasada
+1. La clave de firma es **por instalación**, no la clave offline de
+   release de Mario (que sigue sin existir, G-03): autentica SYSTEM
+   contra quien lo escribe sin desbloquear BOOT, pero no prueba
+   origen oficial, y quien tenga la contraseña de arranque puede
+   extraer la privada de BOOT y re-firmar un SYSTEM manipulado.
+2. La ESP sigue sin autenticar (G-01): GRUB/kernel/initrd en claro
+   son sustituibles por un evil-maid antes de teclear la contraseña;
+   dm-verity protege el squashfs, no la cadena que lo verifica.
+   MOK: flujo guiado, `protected=false` siempre hasta que exista
+   cadena firmada por la MOK; Secure Boot hoy autentica solo
+   shim/GRUB/kernel de Tails.
+3. **Anti-rollback real no está impuesto**: el gate exige
+   `SECURITY_VERSION ≥ 1` y nada más; no hay suelo autenticado
+   (config firmada, TPM NV o variable UEFI). Reproducir una copia
+   antigua completa de SYSTEM firmada con la misma clave por
+   instalación pasaría la verificación.
+4. Sin evidencia física en la Lenovo del arranque Secure completo
+   con verity (ni negativos de tamper en hardware). Evidencia hoy:
+   tests unitarios/mocks + OpenSSL real (ver §Tests).
 
-### Generación determinista del árbol (`make-verity.py`, nuevo)
-- Rellena el squashfs con ceros hasta bloques completos de 4096 (el
-  archivo rellenado es el que debe viajar en SYSTEM).
-- `veritysetup format` con parámetros fijados: SHA-256, formato 1,
-  4096/4096, **sin superblock** y sal explícita (por defecto 32 bytes a
-  cero). Sin superblock no hay metadatos sin firmar que manipular: el
-  initramfs toma *todos* los parámetros del manifiesto firmado. La sal
-  fija y pública hace el árbol y el root hash reproducibles (la sal no
-  es secreta; la integridad descansa en el root hash firmado).
-- Autoverificación completa (`veritysetup verify`) antes de reportar
-  éxito; emite `verity-params.json` y el fragmento de manifiesto v2
-  para initramfs. Se niega a sobrescribir sin `--force` y a que la
-  salida sea la entrada.
+## Qué hace el código hoy (verificado leyendo el árbol)
 
-### Manifiesto v2 (initramfs) + JSON estricto (release)
-- v2 liga en la firma: root hash, sal, tamaños de bloque, número de
-  bloques de datos, presencia de superblock, tamaños, SHA-256 del
-  squashfs y `SECURITY_VERSION` monotónica. El initramfs exige v2 por
-  defecto (`REQUIRE_MANIFEST_V2=1`), rechaza claves duplicadas,
-  symlinks en manifiesto/firma/squashfs/árbol, firma ≠ 64 bytes,
-  manifiesto > 64 KiB, rutas con `//`, `./`, `..` o absolutas, y exige
-  que `VERITY_DATA_BLOCKS` cubra exactamente `SQUASHFS_SIZE` (ni cola
-  sin verificar ni bloques de más).
-- Anti-rollback: `SECURITY_VERSION` debe ser ≥ `MIN_SECURITY_VERSION`
-  fijado en la config autenticada del initramfs/UKI. (Un suelo guardado
-  en la ESP sería escribible por el atacante; el suelo real es el de la
-  config firmada y, a futuro, un contador TPM NV — gate abierto.)
-- `make-manifest.py`: valida consistencia bloques/tamaño, sal, árbol
-  (SHA-256+tamaño), `SOURCE_DATE_EPOCH`/`--created-utc` reproducible.
-- `verify-manifest.sh`: rechaza claves desconocidas en los tres
-  niveles, booleanos disfrazados de enteros, bloques inconsistentes,
-  árbol sin sal cuando no hay superblock; verifica SHA-256+tamaño del
-  squashfs y del árbol; firma OpenSSL exactamente 64 bytes; manifiesto
-  ≤ 1 MiB; sin symlinks.
+### Wizard (`marock-wizard`, `verity_provision`)
 
-### Apertura verity en initramfs (`marock-common.sh`)
-- `veritysetup open --hash=sha256 --panic-on-corruption` con todos los
-  parámetros desde el manifiesto firmado; nunca
-  `--ignore-corruption` ni `--check-at-most-once`. Loop devices en
-  solo lectura; squashfs montado `ro,nodev` desde el mapper verity.
-- `VERITY_FULL_VERIFY=1` opcional: lectura y verificación completa
-  antes de abrir (lento; máxima garantía). Por defecto 0: dm-verity
-  verifica al leer y entra en pánico ante corrupción.
-- Pin opcional `PUBKEY_SHA256` de la clave pública fijada.
-- El script de arranque fija *todos* los overrides de entorno (rutas,
-  mapper, comandos): un parámetro desconocido en la cmdline se convierte
-  en variable de entorno de init y ya no puede redirigir la
-  verificación a archivos del atacante.
-- El hook de build ahora exige también la config fijada (no solo la
-  clave) salvo prototipo desechable explícito, copia `sha256sum` y el
-  módulo `dm-bufio` (dependencia de dm-verity).
+- Rellena `live/filesystem.squashfs` con ceros a bloques de 4096,
+  `veritysetup format --format=1 --hash=sha256 --no-superblock` con
+  sal aleatoria por instalación (pública, va en el manifiesto) →
+  `live/filesystem.verity`; verificación completa
+  (`veritysetup verify`) antes de firmar.
+- Manifiesto v2 (14 claves exactas, allowlist en el gate) en la raíz
+  de SYSTEM (`manifest` + `manifest.sig`); `RELEASE=per-install-1`,
+  `SECURITY_VERSION=1`.
+- Llave Ed25519 generada directamente sobre el filesystem de BOOT:
+  privada solo ahí (`marock-verity-signing.key`, 0600, nunca en el
+  key-cpio ni en SYSTEM ni en tmpfs); pública en BOOT y en
+  `marock-key.cpio.gz` (`marock/verity.pubkey.pem`). Firma
+  re-verificada y de 64 bytes exactos antes de seguir.
+- Menú BOOT con `marock.require_verity=1 marock.require_manifest=1`.
+- Fail-closed: `verity_preflight` antes de preguntar/particionar;
+  cualquier fallo aborta antes del marcador ESP y de SETUP
+  COMPLETE; salidas preexistentes o symlinks plantados se rechazan.
+- El build empaqueta `veritysetup` + `openssl` (+ librerías) y
+  módulos dm-verity/dm-bufio en el overlay del initrd
+  (`build/scripts/make-installer-image.sh`,
+  `make-overlay-cpio.py`); si faltan, el build y el preflight se
+  niegan. (Gate de empaquetado de pasadas anteriores: cerrado.)
 
-### Puerta para la ruta del instalador (`marock-verity-gate.sh`, nuevo)
-Script listo para que el dueño de `build/installer/` lo invoque tras
-desbloquear SYSTEM y antes de que live-boot monte el squashfs: verifica
-manifiesto v2 → abre dm-verity → monta el squashfs verificado en solo
-lectura → escribe estado (`verity=dm-verity`, versiones). Fail-closed
-(apagado), sin flag para saltarse la verificación.
+### Gate Secure (`marock-secure-unlock`, init-premount)
 
-## Tests (evidencia de esta pasada)
+Orden real, todo fail-closed (poweroff en bucle, sin fallback a
+Normal ni a MAROCKLIVE, sin flag de salto):
 
-- `initramfs/tests/run-tests.sh`: **47/47** (mocks + Ed25519 real con
-  OpenSSL): orden unlock→verify→verity→overlay, parámetros firmados en
-  la llamada, anti-rollback, duplicados, bloques inconsistentes,
-  symlink, v1 rechazado, firma corta, full-verify ok/fallo, gate
-  ok/firma mala sin montar nada.
-- `encryption/authenticated-boot/tests/run-tests.sh`: **17/17**,
-  incluyendo `veritysetup` **real**: árbol determinista (dos corridas
-  idénticas), padding exacto, fragmento v2, un byte alterado rompe
-  `veritysetup verify`, manifiesto JSON con sal+árbol verifica, clave
-  desconocida firmada rechazada, bloques inconsistentes rechazados al
-  generar.
-- ShellCheck 0.10 limpio en todo el shell tocado.
+1. Exige `marock.mode=secure`, `marock.system_uuid` y
+   `require_verity=1` + `require_manifest=1` (duplicados = muerte);
+   herramientas presentes o muerte.
+2. Desbloquea SYSTEM con el keyfile aleatorio de BOOT (nunca en
+   cmdline; se borra tras usarlo), monta en solo lectura.
+3. Verifica la firma Ed25519 del manifiesto **antes** de confiar en
+   cualquier campo; parseo estricto: 14 claves exactas sin
+   duplicados, rutas fijas, 4096/4096, sin superblock,
+   `SQUASHFS_SIZE = DATA_BLOCKS × 4096`, tamaños de squashfs y
+   árbol exactos en disco, sin symlinks. Matiz honesto:
+   `SQUASHFS_SHA256` se valida en formato pero el gate no lo
+   recalcula; la integridad de los bytes la da el root hash
+   firmado + verificación completa (paso 4), no ese campo.
+4. `veritysetup verify` **completo** (cada bloque) contra el root
+   hash firmado, y `veritysetup open --panic-on-corruption`
+   (nunca `--ignore-corruption` ni `--check-at-most-once`).
+   Precio: leer todo el squashfs en cada arranque Secure; en USB
+   lenta es tiempo de boot, no opcional hoy.
+5. Remapea el medio con dm-linear: los bloques del archivo
+   squashfs (mapa ext2/ext4 parseado estrictamente; huecos y
+   extents sin asignar rechazados) se sirven desde dm-verity y el
+   resto desde el SYSTEM crudo, para que live-boot monte la misma
+   ruta leyendo solo bloques autenticados.
+6. Bloquea el fallback al instalador: marca **todas** las
+   MAROCKLIVE presentes en `devices-already-tried-to-mount`,
+   aceptando el UUID FAT corto real (`XXXX-XXXX`, p. ej.
+   `4D41-524C`, `is_fat_uuid`) además del largo, sin ensanchar
+   `is_uuid` que guarda los UUID LUKS/ext, y escribiéndolo tal cual
+   (es el valor que live-boot compara vía blkid). Matiz de
+   evidencia G-31, verificado 2026-12-18 leyendo el árbol: el stub
+   del wizard ya devuelve `4D41-524C`, pero el stub blkid del test
+   mockeado de `marock-secure-unlock`
+   (`test_main_mocked_success_and_verify_failure_poweroff`) **sigue**
+   devolviendo el UUID largo `11111111-2222-…` para `fake-live`, un
+   formato que una FAT nunca produce. Es decir: el arreglo está en
+   código, pero el camino real FAT-corto de Secure sigue sin
+   cobertura de suite; no dar G-31 por cerrada hasta corregir ese
+   stub y exigir éxito con `4D41-524C` en el archivo de intentados.
+7. Self-test del medio verificado (montaje, magic `hsqs`, tamaño,
+   lectura del último bloque) antes de devolver el control a init;
+   estado en `/run/marock-secure` (`verity=dm-verity`, root hash,
+   `security_version`).
 
-Lo que los tests **no** prueban: apertura dm-verity real en kernel
-(sin device-mapper en el VM), arranque QEMU/Lenovo con la gate, ni
-comportamiento de pánico ante corrupción en hardware.
+Normal Mode no se toca: no desbloquea ni verifica las particiones
+cifradas.
 
-## Gates restantes (en orden, con dueño)
+## Qué NO cubre dm-verity aquí
 
-1. **Clave de release (Mario):** no existe clave de firma Marock.
-   Ceremonia offline Ed25519 (ver `docs/product/updates.md`), clave
-   privada fuera de repo/CI, pública fijada en el initramfs/UKI y su
-   huella publicada. Sin esto, cualquier manifiesto es forjable por
-   quien construya la imagen y la gate debe seguir apagada en
-   producción (falla cerrada sin clave: correcto, pero no bootea).
-2. **Wizard/instalador (`build/installer/`, fuera de alcance):**
-   generar árbol+manifiesto con `make-verity.py` en tiempo de build,
-   firmar el manifiesto, copiar a SYSTEM `manifest`, `manifest.sig`,
-   `live/filesystem.verity` y el squashfs *rellenado*; incrustar clave
-   pública + config (`MIN_SECURITY_VERSION`, `PINNED_UUID`) en el
-   overlay del initramfs; empaquetar módulos `dm-verity`/`dm-bufio`
-   firmados desde el squashfs verificado (hoy el overlay solo trae
-   dm-crypt y dependencias) y binarios `veritysetup`/`openssl`/
-   `losetup`/`sha256sum` con sus librerías.
-3. **Wiring Secure (`build/installer/`, fuera de alcance):**
-   `marock-secure-unlock` (o el hook init-premount) debe montar SYSTEM
-   en solo lectura, ejecutar `marock-verity-gate.sh` y hacer que
-   live-boot use el lowerdir verificado en vez del archivo crudo
-   (p. ej. montar el squashfs verificado en la ruta que live-boot
-   espera y ajustar `live-media=`/orden de hooks para que no
-   remonte el archivo sin verificar). Añadir
-   `marock.require_verity=1 marock.require_manifest=1` también al menú
-   BOOT que escribe el wizard (hoy solo están en
-   `provision-installed-usb.sh`). Normal Mode no se toca: sigue sin
-   desbloquear ni verificar particiones cifradas.
-4. **Evidencia QEMU/OVMF:** boot Secure completo con gate, foto/log de
-   `verity=dm-verity` en el estado, y prueba negativa: un byte
-   alterado en squashfs o árbol → apagado/pánico, nunca escritorio;
-   manifiesto viejo firmado (rollback) → rechazo; firma de otra clave
-   → rechazo.
-5. **Evidencia Lenovo físico:** mismo set en el L340-15API, incluyendo
-   contraseña incorrecta y tiempo de arranque con/sin
-   `VERITY_FULL_VERIFY`.
-6. **Anti-rollback fuerte:** suelo en config firmada es el mínimo;
-   contador TPM2 NV o variable UEFI autenticada para que ni siquiera
-   una imagen firmada antigua con config antigua pueda bajar el suelo.
-7. **Actualizaciones:** cada release sube `SECURITY_VERSION` cuando
-   invalida imágenes anteriores y regenera árbol+manifiesto; el canal
-   de updates firmado (`updates.py`) debe entregar el conjunto
-   completo (squashfs rellenado + árbol + manifiesto + firma) de forma
-   atómica.
+- Kernel, initrd, `grub.cfg` y cmdline (ESP en claro, G-01) ni el
+  contenido de BOOT más allá de la pública: LUKS2 sin integridad
+  (dm-crypt es maleable) no autentica lo que GRUB carga.
+- La capa de apps Marock que viaja en el overlay del initrd: su
+  integridad depende de la cadena de arranque, no del manifiesto
+  (que solo liga el squashfs).
+- Persistencia y datos de usuario.
+- Rollback a una imagen antigua firmada con la misma clave (sin
+  suelo autenticado) y re-firma por quien conoce la contraseña.
+- Firmware/hardware comprometidos, DMA con el sistema desbloqueado,
+  observación de la contraseña. Sin denegabilidad plausible: los
+  metadatos LUKS/labels revelan que hay Marock cifrado.
+
+## Qué detiene y qué no, por atacante
+
+| Atacante | Resultado hoy | Por qué |
+|---|---|---|
+| Escribe SYSTEM sin la contraseña (p. ej. sustituye squashfs/árbol o planta otro LUKS) | Detectado: apagado fail-closed, sin escritorio | No puede firmar con la privada que vive en BOOT cifrado; firma/root hash no cuadran |
+| Acceso temporal a la ESP (evil-maid) antes de teclear la contraseña | **No detenido** (G-01) | GRUB/kernel/initrd en claro sustituibles; puede capturar la contraseña y luego re-firmar |
+| Conoce/observa la contraseña de arranque | **No detenido** | Abre BOOT, extrae la privada por instalación y re-firma un SYSTEM manipulado |
+| Reproduce un SYSTEM antiguo firmado con la misma clave | **No detenido** | Sin suelo anti-rollback autenticado; solo `SECURITY_VERSION ≥ 1` |
+| Corrompe bloques en runtime tras el arranque | Pánico del kernel, no lectura silenciosa | `veritysetup open --panic-on-corruption` |
+| Firmware/hardware comprometido, DMA con sistema desbloqueado | Fuera de alcance | dm-verity autentica bloques, no la plataforma que los verifica |
+
+## Tests (evidencia ejecutada 2026-12-18)
+
+- `python3 -m unittest
+  tests.installer.test_installer_image.TestSecureUnlockVerity
+  tests.installer.test_installer_image.TestWizardVerity` →
+  **10 tests, OK** (re-ejecutado 2026-12-18, 5,1 s): parser de manifiesto acepta firmado y
+  rechaza tamper, mapa de bloques ext2/ext4, tabla dm-linear exacta
+  y solapes rechazados, éxito mockeado y fallo de verify →
+  poweroff, provisión con padding+firma+privada solo en BOOT 0600,
+  preflight fail-closed, llave plantada/ajena rechazada.
+- No prueba: apertura dm-verity real en kernel en la Lenovo,
+  arranque Secure físico completo, pánico ante corrupción en
+  hardware, ni el UUID FAT corto (stub aún con UUID largo, G-31).
+
+## Gates restantes (con criterio de cierre)
+
+1. **Clave offline de release (Mario, G-03):** ceremonia Ed25519
+   fuera de repo/CI, pública fijada en initramfs/UKI y huella
+   publicada por canal independiente. Cierre: una release firmada
+   con ella y verificada por el gate; hasta entonces la clave por
+   instalación es ancla de integridad local, no de origen.
+2. **Cadena de arranque autenticada (G-01):** MOK enrolada en la
+   Lenovo + UKI/GRUB firmados que autentiquen kernel/initrd/
+   cmdline. Cierre: evidencia física con `protected=true` solo
+   entonces; enrolar sin cadena firmada no cierra nada.
+3. **Test G-31:** corregir el stub blkid del test mockeado de
+   secure-unlock (hoy UUID largo para `fake-live`; el del wizard ya
+   es `4D41-524C`) para devolver el serial FAT corto, exigir éxito y
+   que `4D41-524C` quede en `devices-already-tried-to-mount`; más
+   QEMU con layout provisionado real (ESP+MAROCKLIVE+BOOT+SYSTEM).
+   Hasta entonces: «arreglado en código, sin cobertura del camino
+   real», no cerrado.
+4. **Evidencia Lenovo:** SETUP COMPLETE, Secure con verity, y
+   negativos físicos: un byte alterado en squashfs/árbol → apagado,
+   nunca escritorio; firma de otra clave → rechazo; contraseña
+   incorrecta; tiempo de boot con verificación completa.
+5. **Anti-rollback:** suelo `SECURITY_VERSION` en config firmada
+   como mínimo; contador TPM2 NV o variable UEFI autenticada como
+   objetivo. Cierre: manifiesto antiguo firmado rechazado en
+   prueba negativa.
+6. **Actualizaciones:** cada release que invalide imágenes sube
+   `SECURITY_VERSION` y regenera árbol+manifiesto; el canal firmado
+   entrega el conjunto completo (squashfs rellenado + árbol +
+   manifiesto + firma) atómicamente. Sin clave real (gate 1) no hay
+   canal operativo: `updates.py` falla cerrado, correctamente.
+
+## Coste operativo y recuperación (honesto)
+
+- La verificación completa lee todo el squashfs en cada arranque
+  Secure: es el precio de detectar tamper antes del escritorio, no
+  un detalle opcional. El tiempo real en la Kingston/Lenovo **no
+  está medido**; no prometer tiempos de boot hasta medirlo en
+  hardware (gate 4). Optimizar a verificación bajo demanda
+  (`--check-at-most-once`) cambiaría la garantía y exigiría
+  decisión explícita, no un ajuste silencioso.
+- Si verity rechaza: no hay «arrancar igualmente» ni shell de
+  rescate por diseño. La recuperación es reprovisionar desde un
+  instalador verificado; los datos en persistencia (frase propia)
+  no dependen de SYSTEM. Contraseña de arranque perdida ⇒
+  BOOT/SYSTEM irrecuperables.
+- Cada actualización que toque el squashfs regenera árbol +
+  manifiesto + firma y sube `SECURITY_VERSION`; un update parcial
+  (solo squashfs) debe fallar cerrado, nunca «repararse» solo.
 
 ## Claims permitidos / prohibidos
 
-- Permitido hoy: «diseño e implementación de dm-verity + manifiesto
-  firmado con tests unitarios y `veritysetup` real en el host de
-  build; integración en la ruta Secure pendiente de los gates».
-- Prohibido hasta cerrar 1–5: «root filesystem verificado»,
-  «dm-verity impuesto», «arranque autenticado», «a prueba de
-  manipulación», y cualquier claim de venta apoyado en ellos.
+- Permitido hoy: «en Secure Mode, el squashfs se verifica completo
+  contra un manifiesto Ed25519 firmado con clave por instalación
+  guardada en el BOOT cifrado, fail-closed, con tests unitarios;
+  sin clave de release, sin cadena Secure Boot propia y sin prueba
+  física Lenovo todavía».
+- Prohibido hasta cerrar 1–4: «arranque autenticado», «root
+  filesystem verificado» sin el matiz por-instalación, «a prueba de
+  manipulación», «stable», «auditado», y cualquier claim de venta
+  apoyado en ellos. GPL permite vender sin cerrar el código; lo que
+  no permite la honestidad es vender como probado lo que no lo está.

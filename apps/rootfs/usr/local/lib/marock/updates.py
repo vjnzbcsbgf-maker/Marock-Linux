@@ -5,9 +5,12 @@
 Product update model (see docs/product/updates.md):
   * The release manifest is canonical JSON (sorted keys, compact, LF)
     signed with an OFFLINE Ed25519 release key held by Mario. The image
-    pins only the public key at /etc/marock/release-key.pub. Until the
-    key ceremony is done that file does not exist and update checks
-    FAIL CLOSED with a clear error -- never "assume latest is fine".
+    pins only the public key at /etc/marock/release-key.pub plus its
+    key_id at /etc/marock/release-key.id (a manifest naming any other
+    key_id is rejected even if the signature verifies: rotation/revocation
+    must not be smuggled past the pin). Until the key ceremony is done
+    those files do not exist and update checks FAIL CLOSED with a clear
+    error, before any network fetch -- never "assume latest is fine".
   * Verification uses the openssl CLI (stdlib has no Ed25519):
         openssl pkeyutl -verify -pubin -inkey release-key.pub \\
             -rawin -sigfile sig.bin -in manifest.canonical.json
@@ -56,6 +59,7 @@ from datetime import datetime, timezone
 CHANNELS = ("stable", "experimental")
 DEFAULT_CHANNEL = "experimental"  # until first stable release is signed
 PUBKEY_PATH = "/etc/marock/release-key.pub"
+KEY_ID_PATH = "/etc/marock/release-key.id"
 STATE_DIR = "/etc/marock"
 PERSISTENCE_DIR = "/live/persistence/marock/marock"
 STATE_FILE = "update-state.json"
@@ -70,8 +74,8 @@ MANIFEST_URLS = {
     "experimental": "https://github.com/vjnzbcsbgf-maker/Marock-Linux/"
                     "releases/download/experimental/update-manifest.json",
 }
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
-VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$")
+HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?\Z")
 MAX_MANIFEST_BYTES = 256 * 1024
 
 
@@ -105,7 +109,8 @@ def validate_manifest(manifest, channel):
     """Strict schema check; raises ValueError with a clear reason."""
     if not isinstance(manifest, dict):
         raise ValueError("manifest is not an object")
-    if manifest.get("schema_version") != 1:
+    if manifest.get("schema_version") != 1 or \
+            isinstance(manifest.get("schema_version"), bool):
         raise ValueError("unsupported manifest schema_version")
     if manifest.get("product") != "marock-linux":
         raise ValueError("manifest product is not marock-linux")
@@ -116,31 +121,51 @@ def validate_manifest(manifest, channel):
                          "(cross-channel replay refused)"
                          % (manifest["channel"], channel))
     parse_version(manifest.get("version", ""))
+    if channel == "stable" and "-" in manifest["version"]:
+        raise ValueError("stable manifest announces a prerelease version")
+    tails_base = manifest.get("tails_base")
+    if tails_base is not None and not re.fullmatch(
+            r"\d+(\.\d+)+", str(tails_base)):
+        raise ValueError("tails_base invalid")
+    if manifest.get("notes_url") is not None and not str(
+            manifest["notes_url"]).startswith("https://"):
+        raise ValueError("notes_url must be https")
     sv = manifest.get("security_version")
     if not isinstance(sv, int) or isinstance(sv, bool) or sv < 1:
         raise ValueError("security_version must be int >= 1")
     if not isinstance(manifest.get("key_id"), str) or not manifest["key_id"]:
         raise ValueError("key_id missing")
+    dates = {}
     for field in ("released_utc", "expires_utc"):
         try:
-            datetime.strptime(manifest[field], "%Y-%m-%dT%H:%M:%SZ")
+            dates[field] = datetime.strptime(
+                manifest[field], "%Y-%m-%dT%H:%M:%SZ")
         except Exception:
             raise ValueError("%s must be YYYY-MM-DDTHH:MM:SSZ" % field)
+    if dates["expires_utc"] <= dates["released_utc"]:
+        raise ValueError("expires_utc must be after released_utc")
     arts = manifest.get("artifacts")
     if not isinstance(arts, list) or not arts:
         raise ValueError("artifacts must be a non-empty list")
+    seen_names = set()
     for a in arts:
         if not isinstance(a, dict):
             raise ValueError("artifact is not an object")
         if a.get("kind") not in ("iso", "installer-img"):
             raise ValueError("artifact kind invalid: %r" % a.get("kind"))
-        if not isinstance(a.get("name"), str) or "/" in a["name"]:
+        if not isinstance(a.get("name"), str) or not a["name"] or \
+                a["name"] in (".", "..") or "/" in a["name"] or \
+                "\\" in a["name"]:
             raise ValueError("artifact name invalid")
+        if a["name"] in seen_names:
+            raise ValueError("duplicate artifact name: %r" % a["name"])
+        seen_names.add(a["name"])
         if not str(a.get("url", "")).startswith("https://"):
             raise ValueError("artifact url must be https")
         if not HEX64.match(str(a.get("sha256", ""))):
             raise ValueError("artifact sha256 invalid")
-        if not isinstance(a.get("size"), int) or a["size"] <= 0:
+        if not isinstance(a.get("size"), int) or \
+                isinstance(a.get("size"), bool) or a["size"] <= 0:
             raise ValueError("artifact size invalid")
     return manifest
 
@@ -171,6 +196,18 @@ def verify_signature(manifest, signature_b64, pubkey_path=PUBKEY_PATH,
                     "-inkey", pubkey_path, "-rawin",
                     "-sigfile", sigf, "-in", msg])
     return r.returncode == 0
+
+
+def pinned_key_id(key_id_path=KEY_ID_PATH):
+    """The key_id pinned in the image, or None if the ceremony pin is
+    absent/invalid. Fail closed: no pin, no update checks."""
+    try:
+        with open(key_id_path, encoding="utf-8") as fh:
+            value = fh.read().strip()
+    except OSError:
+        return None
+    return value if re.fullmatch(
+        r"marock-release-\d{4}(-[a-z0-9]+)?", value) else None
 
 
 def key_fingerprint(pubkey_path=PUBKEY_PATH, runner=_runner):
@@ -215,10 +252,10 @@ def load_state(state_dir=STATE_DIR, persistence_dir=PERSISTENCE_DIR):
     for path in _state_paths(state_dir, persistence_dir):
         data = _load_json(path)
         if isinstance(data, dict):
-            if data.get("highest_security_version", 0) > \
-                    best["highest_security_version"]:
-                best["highest_security_version"] = \
-                    data["highest_security_version"]
+            hsv = data.get("highest_security_version", 0)
+            if isinstance(hsv, int) and not isinstance(hsv, bool) \
+                    and hsv > best["highest_security_version"]:
+                best["highest_security_version"] = hsv
             if data.get("channel") in CHANNELS:
                 best["channel"] = data["channel"]
             for k in ("last_check_utc", "last_seen_version"):
@@ -251,7 +288,8 @@ def set_channel(channel, state_dir=STATE_DIR,
     return {"ok": True, "channel": channel}
 
 
-def status(pubkey_path=PUBKEY_PATH, state_dir=STATE_DIR,
+def status(pubkey_path=PUBKEY_PATH, key_id_path=KEY_ID_PATH,
+           state_dir=STATE_DIR,
            persistence_dir=PERSISTENCE_DIR, version_file=VERSION_FILE):
     cur = current_system(version_file)
     state = load_state(state_dir, persistence_dir)
@@ -263,7 +301,9 @@ def status(pubkey_path=PUBKEY_PATH, state_dir=STATE_DIR,
         "highest_security_version_seen": state["highest_security_version"],
         "last_check_utc": state["last_check_utc"],
         "last_seen_version": state["last_seen_version"],
-        "release_key_pinned": os.path.isfile(pubkey_path),
+        "release_key_pinned": os.path.isfile(pubkey_path)
+        and pinned_key_id(key_id_path) is not None,
+        "release_key_id": pinned_key_id(key_id_path),
         "release_key_fingerprint": key_fingerprint(pubkey_path),
         "auto_update": False,
     }
@@ -271,7 +311,9 @@ def status(pubkey_path=PUBKEY_PATH, state_dir=STATE_DIR,
 
 def _fetch_tor(url, runner=_runner):
     """HTTPS fetch through Tor SOCKS; returns bytes or raises."""
-    r = runner(["curl", "-fsSL", "--max-time", "120",
+    r = runner(["curl", "-fsSL", "--proto", "=https",
+                "--proto-redir", "=https", "--tlsv1.2",
+                "--max-time", "120",
                 "--socks5-hostname", "127.0.0.1:9050",
                 "--max-filesize", str(MAX_MANIFEST_BYTES), url])
     if r.returncode != 0:
@@ -283,6 +325,7 @@ def _fetch_tor(url, runner=_runner):
 
 
 def check(channel=None, fetch=None, pubkey_path=PUBKEY_PATH,
+          key_id_path=KEY_ID_PATH,
           state_dir=STATE_DIR, persistence_dir=PERSISTENCE_DIR,
           version_file=VERSION_FILE, runner=_runner, now=None):
     """Fetch + verify + anti-rollback. Never installs anything."""
@@ -291,6 +334,17 @@ def check(channel=None, fetch=None, pubkey_path=PUBKEY_PATH,
     if channel not in CHANNELS:
         return {"ok": False, "error": "channel must be stable|experimental"}
     cur = current_system(version_file)
+    # Fail closed BEFORE any network traffic: without the ceremony pin
+    # there is nothing trustworthy to verify against, and even a Tor
+    # fetch would leak that this machine checks for Marock updates.
+    expected_key_id = pinned_key_id(key_id_path)
+    if not os.path.isfile(pubkey_path) or expected_key_id is None:
+        return {"ok": False, "channel": channel,
+                "error": "no release key pinned (need %s + %s); update "
+                         "checks disabled until the offline key "
+                         "ceremony is done (docs/product/"
+                         "release-signing-ceremony.md)"
+                         % (pubkey_path, key_id_path)}
     try:
         raw = (fetch or (lambda u: _fetch_tor(u, runner)))(
             MANIFEST_URLS[channel])
@@ -302,6 +356,12 @@ def check(channel=None, fetch=None, pubkey_path=PUBKEY_PATH,
                 "channel": channel}
     try:
         validate_manifest(manifest, channel)
+        if manifest["key_id"] != expected_key_id:
+            return {"ok": False, "channel": channel,
+                    "error": "manifest key_id %r != pinned %r; refusing "
+                             "(rotation/revocation goes through a new "
+                             "image pin, never a manifest claim)"
+                             % (manifest["key_id"], expected_key_id)}
         if not verify_signature(manifest, signature, pubkey_path, runner):
             return {"ok": False, "channel": channel,
                     "error": "SIGNATURE VERIFICATION FAILED; manifest "
@@ -349,12 +409,21 @@ def check(channel=None, fetch=None, pubkey_path=PUBKEY_PATH,
     }
 
 
-def verify_artifact(path, expected_sha256):
+def verify_artifact(path, expected_sha256, expected_size=None):
     """SHA-256 a downloaded artifact before flashing. Fail closed."""
     if not HEX64.match(str(expected_sha256 or "")):
         return {"ok": False, "error": "expected sha256 invalid"}
+    if expected_size is not None and (
+            not isinstance(expected_size, int)
+            or isinstance(expected_size, bool) or expected_size <= 0):
+        return {"ok": False, "error": "expected size invalid"}
     if not os.path.isfile(path):
         return {"ok": False, "error": "file not found: %s" % path}
+    if expected_size is not None and \
+            os.path.getsize(path) != expected_size:
+        return {"ok": False, "size": os.path.getsize(path),
+                "expected_size": expected_size,
+                "error": "SIZE MISMATCH; do not flash this file"}
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):

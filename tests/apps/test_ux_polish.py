@@ -84,8 +84,13 @@ class TestDesktopConsistency(unittest.TestCase):
             self.assertTrue(set(cats[2:]) <= {"Network", "Utility"}, fname)
             self.assertTrue(entry["Keywords"].endswith(";"), fname)
             self.assertIn("marock", entry["Keywords"], fname)
-            # El binario del Exec existe en el rootfs.
-            binary = entry["Exec"].split()[0]
+            # El binario del Exec existe en el rootfs. Exec es
+            # python3 -I /usr/local/bin/marock-* (modo aislado:
+            # sin PYTHONPATH ni user-site que inyecte código).
+            parts = entry["Exec"].split()
+            self.assertEqual(parts[:2], ["/usr/bin/python3", "-I"],
+                             fname)
+            binary = os.path.basename(parts[2])
             self.assertTrue(
                 os.path.isfile(os.path.join(BIN_DIR, binary)),
                 "%s: Exec %s no existe" % (fname, binary))
@@ -96,7 +101,9 @@ class TestDesktopConsistency(unittest.TestCase):
             "org.boum.tails.PersistentStorage.desktop")
         self.assertEqual(entry["Name"], "Espacio Persistente (Marock)")
         self.assertEqual(entry["Exec"],
-                         "marock-control --page persistence")
+                         "/usr/bin/python3 -I "
+                         "/usr/local/bin/marock-control "
+                         "--page persistence")
 
 
 class TestDconf(unittest.TestCase):

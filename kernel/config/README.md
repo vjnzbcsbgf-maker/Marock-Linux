@@ -169,7 +169,8 @@ shutdown), `fs.protected_hardlinks=1`, `fs.protected_symlinks=1`,
 ```sh
 # 1. Extract the running kernel's config (IKCONFIG_PROC):
 zcat /proc/config.gz > /tmp/effective.config   # fallback: /boot/config-$(uname -r)
-# 2. Check it against this fragment + runtime state (read-only):
+# 2. Check it against BOTH fragments (hardening + marock-kernel) +
+#    runtime state (read-only); conflicting duplicate options fail:
 kernel/config/verify-effective-config.sh            # uses /proc/config.gz
 kernel/config/verify-effective-config.sh --config /tmp/effective.config
 # 3. Manual spot checks:

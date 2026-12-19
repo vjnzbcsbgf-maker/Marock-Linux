@@ -77,6 +77,20 @@ done
 [[ -n "$target" ]] || { usage >&2; die "--target is required"; }
 command -v cryptsetup >/dev/null || die "cryptsetup not found"
 
+# KDF overrides must be canonical decimal integers before any arithmetic
+# comparison: bash [[ abc -lt N ]] / [[ 08 -lt N ]] abort with an
+# arithmetic error (unbound variable / bad octal) instead of a clean
+# refusal, and an absurd memory request would only fail inside
+# cryptsetup after the operator confirmed destruction.
+for _kdf_val in "$PBKDF_MEMORY_KIB" "$ITER_TIME_MS"; do
+    [[ "$_kdf_val" =~ ^(0|[1-9][0-9]*)$ ]] \
+        || die "KDF parameters must be canonical decimal integers: $_kdf_val"
+done
+[[ "$PBKDF_MEMORY_KIB" -le 16777216 ]] \
+    || die "--pbkdf-memory-kib too large (max 16777216 KiB = 16 GiB)"
+[[ "$ITER_TIME_MS" -le 600000 ]] \
+    || die "--iter-time-ms too large (max 600000 ms)"
+
 # --- Validate target -------------------------------------------------------
 [[ -e "$target" ]] || die "target does not exist: $target"
 if [[ -b "$target" ]]; then
@@ -92,17 +106,29 @@ if [[ "$size_mib" -lt 2048 ]]; then
     printf 'WARNING: target is %s MiB; a real Marock system partition should be >= 2048 MiB.\n' "$size_mib" >&2
 fi
 
-# Refuse anything mounted, and the root device in particular.
+# Refuse anything mounted, and the root device in particular. Check
+# the canonical path too: --target /dev/disk/by-id/... (a symlink) must
+# not slip past the mounted/root checks that compare literal paths.
+target_canonical=$(readlink -f "$target" 2>/dev/null || printf '%s' "$target")
 if command -v findmnt >/dev/null; then
-    if findmnt -n --source "$target" >/dev/null 2>&1; then
-        die "target is mounted: $target (unmount it first)"
-    fi
+    for _cand in "$target" "$target_canonical"; do
+        if findmnt -n --source "$_cand" >/dev/null 2>&1; then
+            die "target is mounted: $target (unmount it first)"
+        fi
+    done
     root_src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
-    [[ -n "$root_src" && "$root_src" == "$target" ]] && die "target is the root filesystem device"
+    root_canonical=$(readlink -f "$root_src" 2>/dev/null || printf '%s' "$root_src")
+    if [[ -n "$root_src" ]] && { [[ "$root_src" == "$target" ]] \
+        || [[ "$root_canonical" == "$target_canonical" ]]; }; then
+        die "target is the root filesystem device"
+    fi
 fi
-if grep -qs "^$target " /proc/mounts; then
-    die "target appears in /proc/mounts: $target"
-fi
+for _cand in "$target" "$target_canonical"; do
+    if awk -v dev="$_cand" '$1 == dev { found = 1 } END { exit !found }' \
+        /proc/mounts 2>/dev/null; then
+        die "target appears in /proc/mounts: $target"
+    fi
+done
 
 # --- Validate KDF strength --------------------------------------------------
 if [[ "$PBKDF_MEMORY_KIB" -lt 524288 || "$ITER_TIME_MS" -lt 3000 ]]; then
@@ -114,12 +140,19 @@ fi
 
 # --- Validate key file / header backup path --------------------------------
 if [[ -n "$key_file" ]]; then
-    [[ -f "$key_file" ]] || die "key file not found: $key_file"
+    # No symlinks: stat/cryptsetup would follow one, so the 0600 check
+    # could be satisfied by a different file than the operator named.
+    [[ -f "$key_file" && ! -L "$key_file" ]] \
+        || die "key file not found or is a symlink: $key_file"
     perms=$(stat -c %a "$key_file")
     [[ "$perms" == "600" ]] || die "key file must be mode 600 (is $perms): $key_file"
 fi
 if [[ -n "$header_backup" ]]; then
-    [[ ! -e "$header_backup" ]] || die "header backup already exists, refusing to overwrite: $header_backup"
+    # -L catches a dangling symlink too (-e is false for those), which
+    # cryptsetup would otherwise follow and write the header backup
+    # (secret material) to the link target.
+    [[ ! -e "$header_backup" && ! -L "$header_backup" ]] \
+        || die "header backup already exists, refusing to overwrite: $header_backup"
 fi
 
 # --- Build the exact command ------------------------------------------------

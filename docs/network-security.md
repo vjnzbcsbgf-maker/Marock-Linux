@@ -2,8 +2,12 @@
 
 > **Design/model document** (Tails 7.19 baseline; current base 7.19.1).
 > Present-tense statements describe the intended model; implementation
-> is experimental and not yet leak-/hardware-tested end to end. Current
-> state: `README.md` honest limits.
+> is 0.3.0-experimental, not stable, not externally audited, and not
+> yet leak-/hardware-tested end to end (grietas G-06). Where this
+> model and the shipped rules disagree, the rules in
+> `apps/rootfs/etc/nftables/` plus `docs/product/firewall.md` win and
+> this document must be corrected. Current state: `README.md` honest
+> limits and `docs/product/grietas.md`.
 
 Owner: Agent 15 (Network Architecture Engineer). Baseline: Tails 7.19
 (2026-12-08; Tor client 0.4.9.18, Tor Browser 16.0.4, kernel 6.12.121),
@@ -36,8 +40,19 @@ Anything else is a defect, not a feature.
 | E2 | Application traffic via Tor | `amnesia` and app users | Loopback Tor SOCKS / transparent proxy only | Stream-isolated per application (Agent 17 owns the port map). Direct sockets to the Internet must fail. |
 | E3 | Network time bootstrap | `clearnet` user (`tails-get-network-time`) | Clearnet HTTP + name resolution, **no loopback** | Upstream exception, needed before Tor can bootstrap with a sane clock. Time-boxed; must stop once time is set. |
 | E4 | Unsafe Browser | `amnesia` in `clearnet` network namespace | Clearnet TCP/UDP, **no loopback** | Upstream opt-in for captive portals. Never auto-started; visually unmistakable; not available until the user asks. |
-| E5 | Link-local provisioning | NetworkManager / DHCP client | DHCP, IPv6 RA/SLAAC, Wi-Fi association | Pre-IP traffic inherent to joining a network. Carries no user data but does reveal presence/MAC (see §5). |
+| E5 | Link-local provisioning | NetworkManager / DHCP client | DHCP, IPv6 RA/SLAAC, Wi-Fi association | Pre-IP traffic inherent to joining a network. Carries no user data but does reveal presence/MAC (see §5). Shipped Marock rules exempt only DHCPv4 (root UDP 68→67 out, 67→68 in, G-08); DHCPv6/RA have no exemption in `secure`/`lockdown` and their real behaviour there is untested. |
 | E6 | LAN traffic | `amnesia` | RFC1918 / link-local | **Upstream: wide open** (LAN DNS excepted). Marock Secure Mode restricts this — see §4. |
+
+Shipped-rules reconciliation for E3/E4: the Marock firewall table
+has **no exemption for the `clearnet` user or netns**, so in
+firewall `secure`/`lockdown` network-time sync and the Unsafe
+Browser are dropped by the Marock layer (wrong-clock Tor bootstrap
+in Secure Mode is therefore an open usability/security question, not
+a solved path). In `normal` they are *intended* to pass to Tails'
+chain, but the table's unconditional forward drop may break
+upstream's clearnet veth path — untested on a booted image, so
+normal mode must not yet be described as stock-equivalent for
+E3/E4. See `docs/product/firewall.md`.
 
 Non-egress rules: DNS resolves only through Tor (LAN DNS is forbidden
 upstream); UDP and ICMP to the Internet are dropped (Tor is TCP-only);
@@ -100,17 +115,21 @@ sync / Unsafe Browser); (c) default route exists but is unusable by
 `amnesia` directly — `curl --noproxy '*' https://example.org` as
 `amnesia` must fail, while the same request through Tor SOCKS succeeds;
 (d) `dig @<lan-router> example.org` fails, DNS via Tor succeeds.
+Attribution rule: record which layer dropped each probe (`fw_blocked`
+delta vs Tails' counters). In `normal` most drops are Tails', and
+crediting them to Marock would overstate what the Marock layer does.
 
 ## 4. Normal Mode vs Marock Secure Mode
 
 | Aspect | Normal Mode | Marock Secure Mode |
 |--------|-------------|--------------------|
 | Tor enforcement | Upstream, untouched | Upstream, untouched |
-| LAN (E6) | Upstream behavior (open, LAN DNS blocked) | **Default-deny to LAN** except DHCP/RA and user-approved destinations (e.g. a printer) granted per session; no persistent LAN allowlist |
-| Radios | Upstream defaults | Wi-Fi/Bluetooth/WWAN off until user enables; no auto-join of known networks |
-| Unsafe Browser | Upstream opt-in | Available only after explicit warning; still no loopback; session flagged in Anti-Chupón accounting |
-| Extra services | Upstream set | Minimized set (§5); nothing starts "just in case" |
-| Accounting | — | Anti-Chupón per-interface/process byte counters + unexpected-traffic alerts (Agent 16) |
+| LAN (E6) | Upstream behavior (open, LAN DNS blocked); Marock layer counts, plus always-on invalid/anti-spoof/forward drops | **Default-deny to LAN** except the root DHCP client channel (G-08). No per-session LAN exception is implemented: a printer/LAN bridge means switching the firewall to `normal`, which needs presence confirmation (G-04, reopened) |
+| Radios | Upstream defaults (Bluetooth off by Marock default) | Model goal: Wi-Fi/Bluetooth/WWAN off until user enables, no auto-join. Not a firewall guarantee and not yet hardware-verified; do not claim it from this table |
+| Unsafe Browser | Upstream opt-in, but stock-equivalence unproven: the Marock table drops all forwarding in every mode, which may break the clearnet veth path | Upstream opt-in; in firewall `secure`/`lockdown` its clearnet/LAN traffic is dropped by the Marock layer, so captive-portal sign-in happens in `normal`, then switch back |
+| Network time sync (E3) | Upstream clearnet exception, subject to the same forward-drop question | No Marock exemption: dropped in `secure`/`lockdown`; wrong-clock bootstrap behaviour untested and must not fail silently |
+| Extra services | Upstream set | Minimized set (§5) as a goal; listener inventory (§3.2) still has to be measured on a booted image |
+| Accounting | Anti-Chupón counters loaded in both modes | Same counters: per-category and per-uid-bucket (`amnesia`=1000/root=0/other incl. `debian-tor`), **not** per-process and not per-interface; loopback traffic is counted, `ac_out_lan` is IPv4-only, per-app RX is unmeasured (reported 0); alerts are heuristic |
 
 Rationale for the LAN change: upstream's open LAN is the largest
 deliberate hole in the model — a hostile or compromised LAN peer can
@@ -148,14 +167,24 @@ ruleset (Agent 18), never by editing upstream Tor rules.
 7. **Kill switch semantics:** if Tor dies or the firewall ruleset
    fails to load, networking must fail closed (no route usable by
    apps), not open. Test by stopping Tor and confirming E2 fails.
+   Shipped reality vs this goal: the Marock units are only ordered
+   `Before=` NetworkManager, not required by it, so a Marock unit
+   failure does **not** stop networking — Tails' firewall remains,
+   but the Marock LAN/IPv6/DNS lockdown silently does not exist,
+   and the GUI can still report `secure` from the boot default.
+   Closing that gap (dependency gate, degraded-state warning, mode
+   read back from the loaded table) is required before any
+   fail-closed claim for the Marock layer itself.
 
 ## 6. Failure modes that must stay impossible
 
 - App bypasses Tor via direct TCP/UDP/ICMP, IPv6, DNS-to-LAN, or a
   proxy misconfiguration → blocked by packet filter, not by app config.
-- DNS resolves outside Tor (including via browser DoH to a clearnet
-  resolver — Tor Browser settings are Agent 19's, the network must
-  make it fail anyway).
+- DNS resolves outside Tor. Cleartext DNS/DoT/DoQ/mDNS/LLMNR ports
+  are dropped in firewall secure/lockdown, but **DoH on port 443
+  cannot be port-blocked** (G-11): an app can resolve via DoH
+  through Tor, exposing queries to that resolver tied to the
+  circuit. Never promise "DNS always via Tor" without this caveat.
 - A second egress appears via USB tether, Bluetooth PAN, WWAN or a
   user-installed VPN without the same enforcement.
 - LAN peer reaches a local service or the Tor control port.
@@ -163,6 +192,15 @@ ruleset (Agent 18), never by editing upstream Tor rules.
   user-invoked E4).
 - "Helpful" fallback: any component retrying over clearnet when Tor
   is slow/blocked. Bridges are the answer to blocked Tor, not fallback.
+- Silent divergence between reported and enforced state: GUI shows
+  `secure` while the Marock table failed to load, or shows the old
+  mode after a load whose mode-file write failed. The user must see
+  a degraded warning, never a green mode that is not loaded.
+- Mark interference: the Marock chain clears the packet mark and
+  stamps conntrack mark `0x4d52` on Tor flows; if upstream or
+  per-app routing depends on marks, behaviour changes silently.
+  Verify against the booted upstream ruleset before claiming the
+  layer is purely additive.
 
 ## 7. Boundaries with neighbouring agents (no duplicated work)
 
@@ -176,6 +214,11 @@ ruleset (Agent 18), never by editing upstream Tor rules.
 
 ## 8. Acceptance tests (network architecture)
 
+None of these has passed end to end on physical hardware yet; unit
+tests pin rule structure only. Each item needs dated evidence
+(command output / capture) from the Lenovo before any leak-proof,
+stable or sales claim.
+
 1. Fresh boot, no network joined: `ss -tulnp` matches §3.2 allowlist;
    no established Internet sockets.
 2. Join Wi-Fi: MAC on air ≠ permanent MAC; only E5 + E3 traffic until
@@ -183,14 +226,26 @@ ruleset (Agent 18), never by editing upstream Tor rules.
 3. As `amnesia`: direct `curl`, direct `dig @<router>`, `ping`, IPv6
    `curl -6`, and UDP (`nc -u`) to the Internet all fail; via Tor all
    intended TCP/DNS succeed.
-4. Secure Mode: `amnesia` cannot reach a LAN host until the user
-   grants a per-session exception; LAN host cannot reach any Marock
+4. Secure Mode: `amnesia` cannot reach a LAN host at all (no
+   per-session exception exists); LAN host cannot reach any Marock
    listener.
 5. Stop Tor: all application Internet access stops (fail-closed).
 6. Unsafe Browser: reaches captive portal, cannot reach loopback or
    Tor control port; closing it removes the clearnet path.
 7. Second-machine capture during a full session shows only: Wi-Fi
    association, DHCP/RA, brief E3, and Tor relay/bridge traffic.
+8. Clearnet netns in `normal`: Unsafe Browser reaches a captive
+   portal and E3 time sync completes despite the unconditional
+   forward drop; in `secure` with a wrong clock, bootstrap either
+   works or fails with a visible, actionable message.
+9. Failure injection: Marock firewall unit forced to fail in Secure
+   Mode → record whether NetworkManager starts, what mode the GUI
+   reports, and whether a degraded warning appears. No green
+   `secure` without a loaded table.
+10. RA/SLAAC + DHCPv6 network in `secure`: record address/route
+    configuration and confirm zero IPv6 egress on the capture;
+    per-probe drop attribution (Marock vs Tails counters) recorded
+    for items 3–4.
 
 ## Sources
 
