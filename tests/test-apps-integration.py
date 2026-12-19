@@ -619,6 +619,31 @@ class TestOverlayCpio(unittest.TestCase):
             tool = src / "marock-rootfs/usr/local/bin/marock-control"
             tool.write_text("#!/bin/sh\n")
             tool.chmod(0o755)
+            # Sentinels: make-overlay-cpio refuses a partial apps
+            # overlay (CI26/27 session where every tool failed), so
+            # the fixture must ship the complete sentinel set.
+            for rel, mode in (
+                ("marock-rootfs/etc/marock/.keep", 0o644),
+                ("marock-rootfs/etc/apparmor.d/"
+                 "usr.local.sbin.marock-agentd", 0o644),
+                ("marock-rootfs/etc/dconf/db/local.d/00-marock", 0o644),
+                ("marock-rootfs/usr/lib/systemd/system/"
+                 "marock-agentd.service", 0o644),
+                ("marock-rootfs/usr/lib/systemd/system/"
+                 "marock-firewall.service", 0o644),
+                ("marock-rootfs/usr/lib/systemd/system/"
+                 "marock-antichupon.service", 0o644),
+                ("marock-rootfs/usr/local/sbin/marock-agentd", 0o755),
+                ("marock-rootfs/usr/local/lib/marock/identities.py",
+                 0o644),
+                ("marock-rootfs/usr/local/bin/marock-identities", 0o755),
+                ("marock-rootfs/usr/share/applications/"
+                 "marock-identities.desktop", 0o644),
+            ):
+                f = src / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("sentinel\n")
+                f.chmod(mode)
             (wants / "marock-agentd.service").symlink_to(
                 "../marock-agentd.service")
             outs = []
