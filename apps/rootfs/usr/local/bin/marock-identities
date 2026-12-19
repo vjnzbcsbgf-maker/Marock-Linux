@@ -37,6 +37,7 @@ def main(argv=None):
     win.set_default_size(640, 520)
     win.set_icon_name("marock-profiles")
     win.connect("destroy", Gtk.main_quit)
+    _confirm.set_confirmation_prompt(_confirm.gtk_confirmation_prompt(win))
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     box.set_border_width(14)
     win.add(box)
@@ -72,7 +73,31 @@ def main(argv=None):
             status.set_text("OK: %s" % (data.get("home") or data))
         except Exception as exc:
             status.set_text("Error: %s" % exc)
+        finally:
+            pw.set_text("")
         refresh()
+
+    def delete_identity(*_a):
+        dlg = Gtk.Dialog(title="Borrar identidad", transient_for=win,
+                         modal=True)
+        dlg.add_buttons("_Cancelar", Gtk.ResponseType.CANCEL,
+                        "_Borrar", Gtk.ResponseType.OK)
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("Escribe BORRAR")
+        entry.get_accessible().set_name("Confirmación BORRAR")
+        dlg.get_content_area().pack_start(Gtk.Label(
+            label="Se borra la vault y el home aislado. "
+                  "Escribe BORRAR para confirmar."), False, False, 6)
+        dlg.get_content_area().pack_start(entry, False, False, 6)
+        dlg.show_all()
+        response = dlg.run()
+        typed = entry.get_text().strip()
+        dlg.destroy()
+        if response != Gtk.ResponseType.OK or typed != "BORRAR":
+            status.set_text("Borrado cancelado")
+            return
+        act("identity_delete", {"name": name.get_text().strip(),
+                                "confirm": "BORRAR"})
 
     for label, fn in (
             ("Crear identidad", lambda *_a: act("identity_create", {
@@ -81,8 +106,7 @@ def main(argv=None):
             ("Desbloquear / abrir home", lambda *_a: act("identity_unlock", {
                 "name": name.get_text().strip(),
                 "passphrase": pw.get_text()})),
-            ("Borrar identidad (BORRAR)", lambda *_a: act("identity_delete", {
-                "name": name.get_text().strip(), "confirm": "BORRAR"})),
+            ("Borrar identidad (BORRAR)", delete_identity),
             ("Actualizar lista", refresh)):
         btn = Gtk.Button(label=label)
         btn.connect("clicked", fn)

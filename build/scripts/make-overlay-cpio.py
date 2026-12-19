@@ -172,6 +172,34 @@ def verify_archive(archive: bytes) -> None:
         if required in entries and entries[required] != 0o100755:
             sys.exit(f"error: {required} ships mode "
                      f"{oct(entries[required])}, expected 0o100755")
+    # If apps overlay ships at all, it must ship complete: a partial
+    # overlay boots a session where every Marock tool fails (CI26/27).
+    if any(name.startswith("marock-rootfs/") for name in entries):
+        sentinels = {
+            "marock-rootfs/etc/marock/.keep": 0o100644,
+            "marock-rootfs/etc/apparmor.d/usr.local.sbin.marock-agentd": 0o100644,
+            "marock-rootfs/etc/dconf/db/local.d/00-marock": 0o100644,
+            "marock-rootfs/usr/lib/systemd/system/marock-agentd.service": 0o100644,
+            "marock-rootfs/usr/lib/systemd/system/marock-firewall.service": 0o100644,
+            "marock-rootfs/usr/lib/systemd/system/marock-antichupon.service": 0o100644,
+            "marock-rootfs/usr/local/sbin/marock-agentd": 0o100755,
+            "marock-rootfs/usr/local/lib/marock/identities.py": 0o100644,
+            "marock-rootfs/usr/local/bin/marock-identities": 0o100755,
+            "marock-rootfs/usr/share/applications/marock-identities.desktop": 0o100644,
+            "scripts/init-bottom/0060-marock-apps": 0o100755,
+            "scripts/init-bottom/ORDER": None,
+        }
+        for name, mode in sorted(sentinels.items()):
+            if name not in entries:
+                sys.exit(f"error: apps overlay missing sentinel {name}")
+            if mode is not None and entries[name] != mode:
+                sys.exit(f"error: {name} ships mode {oct(entries[name])}, "
+                         f"expected {oct(mode)}")
+        for name, mode in entries.items():
+            if (name.startswith("marock-rootfs/usr/local/bin/marock-")
+                    or name.startswith("marock-rootfs/usr/local/sbin/marock-")) \
+                    and mode != 0o100755:
+                sys.exit(f"error: {name} ships mode {oct(mode)}, expected 0o100755")
     for hook, order in (
             ("scripts/init-top/0050-marock-guard",
              "scripts/init-top/ORDER"),

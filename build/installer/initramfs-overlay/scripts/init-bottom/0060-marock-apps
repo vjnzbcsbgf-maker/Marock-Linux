@@ -80,7 +80,10 @@ marock-stingray-guard.service marock-antichupon.service"
 critical_files="etc/nftables/marock-firewall.nft
 etc/nftables/marock-killswitch.nft
 etc/modprobe.d/marock-privacy.conf
-etc/sysctl.d/99-marock-hardening.conf"
+etc/sysctl.d/99-marock-hardening.conf
+etc/apparmor.d/usr.local.sbin.marock-agentd
+etc/nftables/marock-antichupon.nft
+etc/marock/.keep"
 
 # Mode from the kernel cmdline, exact token match (same source as
 # 0050-marock; a substring match could be spoofed by a longer value).
@@ -222,6 +225,8 @@ mkdir -p "${rootmnt}/etc/marock" 2>/dev/null \
 if [ -x "${rootmnt}/usr/bin/dconf" ] && [ -d "${rootmnt}/etc/dconf/db" ]; then
     chroot "${rootmnt}" /usr/bin/dconf update >/dev/null 2>&1 \
         || log "dconf update failed (non-fatal; defaults may not apply)"
+else
+    log "dconf binary/db missing; GNOME defaults (animations/wallpaper) may not apply"
 fi
 
 # Refresh the linker cache only if the apps tree shipped shared libs.

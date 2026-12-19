@@ -52,7 +52,8 @@ profile marock-agentd /usr/local/sbin/marock-agentd flags=(enforce) {
   deny network inet dgram,
   deny network inet6 stream,
   deny network inet6 dgram,
-  deny ptrace,
+  ptrace (read) peer=unconfined,
+  deny ptrace (trace, tracedby),
 
   # Daemon code and delegated Marock modules (read-only: a compromised
   # daemon must not be able to rewrite its own code for next boot).
@@ -148,6 +149,16 @@ profile marock-agentd /usr/local/sbin/marock-agentd flags=(enforce) {
   umount /live/persistence/marock/,
   umount /home/amnesia/Persistent/,
   /home/amnesia/Persistent/ rw,
+  /home/amnesia/Identidades/ rw,
+  /home/amnesia/Identidades/** rw,
+  /live/persistence/marock/identities/ rw,
+  /live/persistence/marock/identities/** rw,
+  /usr/share/flatpak/exports/share/applications/ r,
+  /usr/share/flatpak/exports/share/applications/*.desktop r,
+  /var/lib/flatpak/exports/share/applications/ r,
+  /var/lib/flatpak/exports/share/applications/*.desktop r,
+  /home/amnesia/.local/share/flatpak/exports/share/applications/ r,
+  /home/amnesia/.local/share/flatpak/exports/share/applications/*.desktop r,
 
   # systemctl mask/unmask/enable writes exactly these symlinks
   # (bluetooth/GPS kill, ModemManager kill, Tor rotation timer).
@@ -245,6 +256,7 @@ profile marock-agentd /usr/local/sbin/marock-agentd flags=(enforce) {
   /etc/modprobe.d/ r,
   /etc/modprobe.d/*.conf r,
   /etc/modprobe.d/marock-*.conf rw,
+  /etc/modprobe.d/marock-*.conf.tmp.* rw,
   /etc/dconf/db/local.d/ rw,
   /etc/dconf/db/local.d/* rw,
   /etc/dconf/db/local rw,

@@ -769,6 +769,8 @@ class AuditFixTests(unittest.TestCase):
             "/home/amnesia/.local/share/applications/*.desktop",
             "/home/amnesia/.local/share/applications/"
             ".marock-override-*.tmp",
+            "/home/amnesia/Identidades/",
+            "/home/amnesia/Identidades/**",
             "/home/amnesia/Persistent/",
         ])
 

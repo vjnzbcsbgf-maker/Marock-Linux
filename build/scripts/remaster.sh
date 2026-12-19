@@ -339,7 +339,7 @@ if [ "${APPEND_OVERLAY}" = "1" ]; then
         APPS_EMBEDDED=true
         log "embedded apps/rootfs overlay: $(find "${OVERLAY_DIR}/marock-rootfs" -type f | wc -l) file(s) at /marock-rootfs"
     else
-        log "WARNING: apps/rootfs missing or empty; ISO built without Marock apps overlay"
+        die "apps/rootfs missing or empty; refusing to build ISO without Marock apps overlay"
     fi
     cp -Rd --preserve=mode,timestamps "${STAGING}/marock" "${OVERLAY_DIR}/marock"
     find "${OVERLAY_DIR}" -type d -exec chmod 755 {} +

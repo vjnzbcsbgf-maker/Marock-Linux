@@ -460,7 +460,7 @@ offer_interrupted_cleanup() {
     done
     esp_has_marker; _marker_rc=$?
     if [ "${_marker_rc}" -eq 0 ]; then
-        die "esta USB ya esta aprovisionada (marker presente); usa Secure Mode, no Setup"
+        die "esta USB ya esta aprovisionada (marker presente); usa Secure Mode. OJO tras reflashear una imagen nueva: Secure sigue usando el initrd viejo guardado en BOOT cifrado hasta reaprovisionar (Setup con BORRAR+CREATE); sin eso veras los errores de la version anterior"
     elif [ "${_marker_rc}" -ne 1 ]; then
         die "no se pudo leer la ESP para comprobar si ya esta aprovisionada; no se borra nada"
     fi

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Marock Linux contributors
 """Marock DNS guard: DNS only through Tor, enforced continuously.

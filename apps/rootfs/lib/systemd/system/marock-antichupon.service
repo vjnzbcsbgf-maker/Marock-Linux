@@ -6,7 +6,7 @@ Documentation=file:///etc/nftables/marock-antichupon.nft
 DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target NetworkManager.service
-After=local-fs.target marock-firewall.service
+After=local-fs.target ferm.service nftables.service marock-firewall.service
 
 [Service]
 Type=oneshot

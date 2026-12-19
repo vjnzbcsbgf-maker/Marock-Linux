@@ -2,12 +2,14 @@
 # Copyright (C) 2026 the Marock Linux contributors
 [Unit]
 Description=Marock agent daemon (privileged backend for Marock GUI tools)
-After=marock-firewall.service marock-antichupon.service
+After=apparmor.service marock-firewall.service marock-antichupon.service
+StartLimitIntervalSec=0
 Wants=marock-firewall.service marock-antichupon.service
 
 [Service]
 ConfigurationDirectory=marock
 Type=simple
+Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/local/sbin/marock-agentd
 Restart=on-failure
 RestartSec=2

@@ -165,7 +165,7 @@ if [ -d "${APPS_ROOTFS}" ] \
     APPS_EMBEDDED=true
     log "embedded apps/rootfs overlay: $(find "${STAGING}/overlay/marock-rootfs" -type f | wc -l) file(s) at /marock-rootfs"
 else
-    log "WARNING: apps/rootfs missing or empty; building without Marock apps overlay"
+    die "apps/rootfs missing or empty; refusing to build installer without Marock apps overlay (agentd/firewall/apps would silently fail)"
 fi
 CRYPTSETUP_BIN="$(command -v cryptsetup || true)"
 [ -n "${CRYPTSETUP_BIN}" ] || die "cryptsetup not found on build host (apt install cryptsetup-bin)"

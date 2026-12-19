@@ -139,6 +139,11 @@ def unlock(name, passphrase):
     home = os.path.join(HOME_BASE, name)
     for sub in ("", "Documentos", "Descargas", "tor-browser-profile"):
         os.makedirs(os.path.join(home, sub), mode=0o700, exist_ok=True)
+    if os.geteuid() == 0:
+        for root, dirs, files in os.walk(HOME_BASE):
+            os.chown(root, 1000, 1000)
+            for entry in dirs + files:
+                os.chown(os.path.join(root, entry), 1000, 1000)
     return {"ok": True, "name": name, "home": home,
             "notes": data.get("notes", ""),
             "tor_browser_profile": os.path.join(home, "tor-browser-profile")}

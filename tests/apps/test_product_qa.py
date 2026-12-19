@@ -252,7 +252,7 @@ class GuiBinaryTests(unittest.TestCase):
                                      path)
                 else:
                     self.assertTrue(
-                        first.startswith("#!/usr/bin/env python3")
+                        first.startswith("#!/usr/bin/python3 -I")
                         or first.startswith("#!/bin/sh"), path)
                 if "python3" in read(path).splitlines()[0]:
                     py_compile.compile(path, doraise=True)
