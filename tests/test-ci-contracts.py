@@ -217,8 +217,14 @@ class TestBuildScriptHardeningContracts(unittest.TestCase):
                         shipped.add(os.path.relpath(
                             os.path.join(dirpath, name), ROOT))
         self.assertEqual(listed, shipped)
-        self.assertTrue(any(f.get("comment", "").startswith("symlink")
-                            for f in doc["files"]))
+        # Snapshot pushes cannot carry symlinks, so a CI checkout may
+        # legitimately ship none (the wants links are recreated at
+        # image build). Require the symlink comment only when the
+        # tree actually contains a symlink; the fixture test below
+        # covers symlink listing unconditionally.
+        if any(os.path.islink(ROOT / rel) for rel in shipped):
+            self.assertTrue(any(f.get("comment", "").startswith("symlink")
+                                for f in doc["files"]))
 
     def test_overlay_cpio_rejects_unsafe_prefix(self):
         with tempfile.TemporaryDirectory() as td:
