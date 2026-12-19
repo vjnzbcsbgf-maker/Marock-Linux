@@ -224,6 +224,7 @@ for mod in \
     "kernel/crypto/xts.ko.xz" \
     "kernel/drivers/md/dm-bufio.ko.xz" \
     "kernel/drivers/md/dm-crypt.ko.xz" \
+    "kernel/lib/reed_solomon/reed_solomon.ko.xz" \
     "kernel/drivers/md/dm-verity.ko.xz"; do
     unsquashfs -d "${STAGING}/modroot" -f "${STAGING}/live/filesystem.squashfs" \
         "usr/lib/modules/${KVER}/${mod}" >/dev/null 2>&1 \
@@ -256,6 +257,7 @@ for overlay_mod in \
     "kernel/crypto/xts.ko" \
     "kernel/drivers/md/dm-bufio.ko" \
     "kernel/drivers/md/dm-crypt.ko" \
+    "kernel/lib/reed_solomon/reed_solomon.ko" \
     "kernel/drivers/md/dm-verity.ko"; do
     [ -f "${STAGING}/overlay/usr/lib/modules/${KVER}/${overlay_mod}" ] \
         || die "initramfs overlay missing module ${overlay_mod}"
@@ -296,8 +298,14 @@ chmod u+w "${STAGING}/upstream-grub.cfg"
 KERNEL_PARAMS="$(awk '/^[[:space:]]*linux[[:space:]]/ {sub(/^[[:space:]]*linux[[:space:]]+\/live\/vmlinuz[[:space:]]*/,""); print; exit}' \
     "${STAGING}/upstream-grub.cfg")"
 [ -n "${KERNEL_PARAMS}" ] || die "could not clone kernel params from upstream grub.cfg"
-# FSUUID is computed at boot by upstream config; keep the variable form.
-KERNEL_PARAMS="${KERNEL_PARAMS//\$\{rootuuid\}/\$\{rootuuid\}}"
+# Drop upstream FSUUID: it arms Tails' init-premount partitioning
+# check, which assumes partition 1 is the >=2.5 GiB Tails system
+# partition. Our p1 is a 256 MiB ESP and MAROCKLIVE is p2, so the
+# check flags "system-partition-not-resized" and Normal Mode stops
+# at the partitioning-error screen (Lenovo, CI25). Without FSUUID
+# that script skips (ISO-style boot) and live-boot finds MAROCKLIVE
+# via live-media=removable. Secure already boots without FSUUID.
+KERNEL_PARAMS="$(printf '%s' "${KERNEL_PARAMS}" | sed 's/ FSUUID=[^ ]*//g')"
 # Extra kernel hardening for Secure + Setup entries ONLY. Marock Normal
 # keeps the upstream parameter line byte-identical (plus marock.mode
 # marker) so Normal Mode behavior/fingerprint stays upstream Tails.

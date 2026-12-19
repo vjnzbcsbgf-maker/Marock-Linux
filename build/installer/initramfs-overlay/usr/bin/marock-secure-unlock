@@ -596,10 +596,20 @@ load_modules() {
         "kernel/crypto/xts.ko" \
         "kernel/drivers/md/dm-bufio.ko" \
         "kernel/drivers/md/dm-crypt.ko" \
+        "kernel/lib/reed_solomon/reed_solomon.ko" \
         "kernel/drivers/md/dm-verity.ko"; do
         insmod "/usr/lib/modules/${_lm_kver}/${_lm_mod}" \
             2>/dev/null || true
     done
+    # dm-verity depends on reed_solomon (modules.dep); a silent insmod
+    # failure surfaces later as "verity: unknown target type". Fail
+    # here, clearly, if either target module is not registered.
+    if [ "${TEST_MODE}" != "1" ]; then
+        [ -d /sys/module/dm_verity ] \
+            || die "dm-verity module not loaded (missing dependency?)"
+        [ -d /sys/module/dm_crypt ] \
+            || die "dm-crypt module not loaded (missing dependency?)"
+    fi
 }
 
 main() {

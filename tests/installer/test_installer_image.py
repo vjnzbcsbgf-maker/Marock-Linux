@@ -939,6 +939,24 @@ class TestImageLayout(unittest.TestCase):
         self.assertIn("FILESYSTEM", r.stdout.upper())
 
 
+class TestLenovoCi25Patches(unittest.TestCase):
+    """Regression: Lenovo CI25 Secure dm-verity + Normal partitioning."""
+
+    def test_reed_solomon_bundled_and_loaded_before_dm_verity(self):
+        build = (ROOT / "build/scripts/make-installer-image.sh").read_text()
+        self.assertIn("kernel/lib/reed_solomon/reed_solomon.ko.xz", build)
+        self.assertIn("kernel/lib/reed_solomon/reed_solomon.ko", build)
+        unlock = (ROOT / "build/installer/initramfs-overlay/usr/bin"
+                  "/marock-secure-unlock").read_text()
+        self.assertLess(unlock.index("reed_solomon.ko"),
+                        unlock.index("dm-verity.ko"))
+        self.assertIn("/sys/module/dm_verity", unlock)
+
+    def test_normal_cmdline_drops_fsuuid(self):
+        build = (ROOT / "build/scripts/make-installer-image.sh").read_text()
+        self.assertIn("sed 's/ FSUUID=[^ ]*//g'", build)
+
+
 class TestLuksParamShape(unittest.TestCase):
     def test_weak_kdf_luks2_format_on_file(self):
         if not shutil.which("cryptsetup"):
