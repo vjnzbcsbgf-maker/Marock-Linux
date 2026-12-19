@@ -9,6 +9,10 @@ Conflicts=shutdown.target reboot.target halt.target
 After=marock-agentd.service local-fs.target
 
 [Service]
+RuntimeDirectory=marock
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ConfigurationDirectory=marock
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/true
@@ -26,7 +30,7 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 ProtectSystem=strict
-ReadWritePaths=/etc/marock /run/marock /live/persistence
+ReadWritePaths=/etc/marock /run/marock -/live/persistence
 StandardOutput=journal
 StandardError=journal
 

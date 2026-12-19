@@ -71,7 +71,7 @@ failures=0
 # Armor-critical units: present AND boot-enabled after the copy, or
 # the session would run without that guard. Keep in sync with
 # apps/rootfs/lib/systemd/system/ (tests cross-check every name).
-critical_units="marock-firewall.service marock-dns-guard.service
+critical_units="marock-agentd.service marock-firewall.service marock-dns-guard.service
 marock-killswitch-guard.service marock-tor-hardening.service
 marock-amnesia.service marock-bluetooth-off.service
 marock-mic-mute.service
@@ -207,6 +207,14 @@ for entry in "${src}"/* "${src}"/.[!.]*; do
             || armor_fail "failed to copy ${name} into live rootfs"
     fi
 done
+
+# State dirs must exist before systemd builds unit mount namespaces:
+# ReadWritePaths=/etc/marock on a missing dir = 226/NAMESPACE and the
+# unit (agentd/firewall/guards) dies before ExecStart (Lenovo CI26).
+mkdir -p "${rootmnt}/etc/marock" 2>/dev/null \
+    || armor_fail "could not create /etc/marock state dir"
+[ -d "${rootmnt}/etc/marock" ] \
+    || armor_fail "/etc/marock missing after copy (units would NAMESPACE-fail)"
 
 # Compile dconf system databases (wallpaper + GNOME defaults) so the
 # first login already sees them. Non-fatal in both modes: a stale db

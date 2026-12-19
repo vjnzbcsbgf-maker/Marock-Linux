@@ -158,7 +158,7 @@ def run_gui():
                 _confirm.gtk_confirmation_prompt(self))
             self.set_default_size(880, 720)
             self.set_position(Gtk.WindowPosition.CENTER)
-            self.set_icon_name("preferences-system")
+            self.set_icon_name("marock-profiles")
             self.profiles = {}
             self.current = None
             self.busy = False

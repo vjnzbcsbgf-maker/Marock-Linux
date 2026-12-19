@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+[Desktop Entry]
+Type=Application
+Name=Marock Identidades
+Name[en]=Marock Identities
+GenericName=Perfiles de identidad
+Comment=Identidades aisladas con vault cifrada y home separado
+Comment[en]=Isolated identities with encrypted vault and separate home
+Exec=/usr/bin/python3 -I /usr/local/bin/marock-identities
+Icon=marock-profiles
+Terminal=false
+StartupNotify=true
+StartupWMClass=marock-identities
+Categories=System;Security;
+Keywords=marock;identidades;perfiles;privacidad;

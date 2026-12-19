@@ -6,9 +6,13 @@ Documentation=file:///etc/nftables/marock-firewall.nft
 DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target NetworkManager.service
-After=local-fs.target
+After=local-fs.target ferm.service nftables.service
 
 [Service]
+RuntimeDirectory=marock
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ConfigurationDirectory=marock
 Type=oneshot
 RemainAfterExit=yes
 # Renders the mode-specific defines (TOR_UID from the live debian-tor

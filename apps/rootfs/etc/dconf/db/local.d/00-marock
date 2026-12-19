@@ -50,9 +50,9 @@ color-scheme='prefer-dark'
 gtk-theme='Adwaita-dark'
 icon-theme='Adwaita'
 cursor-theme='Adwaita'
-# Menos movimiento (accesibilidad/rendimiento) y sin pegado accidental
+# Animaciones GNOME activadas (Mario las quiere); sin pegado accidental
 # con clic central, que puede filtrar el portapapeles en un campo.
-enable-animations=false
+enable-animations=true
 gtk-enable-primary-paste=false
 show-battery-percentage=true
 clock-show-date=true
@@ -70,7 +70,7 @@ folder-children=['Marock']
 [org/gnome/desktop/app-folders/folders/Marock]
 name='Marock'
 translate=false
-apps=['marock-welcome.desktop', 'marock-control.desktop', 'marock-firewall.desktop', 'marock-appnet.desktop', 'marock-privacy.desktop', 'marock-encryption.desktop', 'marock-persistence.desktop', 'marock-duress.desktop', 'marock-tor.desktop', 'marock-profiles.desktop', 'marock-stingray.desktop', 'marock-killswitch.desktop', 'marock-passwords.desktop', 'marock-wipe.desktop', 'marock-verify.desktop', 'marock-metadata.desktop', 'marock-updates.desktop', 'org.boum.tails.PersistentStorage.desktop']
+apps=['marock-welcome.desktop', 'marock-control.desktop', 'marock-firewall.desktop', 'marock-appnet.desktop', 'marock-privacy.desktop', 'marock-encryption.desktop', 'marock-persistence.desktop', 'marock-duress.desktop', 'marock-tor.desktop', 'marock-profiles.desktop', 'marock-identities.desktop', 'marock-stingray.desktop', 'marock-killswitch.desktop', 'marock-passwords.desktop', 'marock-wipe.desktop', 'marock-verify.desktop', 'marock-metadata.desktop', 'marock-updates.desktop', 'org.boum.tails.PersistentStorage.desktop']
 
 # Anti-rastreo: ubicación apagada por defecto (el kill switch GPS de
 # Marock además enmascara geoclue/iio-sensor-proxy a nivel sistema).

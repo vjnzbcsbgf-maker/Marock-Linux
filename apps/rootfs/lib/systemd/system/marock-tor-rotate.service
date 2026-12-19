@@ -5,6 +5,9 @@ Description=Marock Tor circuit rotation tick (NEWNYM when due)
 After=tor@default.service tor.service
 
 [Service]
+RuntimeDirectory=marock
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 Type=oneshot
 ExecStart=/usr/local/sbin/marock-tor-rotate
 # Marock hardening: reads cookie, writes stamp in /run/marock.

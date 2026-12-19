@@ -1,0 +1,97 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+"""Marock Identidades — perfiles de identidad aislados (GUI Gtk3).
+
+Cada identidad: vault cifrada propia + home aislado ~/Identidades/<n>
+con perfil Tor Browser separado. Límites honestos: misma sesión
+uid/kernel/Tor que el resto (no es un usuario OS tipo GrapheneOS);
+separación de archivos y vault, circuitos Tor separados solo vía
+perfil de navegador. Sin persistencia desbloqueada, vive en RAM.
+"""
+import os
+import sys
+
+SOCKET_PATH = "/run/marock/agent.sock"
+for _p in ("/usr/local/lib",
+           os.path.join(os.getcwd(), "apps", "rootfs", "usr", "local", "lib")):
+    if os.path.isdir(os.path.join(_p, "marock")) and _p not in sys.path:
+        sys.path.insert(0, os.path.normpath(_p))
+from marock import confirm as _confirm  # noqa: E402
+
+
+def agent_call(action, params=None, timeout=60):
+    return _confirm.agent_call(action, params, timeout=timeout,
+                               socket_path=SOCKET_PATH)
+
+
+def main(argv=None):
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+    except Exception as exc:
+        sys.stderr.write("Marock Identidades necesita Gtk 3: %s\n" % exc)
+        return 2
+    win = Gtk.Window(title="ML · Marock Identidades")
+    win.set_default_size(640, 520)
+    win.set_icon_name("marock-profiles")
+    win.connect("destroy", Gtk.main_quit)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    box.set_border_width(14)
+    win.add(box)
+    box.pack_start(Gtk.Label(
+        label="Identidades aisladas: vault cifrada + home y perfil "
+              "Tor Browser separados por identidad.\nLímite honesto: "
+              "misma sesión/Tor, no usuario OS separado.",
+        xalign=0), False, False, 0)
+    status = Gtk.Label(label="Cargando…", xalign=0)
+    box.pack_start(status, False, False, 0)
+    name = Gtk.Entry(); name.set_placeholder_text("Nombre (ej. Trabajo)")
+    name.get_accessible().set_name("Nombre de la identidad")
+    pw = Gtk.Entry(); pw.set_placeholder_text("Contraseña (mín. 10)")
+    pw.set_visibility(False)
+    pw.get_accessible().set_name("Contraseña de la identidad")
+    box.pack_start(name, False, False, 0)
+    box.pack_start(pw, False, False, 0)
+
+    def refresh(*_a):
+        try:
+            data = agent_call("identity_list")
+            names = data.get("identities", [])
+            status.set_text("Identidades: %s · %s" % (
+                ", ".join(names) or "ninguna",
+                "persistente" if data.get("persistent")
+                else "solo esta sesión (RAM)"))
+        except Exception as exc:
+            status.set_text("Error: %s" % exc)
+
+    def act(action, params):
+        try:
+            data = agent_call(action, params)
+            status.set_text("OK: %s" % (data.get("home") or data))
+        except Exception as exc:
+            status.set_text("Error: %s" % exc)
+        refresh()
+
+    for label, fn in (
+            ("Crear identidad", lambda *_a: act("identity_create", {
+                "name": name.get_text().strip(),
+                "passphrase": pw.get_text()})),
+            ("Desbloquear / abrir home", lambda *_a: act("identity_unlock", {
+                "name": name.get_text().strip(),
+                "passphrase": pw.get_text()})),
+            ("Borrar identidad (BORRAR)", lambda *_a: act("identity_delete", {
+                "name": name.get_text().strip(), "confirm": "BORRAR"})),
+            ("Actualizar lista", refresh)):
+        btn = Gtk.Button(label=label)
+        btn.connect("clicked", fn)
+        box.pack_start(btn, False, False, 0)
+    win.show_all()
+    refresh()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

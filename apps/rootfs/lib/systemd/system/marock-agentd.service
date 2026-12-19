@@ -6,6 +6,7 @@ After=marock-firewall.service marock-antichupon.service
 Wants=marock-firewall.service marock-antichupon.service
 
 [Service]
+ConfigurationDirectory=marock
 Type=simple
 ExecStart=/usr/local/sbin/marock-agentd
 Restart=on-failure

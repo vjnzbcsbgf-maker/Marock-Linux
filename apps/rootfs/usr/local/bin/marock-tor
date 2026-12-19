@@ -306,7 +306,7 @@ def run_gui():
                 _confirm.gtk_confirmation_prompt(self))
             self.set_default_size(1040, 780)
             self.set_position(Gtk.WindowPosition.CENTER)
-            self.set_icon_name("network-vpn")
+            self.set_icon_name("marock-tor")
             self.relays = []
             self.dots = []
             self.circuits = []

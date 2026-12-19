@@ -111,7 +111,7 @@ def run_gui():
         _confirm.gtk_confirmation_prompt(win))
     win.set_default_size(900, 700)
     win.set_position(Gtk.WindowPosition.CENTER)
-    win.set_icon_name("network-wireless")
+    win.set_icon_name("marock-stingray")
     win.connect("destroy", Gtk.main_quit)
 
     header = Gtk.HeaderBar(title="ML · Marock Anti-Stingray",

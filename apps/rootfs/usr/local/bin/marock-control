@@ -470,7 +470,7 @@ def run_gui(start_page):
                 _confirm.gtk_confirmation_prompt(self))
             self.set_default_size(920, 640)
             self.set_position(Gtk.WindowPosition.CENTER)
-            self.set_icon_name("security-high")
+            self.set_icon_name("marock-control")
             header = Gtk.HeaderBar()
             header.set_title("ML · Marock Control Center")
             header.set_subtitle("Privacidad y cifrado — Marock Linux")
@@ -941,7 +941,13 @@ def run_gui(start_page):
                         for col, v in enumerate(vals):
                             self.fw_table.attach(
                                 Gtk.Label(label=v, xalign=0), col, r, 1, 1)
-                    if not rows:
+                    if not (stats or {}).get("nft_available"):
+                        self.fw_table.attach(Gtk.Label(
+                            label="⚠ Firewall/Anti-Chupón NO cargado "
+                                  "(nft no disponible). Revisa "
+                                  "marock-firewall.service.",
+                            xalign=0), 0, 1, 4, 1)
+                    elif not rows:
                         self.fw_table.attach(Gtk.Label(
                             label="Sin tráfico registrado todavía.",
                             xalign=0), 0, 1, 4, 1)

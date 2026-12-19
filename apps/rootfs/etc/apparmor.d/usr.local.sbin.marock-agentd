@@ -88,7 +88,7 @@ profile marock-agentd /usr/local/sbin/marock-agentd flags=(enforce) {
   # to the numeric pid path AppArmor mediates.
   /proc/[0-9]*/mountinfo r,
   /proc/uptime r,
-  /proc/[0-9]*/{status,stat,cmdline,cgroup,exe} r,
+  /proc/[0-9]*/{status,stat,cmdline,cgroup,exe,environ} r,
   /etc/hostname r,
   /etc/timezone r,
   /etc/localtime r,
@@ -203,6 +203,8 @@ profile marock-agentd /usr/local/sbin/marock-agentd flags=(enforce) {
   /usr/sbin/partprobe ix,
   /usr/bin/pgrep ix,
   /usr/sbin/usbguard ix,
+  /run/usbguard/** rw,
+  /var/run/usbguard/** rw,
   /usr/bin/usbguard ix,
   /usr/sbin/wipefs ix,
   /usr/bin/mountpoint ix,

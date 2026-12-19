@@ -7,6 +7,9 @@ After=NetworkManager.service
 Wants=NetworkManager.service
 
 [Service]
+RuntimeDirectory=marock
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 Type=simple
 ExecStart=/usr/local/sbin/marock-dns-guard
 Restart=on-failure
@@ -17,7 +20,7 @@ RestartSec=10
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_DAC_OVERRIDE
 ProtectSystem=strict
-ReadWritePaths=/etc/resolv.conf /run/marock /run/systemd/system
+ReadWritePaths=-/etc/resolv.conf /run/marock -/run/systemd/system
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes
