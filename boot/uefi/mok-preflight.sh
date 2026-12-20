@@ -747,7 +747,13 @@ case $VERDICT in
         echo "  next: reboot into MokManager and complete the queued"
         echo "        request; do not queue anything else meanwhile." ;;
     *)
-        echo "  next: resolve every FAIL/UNKNOWN above and re-run."
+        if [[ $QUEUED_DELETE -eq 1 ]]; then
+            echo "  next: a deletion of this certificate is queued; reboot"
+            echo "        into MokManager and CANCEL the deletion request,"
+            echo "        then re-run this preflight."
+        else
+            echo "  next: resolve every FAIL/UNKNOWN above and re-run."
+        fi
         echo "        Do not disable Secure Boot as a shortcut; that"
         echo "        removes the protection this preflight is checking." ;;
 esac
