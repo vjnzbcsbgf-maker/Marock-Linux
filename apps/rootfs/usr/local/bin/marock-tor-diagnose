@@ -1,0 +1,772 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Marock Linux contributors
+"""Marock Tor Diagnose — diagnóstico local de Tor, redactado y sin red.
+
+Pensado para responder «Tor no conecta» con datos que se pueden pegar
+en un reporte sin filtrar nada sensible:
+
+  * Hora local/UTC y uptime (un reloj muy desviado impide conectar;
+    sin red no se puede saber la hora «real»: se muestra para que la
+    persona la compare, nunca se afirma que sea correcta).
+  * Servicio Tor (activo o no) y bootstrap % con su TAG de fase.
+  * Bridges: solo presencia, conteo y transporte (obfs4, snowflake…).
+    JAMÁS direcciones, puertos, huellas ni certificados de bridge.
+  * Firewall: modo Marock (normal/secure/lockdown), killswitch
+    armado/disparado y si nft responde vía agente.
+  * DNS: clasificación de /etc/resolv.conf (¿todo loopback?) sin
+    imprimir resolvers no-loopback ni dominios de búsqueda.
+
+Sin red sensible, por diseño:
+  * No hace ping, no resuelve DNS, no abre SOCKS ni el puerto de
+    control de Tor, no consulta check.torproject.org ni ningún sitio.
+  * Solo habla con marock-agentd por su socket Unix local
+    (/run/marock/agent.sock, acciones readonly: status, tor_status,
+    tor_isp_status, killswitch_status, antichupon_stats) y, si el
+    agente no responde, cae a lecturas locales: `systemctl is-active`
+    (argv fijo), /etc/marock/firewall.mode, /etc/resolv.conf y la
+    presencia de bridges en torrc. Todo de solo lectura.
+  * La salida pasa por una capa de redacción (IPs, huellas hex de
+    40+, cert=…, tokens largos, caracteres de control) aunque los
+    campos ya vengan allowlistados: defensa en profundidad antes de
+    que alguien pegue esto en un chat o un issue.
+  * Lo que no se puede comprobar se dice «desconocido», nunca «bien».
+
+Uso:
+  marock-tor-diagnose           informe en texto (español)
+  marock-tor-diagnose --json    mismo informe en JSON redactado
+
+Salida: 0 = bootstrap 100% y sin hallazgos; 1 = hay hallazgos
+(Tor caído, bootstrap <100% conocido, DNS no-loopback, killswitch
+disparado…); 2 = no se pudo diagnosticar (ni agente ni fallback
+local respondieron).
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+SOCKET_PATH = "/run/marock/agent.sock"
+FIREWALL_MODE_FILE = "/etc/marock/firewall.mode"
+RESOLV_CONF = "/etc/resolv.conf"
+TORRC_PATHS = ("/etc/tor/torrc",)
+SYSTEMCTL_BIN = "/usr/bin/systemctl"
+AGENT_TIMEOUT = 5
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024 + 1024
+FIREWALL_MODES = ("normal", "secure", "lockdown")
+BOOT_MODES = ("normal", "secure", "setup")
+# Transportes de bridge que se pueden nombrar; cualquier otro token
+# de una línea Bridge se reporta como «otro», nunca tal cual (podría
+# ser en realidad una dirección si la línea está mal formada).
+KNOWN_TRANSPORTS = ("obfs4", "snowflake", "webtunnel", "meek_lite",
+                    "conjure", "obfs3", "scramblesuit", "fte")
+# Acciones readonly del agente que alimentan el informe.
+AGENT_ACTIONS = ("status", "tor_status", "tor_isp_status",
+                 "killswitch_status", "antichupon_stats")
+
+# ----------------------------------------------------------------------
+# Redacción (defensa en profundidad sobre cualquier texto externo)
+# ----------------------------------------------------------------------
+
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
+_IPV6_RE = re.compile(
+    r"\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}"
+    r"(?:%\w+)?(?:\]?:\d{1,5})?\b")
+_FINGERPRINT_RE = re.compile(r"\b[0-9a-fA-F]{40}\b")
+_LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
+_CERT_RE = re.compile(r"cert=\S+", re.IGNORECASE)
+# iat-mode=, auth= y demás parámetros clave=valor de líneas bridge.
+_KV_SECRET_RE = re.compile(
+    r"\b(?:cert|iat-mode|auth|password|passwd|token|secret)=\S+",
+    re.IGNORECASE)
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_ONION_RE=re.compile(r"\b[a-z0-9]{16,63}\.onion\b",re.I)
+_EMAIL_RE=re.compile(r"\b[^\s@]+@[^\s@]+\.[^\s@]+\b")
+_HOME_RE=re.compile(r"/home/[^/\s]+")
+_KV_SENSITIVE_RE=re.compile(r"\b(?:ssid|url|fronts|front|bridge|address|host)=\S+",re.I)
+
+
+def redact(text, limit=200):
+    """Texto externo -> texto seguro para pegar en un reporte.
+
+    Quita IPs (v4/v6, con puerto), huellas y hex largos, parámetros
+    cert=/auth=/… de bridges y caracteres de control; acota el largo.
+    """
+    if text is None:
+        return None
+    out = str(text)
+    out = _ONION_RE.sub("<onion-redactado>", out)
+    out = _EMAIL_RE.sub("<email-redactado>", out)
+    out = _HOME_RE.sub("/home/<redactado>", out)
+    out = _KV_SENSITIVE_RE.sub("<redactado>", out)
+    out = _CERT_RE.sub("cert=<redactado>", out)
+    out = _KV_SECRET_RE.sub("<redactado>", out)
+    out = _IPV4_RE.sub("<ip-redactada>", out)
+    out = _IPV6_RE.sub("<ip-redactada>", out)
+    out = _FINGERPRINT_RE.sub("<huella-redactada>", out)
+    out = _LONG_HEX_RE.sub("<hex-redactado>", out)
+    out = _CONTROL_RE.sub(" ", out)
+    out = " ".join(out.split())
+    if len(out) > limit:
+        out = out[:limit].rstrip() + "…"
+    return out
+
+
+def _clean_token(value, pattern, limit=64):
+    """Devuelve value solo si casa entero con el patrón allowlist."""
+    if isinstance(value, str) and len(value) <= limit \
+            and re.fullmatch(pattern, value):
+        return value
+    return None
+
+
+def _clean_int(value, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = int(value)
+    return value if lo <= value <= hi else None
+
+
+def _clean_bool(value):
+    return value if isinstance(value, bool) else None
+
+
+# ----------------------------------------------------------------------
+# Parsers puros (testeables sin agente, sin systemd y sin red)
+# ----------------------------------------------------------------------
+
+def parse_bootstrap(raw):
+    """status/bootstrap-phase -> {percent, tag} sin filtrar el resto.
+
+    La línea cruda puede traer HOSTADDR=<ip:puerto> (guard o bridge),
+    SUMMARY/WARNING con detalle de red: solo se extraen PROGRESS y
+    un TAG con forma de identificador, nada más sale de aquí.
+    """
+    text = str(raw or "")
+    percent = None
+    match = re.search(r"\bPROGRESS=(\d{1,3})\b", text)
+    if match:
+        percent = _clean_int(int(match.group(1)), 0, 100)
+    tag = None
+    match = re.search(r"\bTAG=([a-z][a-z0-9_]{0,31})\b", text)
+    if match:
+        tag = match.group(1)
+    return {"percent": percent, "tag": tag}
+
+
+def parse_resolv_conf(text):
+    """Clasifica resolv.conf sin revelar resolvers ni dominios.
+
+    Devuelve conteos y si todo nameserver es loopback (lo esperado
+    en Marock: 127.0.0.1 -> DNSPort de Tor). Un resolver no-loopback
+    se cuenta pero su dirección nunca se devuelve; search/domain se
+    reportan solo como presencia (pueden revelar la LAN).
+    """
+    nameservers = 0
+    loopback = 0
+    non_loopback = 0
+    has_search = False
+    for line in str(text or "").splitlines():
+        stripped = line.split("#", 1)[0].split(";", 1)[0].strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        keyword = parts[0].lower()
+        if keyword == "nameserver" and len(parts) >= 2:
+            nameservers += 1
+            addr = parts[1].strip("[]").split("%", 1)[0].lower()
+            if addr == "::1" or addr == "localhost" \
+                    or re.fullmatch(r"127(?:\.\d{1,3}){3}", addr):
+                loopback += 1
+            else:
+                non_loopback += 1
+        elif keyword in ("search", "domain"):
+            has_search = True
+    return {
+        "nameservers": nameservers,
+        "loopback": loopback,
+        "non_loopback": non_loopback,
+        "all_loopback": bool(nameservers) and non_loopback == 0,
+        "has_search_domain": has_search,
+    }
+
+
+def parse_torrc_bridges(text):
+    """Presencia de bridges en un torrc, sin revelar ni una línea.
+
+    Solo conteo de líneas Bridge, transportes conocidos presentes,
+    UseBridges y si hay ClientTransportPlugin. Direcciones, puertos,
+    huellas y cert= de cada línea se descartan al parsear.
+    """
+    bridge_lines = 0
+    transports = []
+    use_bridges = None
+    has_plugin = False
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        keyword = parts[0].lower()
+        if keyword == "bridge":
+            bridge_lines += 1
+            # «Bridge <transporte> <addr> …» o «Bridge <addr> …»
+            # (vanilla): el segundo token solo se nombra si es un
+            # transporte conocido; si parece dirección, no sale.
+            token = parts[1].lower() if len(parts) > 1 else ""
+            name = token if token in KNOWN_TRANSPORTS else "vanilla/otro"
+            if name not in transports:
+                transports.append(name)
+        elif keyword == "usebridges" and len(parts) > 1:
+            use_bridges = parts[1] in ("1", "true", "yes")
+        elif keyword == "clienttransportplugin":
+            has_plugin = True
+    return {
+        "bridge_lines": bridge_lines,
+        "transports": sorted(transports),
+        "use_bridges": use_bridges,
+        "has_transport_plugin": has_plugin,
+    }
+
+
+def merge_bridge_info(infos):
+    """Combina parse_torrc_bridges de varios archivos (torrc + .d)."""
+    merged = {"bridge_lines": 0, "transports": [],
+              "use_bridges": None, "has_transport_plugin": False}
+    for info in infos or []:
+        if not isinstance(info, dict):
+            continue
+        merged["bridge_lines"] += int(info.get("bridge_lines") or 0)
+        for name in info.get("transports") or []:
+            if name not in merged["transports"]:
+                merged["transports"].append(name)
+        if info.get("use_bridges") is not None:
+            merged["use_bridges"] = info["use_bridges"]
+        merged["has_transport_plugin"] = bool(
+            merged["has_transport_plugin"]
+            or info.get("has_transport_plugin"))
+    merged["transports"].sort()
+    return merged
+
+
+# ----------------------------------------------------------------------
+# Lecturas locales (solo lectura, argv fijo, sin shell, sin red)
+# ----------------------------------------------------------------------
+
+def _read_small(path, limit=65536):
+    """Lee un archivo local acotado; None si no se puede."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(8192, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)[:limit].decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _systemctl_is_active(unit, runner=None):
+    """True/False de `systemctl is-active`, None si no se sabe."""
+    runner = runner or subprocess.run
+    try:
+        proc = runner(
+            [SYSTEMCTL_BIN, "is-active", "--quiet", unit],
+            timeout=5, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode == 0:
+        return True
+    # 3 = inactive/failed; 4 = no existe la unidad: tampoco activo,
+    # pero se distingue de «no se pudo preguntar» (None).
+    if proc.returncode in (3, 4):
+        return False
+    return None
+
+
+def local_tor_service(runner=None):
+    """Estado del servicio Tor sin agente: tor@default o tor."""
+    states = {}
+    for unit in ("tor@default", "tor"):
+        states[unit] = _systemctl_is_active(unit, runner=runner)
+    if any(v is True for v in states.values()):
+        return True
+    if all(v is False for v in states.values()):
+        return False
+    return None
+
+
+def local_firewall_mode(path=FIREWALL_MODE_FILE):
+    text = _read_small(path, limit=64)
+    if text is None:
+        return None
+    mode = text.strip()
+    return mode if mode in FIREWALL_MODES else None
+
+
+def local_bridges(torrc_paths=TORRC_PATHS):
+    """Presencia de bridges en torrc (+ torrc.d). None si ilegible.
+
+    Ojo: que no se pueda leer (permisos) NO es «no hay bridges»:
+    se devuelve None y el informe dice «desconocido».
+    """
+    paths = []
+    for base in torrc_paths or ():
+        paths.append(base)
+        directory = os.path.join(os.path.dirname(base), "torrc.d")
+        try:
+            for name in sorted(os.listdir(directory)):
+                if name.endswith(".conf"):
+                    paths.append(os.path.join(directory, name))
+        except OSError:
+            pass
+    infos, readable = [], False
+    for path in paths:
+        text = _read_small(path)
+        if text is None:
+            continue
+        readable = True
+        infos.append(parse_torrc_bridges(text))
+    if not readable:
+        return None
+    return merge_bridge_info(infos)
+
+
+def local_dns(path=RESOLV_CONF):
+    text = _read_small(path)
+    if text is None:
+        return None
+    return parse_resolv_conf(text)
+
+
+def clock_info(now=None, uptime_text=None):
+    """Hora local/UTC + uptime. Sin red no hay «hora correcta»."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    local = now.astimezone()
+    offset = local.utcoffset() or datetime.timedelta(0)
+    offset_minutes = int(offset.total_seconds() // 60)
+    sign = "+" if offset_minutes >= 0 else "-"
+    offset_minutes = abs(offset_minutes)
+    uptime_seconds = None
+    if uptime_text is None:
+        uptime_text = _read_small("/proc/uptime", limit=128)
+    if uptime_text:
+        try:
+            uptime_seconds = int(float(uptime_text.split()[0]))
+        except (ValueError, IndexError):
+            uptime_seconds = None
+    return {
+        "utc": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "local": local.strftime("%Y-%m-%d %H:%M:%S"),
+        "utc_offset": "%s%02d:%02d" % (sign, offset_minutes // 60,
+                                       offset_minutes % 60),
+        "timezone": _clean_token(
+            time.tzname[1] if time.daylight and local.dst()
+            else time.tzname[0], r"[A-Za-z0-9_+\-/]{1,40}"),
+        "uptime_seconds": uptime_seconds,
+    }
+
+
+# ----------------------------------------------------------------------
+# Cliente del agente (socket Unix local, acciones readonly)
+# ----------------------------------------------------------------------
+
+def agent_call(action, socket_path=SOCKET_PATH, timeout=AGENT_TIMEOUT):
+    """Una petición JSON-lines a marock-agentd; dict data o None.
+
+    Nunca lanza y nunca pide confirmación: solo se usan acciones
+    readonly. La respuesta se acota y solo se acepta si es un dict.
+    """
+    if action not in AGENT_ACTIONS:
+        return None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(socket_path)
+            request = json.dumps(
+                {"action": action, "params": {}}) + "\n"
+            sock.sendall(request.encode("utf-8"))
+            chunks, total = [], 0
+            while total <= MAX_RESPONSE_BYTES:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if b"\n" in chunk:
+                    break
+        finally:
+            sock.close()
+    except OSError:
+        return None
+    if total > MAX_RESPONSE_BYTES:
+        return None
+    try:
+        reply = json.loads(b"".join(chunks).decode("utf-8", "replace")
+                           .splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        return None
+    data = reply.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def _sub(data, *keys):
+    """Primer sub-dict presente entre keys (o el propio data)."""
+    if not isinstance(data, dict):
+        return {}
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, dict):
+            return value
+    return data
+
+
+# ----------------------------------------------------------------------
+# Informe
+# ----------------------------------------------------------------------
+
+def build_report(agent=None, local=None, clock=None):
+    """Arma el informe redactado desde datos del agente y/o locales.
+
+    agent: {acción: data|None}; local: lecturas locales ya hechas
+    {tor_service, firewall_mode, bridges, dns, timesync_active}.
+    Todo campo externo se allowlista o se redacta aquí: aunque el
+    agente devolviera direcciones de bridge o países de guard/salida,
+    no pasan al informe.
+    """
+    agent = agent or {}
+    local = local or {}
+    status = _sub(agent.get("status"))
+    tor = _sub(agent.get("tor_status"), "tor_status", "status")
+    isp = _sub(agent.get("tor_isp_status"), "tor_isp_status",
+               "isp_status")
+    killswitch = _sub(agent.get("killswitch_status"),
+                      "killswitch_status", "status")
+    antichupon = _sub(agent.get("antichupon_stats"))
+    agent_ok = any(isinstance(agent.get(a), dict)
+                   for a in AGENT_ACTIONS)
+
+    # --- Servicio + bootstrap ---
+    tor_active = _clean_bool(status.get("tor_active"))
+    if tor_active is None:
+        tor_active = _clean_bool(tor.get("running"))
+    if tor_active is None:
+        tor_active = _clean_bool(local.get("tor_service"))
+    percent = _clean_int(tor.get("bootstrap_percent"), 0, 100)
+    tag = None
+    if isinstance(tor.get("bootstrap"), str):
+        parsed = parse_bootstrap(tor["bootstrap"])
+        if percent is None:
+            percent = parsed["percent"]
+        tag = parsed["tag"]
+    if percent is None:
+        percent = _clean_int(isp.get("bootstrap_percent"), 0, 100)
+    if percent is None:
+        percent = _clean_int(killswitch.get("bootstrap"), 0, 100)
+    version = _clean_token(tor.get("version"),
+                           r"[0-9][0-9A-Za-z.\-]{0,31}")
+
+    # --- Bridges: presencia sin revelar ---
+    local_bridges_info = local.get("bridges")
+    if not isinstance(local_bridges_info, dict):
+        local_bridges_info = None
+    bridges_in_use = _clean_bool(isp.get("bridges_in_use"))
+    use_bridges = _clean_bool(isp.get("use_bridges"))
+    if use_bridges is None and local_bridges_info:
+        use_bridges = _clean_bool(local_bridges_info.get("use_bridges"))
+    runtime_lines = _clean_int(isp.get("runtime_bridge_lines"), 0, 1000)
+    configured = isp.get("configured_bridge_lines")
+    configured_lines = None
+    if isinstance(configured, dict):
+        configured_lines = sum(
+            v for v in (_clean_int(n, 0, 1000)
+                        for n in configured.values()) if v)
+    if configured_lines is None and local_bridges_info:
+        configured_lines = _clean_int(
+            local_bridges_info.get("bridge_lines"), 0, 1000)
+    transports = []
+    for source in (isp.get("runtime_bridge_modes"),
+                   isp.get("configured_bridge_modes"),
+                   (local_bridges_info or {}).get("transports")):
+        if isinstance(source, list):
+            for name in source:
+                clean = _clean_token(str(name).lower(),
+                                     r"[a-z][a-z0-9_/]{0,31}")
+                if clean and clean not in transports:
+                    transports.append(clean)
+    bridges_present = None
+    if bridges_in_use or runtime_lines or configured_lines:
+        bridges_present = True
+    elif runtime_lines == 0 or configured_lines == 0 \
+            or use_bridges is False:
+        bridges_present = False
+
+    # --- Firewall ---
+    firewall_mode = status.get("firewall_mode")
+    if firewall_mode not in FIREWALL_MODES:
+        firewall_mode = antichupon.get("firewall_mode")
+    if firewall_mode not in FIREWALL_MODES:
+        firewall_mode = local.get("firewall_mode")
+    if firewall_mode not in FIREWALL_MODES:
+        firewall_mode = None
+    boot_mode = status.get("boot_mode")
+    if boot_mode not in BOOT_MODES:
+        boot_mode = antichupon.get("boot_mode")
+    if boot_mode not in BOOT_MODES:
+        boot_mode = None
+
+    dns = local.get("dns") if isinstance(local.get("dns"), dict) \
+        else None
+
+    report = {
+        "clock": clock or clock_info(),
+        "timesync_active": _clean_bool(local.get("timesync_active")),
+        "agent_reachable": agent_ok,
+        "boot_mode": boot_mode,
+        "tor": {
+            "service_active": tor_active,
+            "version": version,
+            "bootstrap_percent": percent,
+            "bootstrap_tag": tag,
+            "circuits_built": _clean_int(tor.get("built_circuits"),
+                                         0, 100000),
+            "circuits_total": _clean_int(tor.get("circuit_count"),
+                                         0, 100000),
+        },
+        "bridges": {
+            "present": bridges_present,
+            "in_use": bridges_in_use,
+            "use_bridges": use_bridges,
+            "runtime_lines": runtime_lines,
+            "configured_lines": configured_lines,
+            "transports": sorted(transports),
+            "transport_plugin_present": _clean_bool(
+                (local_bridges_info or {}).get(
+                    "has_transport_plugin")),
+        },
+        "firewall": {
+            "mode": firewall_mode,
+            "nft_available": _clean_bool(
+                antichupon.get("nft_available")),
+            "killswitch_enabled": _clean_bool(
+                killswitch.get("enabled")),
+            "killswitch_triggered": _clean_bool(
+                killswitch.get("triggered")),
+        },
+        "dns": dns,
+    }
+    report["findings"] = _findings(report)
+    return report
+
+
+def _findings(report):
+    """Hallazgos en español, solo desde campos ya redactados."""
+    out = []
+    tor = report["tor"]
+    if tor["service_active"] is False:
+        out.append("El servicio Tor no está activo.")
+    elif tor["service_active"] is None:
+        out.append("No se pudo confirmar si el servicio Tor está "
+                   "activo (desconocido, no «bien»).")
+    percent = tor["bootstrap_percent"]
+    if percent is not None and percent < 100:
+        extra = " (fase %s)" % tor["bootstrap_tag"] \
+            if tor["bootstrap_tag"] else ""
+        out.append("Bootstrap de Tor al %d%%%s: aún no conecta del "
+                   "todo; si se queda ahí, revisa hora, red y "
+                   "bridges." % (percent, extra))
+    elif percent is None and tor["service_active"]:
+        out.append("Bootstrap desconocido: el agente no lo reportó.")
+    bridges = report["bridges"]
+    if bridges["use_bridges"] and bridges["present"] is False:
+        out.append("UseBridges está activado pero no hay bridges "
+                   "configurados: Tor puede no conectar y no hay "
+                   "disfraz anti-ISP.")
+    if bridges["present"] and bridges["in_use"] is False \
+            and bridges["use_bridges"]:
+        out.append("Hay bridges configurados pero el agente no "
+                   "confirma que estén en uso.")
+    firewall = report["firewall"]
+    if firewall["killswitch_triggered"]:
+        out.append("Killswitch disparado: la red está cortada hasta "
+                   "Restaurar manual (eso explica que Tor no "
+                   "conecte).")
+    if firewall["mode"] is None:
+        out.append("Modo de firewall desconocido.")
+    dns = report["dns"]
+    if dns is None:
+        out.append("No se pudo leer /etc/resolv.conf (DNS "
+                   "desconocido).")
+    elif dns["non_loopback"]:
+        out.append("DNS: hay %d resolver(es) no-loopback en "
+                   "resolv.conf; en Marock debería ser solo "
+                   "loopback (vía Tor). Direcciones redactadas."
+                   % dns["non_loopback"])
+    elif not dns["nameservers"]:
+        out.append("DNS: resolv.conf sin nameserver.")
+    if dns and dns["has_search_domain"]:
+        out.append("DNS: resolv.conf trae search/domain (puede "
+                   "filtrar nombres de tu LAN; valor redactado).")
+    if report.get("timesync_active") is False:
+        out.append("Sincronización de hora inactiva: compara la hora UTC; un reloj desviado puede impedir Tor.")
+    elif report.get("timesync_active") is None:
+        out.append("Sincronización de hora desconocida: compara la hora UTC antes de culpar a la red.")
+    if not report["agent_reachable"]:
+        out.append("marock-agentd no respondió: informe parcial con "
+                   "lecturas locales.")
+    return [redact(item) for item in out]
+
+
+def exit_code(report):
+    """0 ok · 1 hallazgos · 2 no se pudo diagnosticar."""
+    tor = report["tor"]
+    if not report["agent_reachable"] \
+            and tor["service_active"] is None \
+            and report["firewall"]["mode"] is None \
+            and report["dns"] is None:
+        return 2
+    if tor["service_active"] is not True:
+        return 1
+    if tor["bootstrap_percent"] != 100:
+        return 1
+    if report["firewall"]["killswitch_triggered"]:
+        return 1
+    dns = report["dns"]
+    if dns is None or dns["non_loopback"] or not dns["nameservers"]:
+        return 1
+    bridges = report["bridges"]
+    if bridges["use_bridges"] and bridges["present"] is False:
+        return 1
+    if report.get("timesync_active") is not True:
+        return 1
+    return 0
+
+
+def _si_no(value):
+    if value is True:
+        return "sí"
+    if value is False:
+        return "no"
+    return "desconocido"
+
+
+def format_text(report):
+    clock = report["clock"]
+    tor = report["tor"]
+    bridges = report["bridges"]
+    firewall = report["firewall"]
+    dns = report["dns"]
+    lines = [
+        "Marock Tor Diagnose (local, sin red, salida redactada)",
+        "Hora UTC:        %s" % clock["utc"],
+        "Hora local:      %s (UTC%s%s)" % (
+            clock["local"], clock["utc_offset"],
+            ", " + clock["timezone"] if clock["timezone"] else ""),
+        "Uptime:          %s" % (
+            "%d s" % clock["uptime_seconds"]
+            if clock["uptime_seconds"] is not None else "desconocido"),
+        "Sincronía hora:  %s (si la hora difiere mucho de la real, "
+        "Tor puede no conectar; compárala a mano)"
+        % _si_no(report["timesync_active"]),
+        "Agente Marock:   %s" % (
+            "responde" if report["agent_reachable"]
+            else "no responde (lecturas locales)"),
+        "Modo de arranque: %s" % (report["boot_mode"] or "desconocido"),
+        "Servicio Tor:    %s%s" % (
+            _si_no(tor["service_active"]),
+            " (versión %s)" % tor["version"] if tor["version"] else ""),
+        "Bootstrap:       %s%s" % (
+            "%d%%" % tor["bootstrap_percent"]
+            if tor["bootstrap_percent"] is not None else "desconocido",
+            " (fase %s)" % tor["bootstrap_tag"]
+            if tor["bootstrap_tag"] else ""),
+        "Circuitos:       %s" % (
+            "%s construidos de %s" % (tor["circuits_built"],
+                                      tor["circuits_total"])
+            if tor["circuits_total"] is not None else "desconocido"),
+        "Bridges:         presentes=%s en-uso=%s UseBridges=%s "
+        "líneas=%s transportes=%s (direcciones nunca se muestran)" % (
+            _si_no(bridges["present"]), _si_no(bridges["in_use"]),
+            _si_no(bridges["use_bridges"]),
+            bridges["runtime_lines"]
+            if bridges["runtime_lines"] is not None
+            else bridges["configured_lines"]
+            if bridges["configured_lines"] is not None
+            else "desconocido",
+            ", ".join(bridges["transports"]) or "ninguno"),
+        "Firewall:        modo=%s nft=%s killswitch=%s disparado=%s" % (
+            firewall["mode"] or "desconocido",
+            _si_no(firewall["nft_available"]),
+            _si_no(firewall["killswitch_enabled"]),
+            _si_no(firewall["killswitch_triggered"])),
+        "DNS:             %s" % (
+            "nameservers=%d loopback=%d no-loopback=%d search=%s "
+            "(direcciones redactadas)" % (
+                dns["nameservers"], dns["loopback"],
+                dns["non_loopback"], _si_no(dns["has_search_domain"]))
+            if dns else "desconocido (resolv.conf ilegible)"),
+    ]
+    if report["findings"]:
+        lines.append("Hallazgos:")
+        lines.extend("  - " + item for item in report["findings"])
+    else:
+        lines.append("Hallazgos: ninguno (bootstrap 100%, DNS "
+                     "loopback, sin killswitch disparado).")
+    lines.append("Nota: diagnóstico 100% local; no se hizo ninguna "
+                 "conexión de red ni consulta DNS.")
+    return "\n".join(lines)
+
+
+def collect(socket_path=SOCKET_PATH):
+    agent = {action: agent_call(action, socket_path=socket_path)
+             for action in AGENT_ACTIONS}
+    local = {
+        "tor_service": local_tor_service(),
+        "firewall_mode": local_firewall_mode(),
+        "bridges": local_bridges(),
+        "dns": local_dns(),
+        "timesync_active": _systemctl_is_active(
+            "systemd-timesyncd.service"),
+    }
+    return build_report(agent=agent, local=local)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="marock-tor-diagnose",
+        description="Diagnóstico local de Tor (hora, servicio, "
+                    "bootstrap, bridges sin revelar, firewall, "
+                    "DNS). Sin red; salida redactada.")
+    parser.add_argument("--json", action="store_true",
+                        help="informe en JSON redactado")
+    args = parser.parse_args(argv)
+    report = collect()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2,
+                         sort_keys=True))
+    else:
+        print(format_text(report))
+    return exit_code(report)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

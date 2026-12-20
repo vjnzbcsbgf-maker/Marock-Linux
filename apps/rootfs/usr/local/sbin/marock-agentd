@@ -1853,7 +1853,7 @@ CONFIRMABLE_ACTIONS = frozenset({
     "killswitch_set", "killswitch_restore",
     "killswitch_apply_boot_decision", "killswitch_log_setup",
     "network_kill_set", "update_set_channel", "backup_restore",
-    "backup_prune", "identity_delete"})
+    "backup_prune", "identity_delete", "backup_create"})
 for _confirmable in CONFIRMABLE_ACTIONS:
     PARAM_ALLOWLIST[_confirmable] = (
         PARAM_ALLOWLIST.get(_confirmable, _NO_PARAMS)
@@ -1892,6 +1892,7 @@ _CONFIRM_REASONS = {
     "update_set_channel": "pasar al canal experimental de updates",
     "backup_restore": "restaurar una copia sobre la persistencia",
     "backup_prune": "podar copias de seguridad antiguas",
+    "backup_create": "crear copia cifrada de la persistencia",
 }
 
 
@@ -1911,6 +1912,12 @@ def _confirmation_reason(action: str, params: dict):
         # "BORRAR" is a public string, not a secret: it stays as a
         # typo guard, but presence confirmation is what authorizes.
         return reason if params.get("confirm") == "BORRAR" else None
+    if action == "identity_delete":
+        name=params.get("name")
+        return reason if params.get("confirm")=="BORRAR" and isinstance(name,str) and 1<=len(name)<=128 else None
+    if action == "backup_create":
+        dest=params.get("dest_dir")
+        return reason if isinstance(dest,str) and 1<=len(dest)<=4096 else None
     if action == "backup_restore":
         # RESTAURAR is likewise a public typo guard; the presence
         # code authorizes overwriting the persistence.
@@ -2158,7 +2165,7 @@ MAROCK_GUI_BINARIES = frozenset({
     "marock-control", "marock-tor", "marock-profiles",
     "marock-stingray", "marock-killswitch", "marock-welcome",
     "marock-passwords", "marock-metadata", "marock-verify",
-    "marock-wipe"})
+    "marock-wipe", "marock-identities"})
 SESSION_BUS_TEMPLATE = "/run/user/{uid}/bus"
 SESSION_BUS_EXES = frozenset({"/usr/bin/dbus-daemon",
                               "/usr/bin/dbus-broker"})
